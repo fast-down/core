@@ -248,12 +248,13 @@ impl State {
                 .await;
                 (record, outcome, Some(probe_fd_path))
             }
-            // Resume was disabled, so no location was learned: only a pinned
-            // `.fd` keeps its place.
+            // Resume was disabled, so no state was read; the pair the probe found
+            // still names where an interrupted run left its files, and reusing it
+            // keeps the next start from orphaning that `.part` on a later stem.
             ResumeState::Disabled => (
                 fresh_record(),
                 ResumeOutcome::Fresh,
-                caller_pinned.then_some(probe_fd_path),
+                known_pair_location(caller_pinned, pair_found, probe_fd_path),
             ),
             // No `.fd` was found. A `.part` on that stem still names the pair an
             // interrupted run left there; reusing its location keeps the next
@@ -262,7 +263,7 @@ impl State {
             ResumeState::Missing => (
                 fresh_record(),
                 ResumeOutcome::Fresh,
-                (caller_pinned || pair_found).then_some(probe_fd_path),
+                known_pair_location(caller_pinned, pair_found, probe_fd_path),
             ),
             // The `.fd` cannot be used, but it is still there and still names the
             // pair: keep it so the next start finds it again.
@@ -284,6 +285,22 @@ impl State {
             name,
             cookie_store,
         })
+    }
+}
+
+/// The `.fd` location a fresh start reuses.
+///
+/// A caller pin always decides it; otherwise a pair the probe found does. With
+/// neither there is nothing to reuse, and `start` claims a free pair.
+fn known_pair_location(
+    caller_pinned: bool,
+    pair_found: bool,
+    probe_fd_path: PathBuf,
+) -> Option<PathBuf> {
+    if caller_pinned || pair_found {
+        Some(probe_fd_path)
+    } else {
+        None
     }
 }
 
@@ -731,6 +748,30 @@ mod tests {
             "unrecorded bytes must not count as progress"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `.fd` whose `.part` is missing still names the pair, and a caller pin
+    /// names it too; `resume = false` must keep reusing that location instead of
+    /// orphaning the files on a later stem. With neither there is nothing to
+    /// reuse and `start` claims a fresh pair.
+    #[test]
+    fn a_known_pair_location_survives_a_disabled_resume() {
+        let fd = PathBuf::from("out.bin.fd");
+        assert_eq!(
+            known_pair_location(false, true, fd.clone()),
+            Some(fd.clone()),
+            "a pair the probe found is reused"
+        );
+        assert_eq!(
+            known_pair_location(true, false, fd.clone()),
+            Some(fd.clone()),
+            "a caller pin is reused"
+        );
+        assert_eq!(
+            known_pair_location(false, false, fd),
+            None,
+            "with nothing found, `start` claims a free pair"
+        );
     }
 
     /// A `.fd` whose `.part` is gone has nothing to splice: the identity change
