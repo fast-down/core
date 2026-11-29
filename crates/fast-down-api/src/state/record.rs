@@ -125,10 +125,11 @@ impl Record {
     /// starting clean is the only safe choice, and a genuinely unopenable path
     /// surfaces later as a sink error.
     ///
-    /// [`PartState::Empty`] is the leftover of a run that stopped before its first
-    /// byte: the file exists, but it holds no bytes and the record claims none.
-    /// It is not [`PartState::Ready`] because there is nothing to continue — a
-    /// resume over it would keep a 0% task alive.
+    /// [`PartState::Empty`] is "nothing recorded": either the file holds no
+    /// bytes, or the record claims none. Bytes in the file are not progress —
+    /// without a recorded range a resume would keep a 0% task alive — so a
+    /// non-empty `.part` with an empty record is `Empty` too, and the download
+    /// starts clean over it.
     pub async fn part_state(&self, tmp_path: &Path) -> PartState {
         let Ok(meta) = tokio::fs::metadata(tmp_path).await else {
             return PartState::Missing;
@@ -138,10 +139,11 @@ impl Record {
         }
         let actual = meta.len();
         let recorded = self.recorded_end();
-        if actual < recorded {
-            PartState::Short { actual, recorded }
-        } else if actual == 0 {
+        if recorded == 0 {
+            // Nothing was persisted, so no byte in the `.part` is accounted for.
             PartState::Empty
+        } else if actual < recorded {
+            PartState::Short { actual, recorded }
         } else {
             PartState::Ready
         }
@@ -261,6 +263,7 @@ impl Record {
 
 /// What the `.part` paired with a [`Record`] looks like on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PartState {
     /// No regular file at the derived path: nothing safe to continue from.
     Missing,
@@ -273,9 +276,9 @@ pub enum PartState {
     },
     /// The file exists and is at least as long as the recorded progress.
     Ready,
-    /// The file exists but holds no bytes, and the record claims none either: a
-    /// run that stopped before writing its first byte left it behind. There is
-    /// nothing to continue.
+    /// The record claims no progress, so there is nothing to continue — even
+    /// when the file itself holds bytes (a run that stopped before recording
+    /// its first range left them behind, unaccounted for).
     Empty,
 }
 
