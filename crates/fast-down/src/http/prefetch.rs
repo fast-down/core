@@ -368,7 +368,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
     /// Budgets and probe policy for the prefetch calls below: these tests
@@ -392,12 +392,13 @@ mod tests {
     }
 
     #[test]
-    fn get_filename_filename_star_not_double_decoded() {
-        // `ContentDisposition::parse` already percent-decodes
-        // `filename*` ("%25100" -> "%100"). `get_filename` then calls
-        // `urlencoding::decode_binary` on the decoded string, double-decoding
-        // it. A server that intends the literal filename "%100" (sent as
-        // `filename*=UTF-8''%25100`) must survive unchanged.
+    fn get_filename_filename_star_is_not_decoded_again() {
+        // `ContentDisposition::parse` already percent-decodes `filename*`
+        // ("%25100" -> "%100"). `get_filename` must not decode the
+        // `Content-Disposition` value a second time, so a server that intends
+        // the literal filename "%100" (sent as `filename*=UTF-8''%25100`)
+        // survives unchanged. It only percent-decodes URL path segments, which
+        // ARE encoded in the URL.
         let mut h = HashMap::new();
         h.insert(
             "content-disposition".to_string(),
@@ -410,8 +411,8 @@ mod tests {
 
     #[test]
     fn get_filename_filename_star_no_percent_passthrough() {
-        // Control: when the decoded `filename*` contains no literal '%' byte,
-        // `decode_binary` leaves it untouched, so a normal UTF-8 name is correct.
+        // Control: a decoded `filename*` that contains no literal '%' byte must
+        // come through untouched, so a normal UTF-8 name is correct.
         let mut h = HashMap::new();
         h.insert(
             "content-disposition".to_string(),
@@ -499,6 +500,12 @@ mod tests {
         metadata_length: Option<&'static str>,
         /// The `Content-Encoding` the metadata response carries, if any.
         metadata_encoding: Option<&'static str>,
+        /// The `Content-Range` the metadata response carries, if any.
+        metadata_range: Option<&'static str>,
+        /// The complete length the probe's `Content-Range` names.
+        probe_complete: u64,
+        /// Body chunks read off the responses handed to the caller.
+        body_reads: Arc<AtomicUsize>,
     }
 
     impl ProbeFixture {
@@ -509,6 +516,9 @@ mod tests {
                 serves_ranges,
                 metadata_length: Some("1024"),
                 metadata_encoding: None,
+                metadata_range: None,
+                probe_complete: 1024,
+                body_reads: Arc::new(AtomicUsize::new(0)),
             }
         }
 
@@ -525,8 +535,26 @@ mod tests {
             self
         }
 
+        /// A metadata response that carries a `Content-Range`, as a server that
+        /// answered the whole-resource request with a slice does.
+        fn ranged_metadata(mut self, range: &'static str) -> Self {
+            self.metadata_range = Some(range);
+            self
+        }
+
+        /// Make the probe's `Content-Range` name a different complete length
+        /// than the metadata response does.
+        fn probe_complete(mut self, complete: u64) -> Self {
+            self.probe_complete = complete;
+            self
+        }
+
         fn probes(&self) -> usize {
             self.probe_attempts.load(Ordering::SeqCst)
+        }
+
+        fn body_reads(&self) -> usize {
+            self.body_reads.load(Ordering::SeqCst)
         }
     }
 
@@ -560,20 +588,27 @@ mod tests {
                     return Err((FixtureError, None));
                 }
                 if self.fixture.serves_ranges {
-                    headers.insert("content-range".to_string(), "bytes 0-0/1024".to_string());
+                    headers.insert(
+                        "content-range".to_string(),
+                        format!("bytes 0-0/{}", self.fixture.probe_complete),
+                    );
                 }
-            } else if let Some(length) = self.fixture.metadata_length {
-                headers.insert("content-length".to_string(), length.to_string());
+            } else {
+                if let Some(length) = self.fixture.metadata_length {
+                    headers.insert("content-length".to_string(), length.to_string());
+                }
+                if let Some(range) = self.fixture.metadata_range {
+                    headers.insert("content-range".to_string(), range.to_string());
+                }
+                if let Some(encoding) = self.fixture.metadata_encoding {
+                    headers.insert("content-encoding".to_string(), encoding.to_string());
+                }
             }
-            if !self.ranged
-                && let Some(encoding) = self.fixture.metadata_encoding
-            {
-                headers.insert("content-encoding".to_string(), encoding.to_string());
-            }
-            Ok(FixtureResponse {
-                url: self.url,
-                headers: MapHeaders(headers),
-            })
+            Ok(FixtureResponse::new(
+                self.url,
+                MapHeaders(headers),
+                self.fixture.body_reads,
+            ))
         }
     }
 
@@ -592,6 +627,21 @@ mod tests {
     struct FixtureResponse {
         url: Url,
         headers: MapHeaders,
+        /// One body chunk left to hand out, so a consumer that reads the body
+        /// can be told apart from one that drops it unread.
+        chunks_left: usize,
+        body_reads: Arc<AtomicUsize>,
+    }
+
+    impl FixtureResponse {
+        fn new(url: Url, headers: MapHeaders, body_reads: Arc<AtomicUsize>) -> Self {
+            Self {
+                url,
+                headers,
+                chunks_left: 1,
+                body_reads,
+            }
+        }
     }
 
     impl HttpResponse for FixtureResponse {
@@ -609,7 +659,14 @@ mod tests {
         fn chunk(
             &mut self,
         ) -> impl Future<Output = Result<Option<bytes::Bytes>, Self::ChunkError>> + Send {
-            std::future::ready(Ok(None))
+            self.body_reads.fetch_add(1, Ordering::SeqCst);
+            let next = if self.chunks_left == 0 {
+                None
+            } else {
+                self.chunks_left -= 1;
+                Some(bytes::Bytes::from_static(b"x"))
+            };
+            std::future::ready(Ok(next))
         }
     }
 
@@ -749,6 +806,228 @@ mod tests {
         );
     }
 
+    /// A metadata request asks for the whole resource. A response that names a
+    /// `Content-Range` answered with a slice anyway, so its `Content-Length` is
+    /// the slice's length: adopting it would truncate the download at the slice
+    /// boundary and report success.
+    #[tokio::test]
+    async fn a_metadata_response_with_a_content_range_is_refused() {
+        let client = ProbeFixture::new(0, true).ranged_metadata("bytes 0-99/1000");
+        let url = Url::parse("http://example.com/file.bin").unwrap();
+
+        let err = match prefetch_within(&client, url, options()).await {
+            Ok((info, _)) => panic!(
+                "a sliced metadata response must not define the size, got {}",
+                info.size
+            ),
+            Err((e, _)) => e,
+        };
+
+        match err {
+            HttpError::UnexpectedContentRange { range, .. } => {
+                assert_eq!(range, "bytes 0-99/1000");
+            }
+            other => panic!("expected the unexpected range to be reported, got {other:?}"),
+        }
+    }
+
+    /// The metadata response and the probe describe the same resource, so their
+    /// sizes must agree. A disagreement means one of them is another version (or
+    /// another resource), and trusting either would truncate the file or chase a
+    /// 416 forever.
+    #[tokio::test]
+    async fn metadata_and_probe_sizes_must_agree() {
+        let client = ProbeFixture::new(0, true).probe_complete(2048);
+        let url = Url::parse("http://example.com/file.bin").unwrap();
+
+        let err = match prefetch_within(&client, url, options()).await {
+            Ok((info, _)) => panic!(
+                "responses that disagree about the size must not be accepted, got {}",
+                info.size
+            ),
+            Err((e, _)) => e,
+        };
+
+        match err {
+            HttpError::SizeMismatch {
+                metadata, probe, ..
+            } => {
+                assert_eq!(metadata, 1024);
+                assert_eq!(probe, 2048);
+            }
+            other => panic!("expected the size disagreement to be reported, got {other:?}"),
+        }
+    }
+
+    /// The probe asks for one byte, but its response still has a body. Leaving
+    /// that body unread keeps the connection out of the client's pool, so the
+    /// probe costs the download a fresh connection for nothing.
+    #[tokio::test]
+    async fn the_probe_response_body_is_drained() {
+        let client = ProbeFixture::new(0, true);
+        let url = Url::parse("http://example.com/file.bin").unwrap();
+
+        let (_info, _resp) = prefetch_within(&client, url, options()).await.unwrap();
+
+        assert!(
+            client.body_reads() >= 2,
+            "the probe body must be read to EOF so its connection can be reused, reads={}",
+            client.body_reads()
+        );
+    }
+
+    /// A `200` answer to the probe is the whole resource, not the one byte that
+    /// was asked for. Draining it for connection reuse would download the file
+    /// twice, so it is dropped instead.
+    #[tokio::test]
+    async fn a_whole_file_probe_answer_is_dropped_unread() {
+        let client = ProbeFixture::new(0, false);
+        let url = Url::parse("http://example.com/file.bin").unwrap();
+
+        let (info, _resp) = prefetch_within(&client, url, options()).await.unwrap();
+
+        assert_eq!(info.range_probe, RangeProbe::Unsupported);
+        assert_eq!(
+            client.body_reads(),
+            0,
+            "the whole-file body must not be read just to reuse the connection"
+        );
+    }
+
+    /// The metadata request can fail long before the probe budget is spent. Its
+    /// answer must be returned at once; waiting for the advisory probe first is
+    /// what made a 404 cost the whole probe budget.
+    #[tokio::test]
+    async fn a_metadata_failure_does_not_wait_for_the_probe() {
+        let client = FailingMetadataClient;
+        let url = Url::parse("http://example.com/file.bin").unwrap();
+        let started = std::time::Instant::now();
+
+        let result = prefetch_within(&client, url, options()).await;
+
+        assert!(
+            matches!(result, Err((HttpError::Request(_), None))),
+            "the metadata failure must be reported, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "a failed metadata request must not wait out the probe, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Fails the metadata request at once and lets the ranged probe run for
+    /// seconds, so waiting for the probe before reporting the failure is
+    /// observable.
+    #[derive(Clone, Debug)]
+    struct FailingMetadataClient;
+
+    impl HttpClient for FailingMetadataClient {
+        type RequestBuilder = FailingMetadataRequestBuilder;
+
+        fn get(&self, url: Url, range: Option<fast_pull::ProgressEntry>) -> Self::RequestBuilder {
+            FailingMetadataRequestBuilder {
+                url,
+                ranged: range.is_some(),
+            }
+        }
+    }
+
+    struct FailingMetadataRequestBuilder {
+        url: Url,
+        ranged: bool,
+    }
+
+    impl HttpRequestBuilder for FailingMetadataRequestBuilder {
+        type Response = FixtureResponse;
+        type RequestError = FixtureError;
+
+        async fn send(self) -> PullResult<Self::Response, Self::RequestError> {
+            if !self.ranged {
+                return Err((FixtureError, None));
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let mut headers = HashMap::new();
+            headers.insert("content-range".to_string(), "bytes 0-0/1024".to_string());
+            Ok(FixtureResponse::new(
+                self.url,
+                MapHeaders(headers),
+                Arc::new(AtomicUsize::new(0)),
+            ))
+        }
+    }
+
+    /// Some signed URLs serve exactly one request. The metadata response is the
+    /// one the download reuses, so it must reach the server first: a probe that
+    /// went first would consume that single request and leave nothing to
+    /// download. The probe therefore waits for the metadata response.
+    #[tokio::test]
+    async fn the_probe_is_not_sent_before_the_metadata_response() {
+        let client = OrderingClient::default();
+        let url = Url::parse("http://example.com/file.bin").unwrap();
+
+        let (info, _resp) = prefetch_within(&client, url, options()).await.unwrap();
+
+        assert_eq!(
+            client.probes_sent_early.load(Ordering::SeqCst),
+            0,
+            "the probe was issued while the metadata response was still pending"
+        );
+        assert!(info.fast_download);
+    }
+
+    /// Records whether a ranged request is sent before the metadata one answered.
+    #[derive(Clone, Default)]
+    struct OrderingClient {
+        metadata_answered: Arc<AtomicBool>,
+        probes_sent_early: Arc<AtomicUsize>,
+        body_reads: Arc<AtomicUsize>,
+    }
+
+    struct OrderingRequestBuilder {
+        url: Url,
+        ranged: bool,
+        client: OrderingClient,
+    }
+
+    impl HttpClient for OrderingClient {
+        type RequestBuilder = OrderingRequestBuilder;
+
+        fn get(&self, url: Url, range: Option<fast_pull::ProgressEntry>) -> Self::RequestBuilder {
+            OrderingRequestBuilder {
+                url,
+                ranged: range.is_some(),
+                client: self.clone(),
+            }
+        }
+    }
+
+    impl HttpRequestBuilder for OrderingRequestBuilder {
+        type Response = FixtureResponse;
+        type RequestError = FixtureError;
+
+        async fn send(self) -> PullResult<Self::Response, Self::RequestError> {
+            let mut headers = HashMap::new();
+            if self.ranged {
+                if !self.client.metadata_answered.load(Ordering::SeqCst) {
+                    self.client.probes_sent_early.fetch_add(1, Ordering::SeqCst);
+                }
+                headers.insert("content-range".to_string(), "bytes 0-0/1024".to_string());
+            } else {
+                // Hold the metadata attempt open so a concurrent probe would get
+                // polled first; issuing it there is exactly what must not happen.
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                self.client.metadata_answered.store(true, Ordering::SeqCst);
+                headers.insert("content-length".to_string(), "1024".to_string());
+            }
+            Ok(FixtureResponse::new(
+                self.url,
+                MapHeaders(headers),
+                self.client.body_reads.clone(),
+            ))
+        }
+    }
+
     #[tokio::test]
     async fn exhausted_probe_retries_fall_back_to_a_single_stream() {
         // A probe that never answers must not fail a download whose metadata
@@ -829,10 +1108,11 @@ mod tests {
             if !self.ranged {
                 let mut headers = HashMap::new();
                 headers.insert("content-length".to_string(), "1024".to_string());
-                return Ok(FixtureResponse {
-                    url: self.url,
-                    headers: MapHeaders(headers),
-                });
+                return Ok(FixtureResponse::new(
+                    self.url,
+                    MapHeaders(headers),
+                    Arc::new(AtomicUsize::new(0)),
+                ));
             }
 
             self.client.attempts.fetch_add(1, Ordering::SeqCst);
@@ -853,8 +1133,9 @@ mod tests {
     }
 
     /// A server that accepts a connection and never answers must not keep the
-    /// prefetch waiting forever: the probe is bounded by its timeout, retried the
-    /// usual number of times, and then reported as no range support.
+    /// prefetch waiting forever: the probe is bounded by its total time budget,
+    /// so the first hanging attempt spends it, and range support is reported as
+    /// unknown.
     #[cfg(feature = "reqwest")]
     #[tokio::test]
     async fn a_probe_that_never_answers_times_out_into_a_single_stream() {
@@ -903,12 +1184,12 @@ mod tests {
         );
         assert_eq!(
             client.probes(),
-            PROBE_ATTEMPTS,
-            "a timed-out attempt must be retried like a reset"
+            1,
+            "a hanging attempt spends the probe's single budget, so it is not retried"
         );
         assert!(
             elapsed < Duration::from_secs(5),
-            "the probe must end once its timeout budget is spent, took {elapsed:?}"
+            "the probe must end once its total budget is spent, took {elapsed:?}"
         );
         server.abort();
     }
@@ -954,10 +1235,11 @@ mod tests {
             if self.ranged {
                 // A plain `200` without `Content-Range`: no ranges, so the probe
                 // resolves without waiting on the silent server.
-                return Ok(FixtureResponse {
-                    url: self.url,
-                    headers: MapHeaders(HashMap::new()),
-                });
+                return Ok(FixtureResponse::new(
+                    self.url,
+                    MapHeaders(HashMap::new()),
+                    Arc::new(AtomicUsize::new(0)),
+                ));
             }
 
             let mut stream = tokio::net::TcpStream::connect(self.addr)
