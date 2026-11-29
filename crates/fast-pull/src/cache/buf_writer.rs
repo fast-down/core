@@ -29,6 +29,12 @@ use bytes::{Bytes, BytesMut};
 /// for retry and the incoming `bytes` are handed back as `Err((e, bytes))` so the
 /// caller can retry them; this mirrors the other decorators in this module, which
 /// keep failed data internally rather than dropping it.
+///
+/// # Drop
+/// Unlike `std::io::BufWriter`, dropping does **not** flush: the buffered run (at
+/// most `capacity` bytes) is discarded without an error, which matches the engine's
+/// abort semantics (an aborted session is supposed to drop its unflushed buffer).
+/// Any other caller must call [`flush`](Pusher::flush) itself.
 #[derive(Debug)]
 pub struct BufWriterPusher<P> {
     inner: P,
@@ -65,11 +71,11 @@ impl<P: Pusher> BufWriterPusher<P> {
         }
         let start = self.run_start;
         let len = self.buf.len();
-        // `BytesMut::split()` yields the filled prefix as a `Bytes` (O(1)). The
-        // allocation goes with that `Bytes`, so `self.buf` is left empty **and
-        // without capacity**: the next run starts from scratch and reallocates
-        // on its first write. Keeping the capacity would mean copying the chunk
-        // instead, which is exactly what this decorator avoids.
+        // `BytesMut::split()` yields the filled prefix as a `Bytes` (O(1)) and
+        // advances `self.buf` past it, so `self.buf` is left empty while keeping
+        // whatever capacity the run did not fill (none when it filled the buffer
+        // exactly). The next run reuses that tail capacity instead of
+        // reallocating, and no copy is involved either way.
         let chunk: Bytes = self.buf.split().freeze();
         match self.inner.push(&(start..start + len as u64), chunk) {
             Ok(()) => Ok(()),
