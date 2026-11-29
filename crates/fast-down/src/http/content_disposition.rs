@@ -10,7 +10,8 @@ use std::{iter::Peekable, str::Chars};
 /// Parsed `Content-Disposition` header, extracting the `filename` parameter.
 ///
 /// Supports both `filename="..."` (quoted) and `filename*=UTF-8''...` (RFC 5987)
-/// encoding. When both are present, `filename*` takes precedence.
+/// encoding. When both are present, a non-empty `filename*` takes precedence;
+/// an empty one names nothing and leaves `filename` in place.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ContentDisposition {
     /// The filename parameter, if the header carried one.
@@ -84,7 +85,9 @@ impl ContentDisposition {
             }
         }
         Self {
-            filename: filename_star.or(filename),
+            // An empty `filename*` names nothing, so it must not discard a valid
+            // `filename` (`UTF-8''` with no text is valid syntax).
+            filename: filename_star.filter(|name| !name.is_empty()).or(filename),
         }
     }
 
@@ -284,20 +287,26 @@ mod tests {
     }
 
     #[test]
-    fn filename_star_empty_value_overrides_filename_with_empty() {
-        // `filename*=UTF-8''` (empty encoded text) parses to Some(""), and
-        // `filename_star.or(filename)` prefers it over a valid `filename`,
-        // yielding an empty filename. (`prefetch::get_filename` filters empty
-        // names, so the higher layer is unaffected.)
+    fn filename_star_empty_value_falls_back_to_filename() {
+        // `filename*=UTF-8''` (empty encoded text) names nothing, so it must not
+        // discard the valid `filename` beside it.
         let s = r#"attachment; filename="fallback.txt"; filename*=UTF-8''"#;
-        assert_eq!(ContentDisposition::parse(s).filename.as_deref(), Some(""));
+        assert_eq!(
+            ContentDisposition::parse(s).filename.as_deref(),
+            Some("fallback.txt")
+        );
+        // With no `filename` to fall back to there is no name at all.
+        assert_eq!(
+            ContentDisposition::parse("attachment; filename*=UTF-8''").filename,
+            None
+        );
     }
 
     #[test]
     fn test_filename_star_single_decode_is_correct() {
         // The parser percent-decodes `filename*` exactly once: `%25100`
-        // (the server-intended literal "%100") decodes to "%100". The
-        // double-decode bug lives in `prefetch::get_filename`, not here.
+        // (the server-intended literal "%100") decodes to "%100".
+        // `prefetch::get_filename` does not decode the parsed value again.
         let s = "attachment; filename*=UTF-8''%25100";
         assert_eq!(
             ContentDisposition::parse(s).filename,
