@@ -443,6 +443,35 @@ async fn classify(
     let validation = old.validate(info);
     let part = old.part_state(&tmp).await;
 
+    match part {
+        // A `.part` shorter than the recorded progress is unsafe to continue
+        // whatever the identity verdict says: the sink would extend it with
+        // zeros over the missing span and the run would still report completion.
+        // Report the truncation (over a possible identity change) so a `Forced`
+        // policy, which accepts a same-size identity change, cannot force a
+        // resume over the missing bytes.
+        PartState::Short { actual, recorded } => {
+            return (
+                old,
+                ResumeOutcome::Mismatch(StateError::Truncated {
+                    actual_size: actual,
+                    recorded_size: recorded,
+                }),
+            );
+        }
+        // Nothing to continue: the `.part` is gone, or no progress is recorded
+        // (whatever the file holds). There is no byte to splice, so downloading
+        // the whole file over the same location is safe whatever the identity or
+        // the range probe says. Answered before both verdicts: an identity
+        // change or an unanswered probe must not turn "nothing to resume" into a
+        // refusal, and a `Forced` resume of a missing `.part` would otherwise
+        // reach a sink that never creates the file.
+        PartState::Missing | PartState::Empty => {
+            return (fresh_record(), ResumeOutcome::Fresh);
+        }
+        PartState::Ready => {}
+    }
+
     // The caller's URL always wins; the identity is only refreshed when the
     // state still describes this file, so a `Mismatch` keeps its self-consistent
     // old identity.
@@ -479,26 +508,10 @@ async fn classify(
         );
     }
 
-    match (validation, part) {
-        // A `.part` shorter than the recorded progress is unsafe to continue
-        // whatever the identity verdict says: the sink would extend it with
-        // zeros over the missing span and the run would still report completion.
-        // Report the truncation (over a possible identity change) so a `Forced`
-        // policy, which accepts a same-size identity change, cannot force a
-        // resume over the missing bytes.
-        (_, PartState::Short { actual, recorded }) => (
-            old,
-            ResumeOutcome::Mismatch(StateError::Truncated {
-                actual_size: actual,
-                recorded_size: recorded,
-            }),
-        ),
-        (Err(e), _) => (old, ResumeOutcome::Mismatch(e)),
-        // Nothing to continue: the `.part` is gone, or no progress is recorded
-        // (whatever the file holds). Start a fresh download over the same
-        // location instead of a 0% resume.
-        (Ok(()), PartState::Empty | PartState::Missing) => (fresh_record(), ResumeOutcome::Fresh),
-        (Ok(()), PartState::Ready) => (old, ResumeOutcome::Resumable),
+    match validation {
+        Err(e) => (old, ResumeOutcome::Mismatch(e)),
+        // The `.part` is ready and the identity still matches: continue from it.
+        Ok(()) => (old, ResumeOutcome::Resumable),
     }
 }
 
@@ -717,6 +730,102 @@ mod tests {
             0,
             "unrecorded bytes must not count as progress"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `.fd` whose `.part` is gone has nothing to splice: the identity change
+    /// and an unanswered probe are both irrelevant, and refusing on them used to
+    /// send a `Forced` resume at a sink that never creates the `.part`.
+    #[tokio::test]
+    async fn a_missing_part_is_fresh_whatever_the_identity_and_probe_say() {
+        let dir = temp_dir("missing_part_verdicts");
+        let fd = dir.join("video.mp4.fd");
+
+        let mut record = Record::new(url(), PartialConfig::default());
+        record.size = 100;
+        record.etag = Some("old".into());
+        record.set_progress(vec![0..64]);
+
+        // Same size, different ETag: a `Forced` resume would accept this.
+        let mut changed = info(100);
+        changed.file_id = FileId::new(Some("new"), None);
+        let (fresh, outcome) = classify(
+            record.clone(),
+            &url(),
+            &changed,
+            &PartialConfig::default(),
+            None,
+            &fd,
+            fresh_record,
+        )
+        .await;
+        assert!(
+            matches!(outcome, ResumeOutcome::Fresh),
+            "a `.part` that does not exist has nothing to resume, got {outcome:?}"
+        );
+        assert_eq!(
+            fresh.progress().len(),
+            0,
+            "a fresh plan must not keep the old progress"
+        );
+
+        // An unanswered probe is the other verdict that used to win.
+        let mut unknown = info(100);
+        unknown.range_probe = RangeProbe::Unknown;
+        let (_, outcome) = classify(
+            record,
+            &url(),
+            &unknown,
+            &PartialConfig::default(),
+            None,
+            &fd,
+            fresh_record,
+        )
+        .await;
+        assert!(
+            matches!(outcome, ResumeOutcome::Fresh),
+            "an unanswered probe must not block a pair with no `.part`, got {outcome:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Truncation stays a mismatch even when the identity changed: the sink
+    /// would zero-fill the missing span and the run would still report success.
+    #[tokio::test]
+    async fn a_short_part_is_truncated_over_an_identity_change() {
+        let dir = temp_dir("short_part_identity");
+        let fd = dir.join("video.mp4.fd");
+        std::fs::write(crate::utils::part_path(&fd), vec![0u8; 16]).unwrap();
+
+        let mut record = Record::new(url(), PartialConfig::default());
+        record.size = 100;
+        record.etag = Some("old".into());
+        record.set_progress(vec![0..64]);
+
+        let mut changed = info(100);
+        changed.file_id = FileId::new(Some("new"), None);
+        let (_, outcome) = classify(
+            record,
+            &url(),
+            &changed,
+            &PartialConfig::default(),
+            None,
+            &fd,
+            fresh_record,
+        )
+        .await;
+        assert!(
+            matches!(
+                outcome,
+                ResumeOutcome::Mismatch(StateError::Truncated {
+                    actual_size: 16,
+                    recorded_size: 64
+                })
+            ),
+            "got {outcome:?}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
