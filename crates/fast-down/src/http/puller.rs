@@ -111,6 +111,9 @@ fn reject_wrong_start<Client: HttpClient>(
 
 impl<Client: HttpClient> Puller for HttpPuller<Client> {
     type Error = HttpError<Client>;
+    // The body is one state machine: request, head validation, then a stream whose
+    // every early exit has to report rather than look like a clean EOF.
+    #[allow(clippy::too_many_lines)]
     async fn pull(
         &mut self,
         range: Option<&ProgressEntry>,
