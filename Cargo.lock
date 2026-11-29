@@ -355,6 +355,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "inherit-config",
+ "libc",
  "parking_lot",
  "path_helper",
  "reqwest",

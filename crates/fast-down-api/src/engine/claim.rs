@@ -12,12 +12,15 @@
 //! Keys are normalized first (see `utils::path_key`), so `./out.fd`,
 //! `dir/../out.fd` and `OUT.FD` all name one pair.
 //!
-//! The locked file lives under `<temp>/fast-down-locks` and is named after a
-//! hash of the key, so a download directory never gains a stray `.lock`. It is
-//! left in place because deleting it would race a process that already opened
-//! it; the lock itself disappears with the last handle. Because that file is in
-//! `temp_dir()`, the lock's semantics do not depend on the filesystem the
-//! download writes to.
+//! The locked file lives under a per-user directory in the system temp
+//! (`<temp>/fast-down-locks-<uid>` on Unix, `<temp>/fast-down-locks` elsewhere)
+//! and is named after a hash of the key, so a download directory never gains a
+//! stray `.lock`. On Unix the directory is created `0700` and an existing one
+//! owned by another user is refused, so a shared temp cannot make the claim fail
+//! for everyone or let someone else pre-own the locks. It is left in place
+//! because deleting it would race a process that already opened it; the lock
+//! itself disappears with the last handle. Because that file is in `temp_dir()`,
+//! the lock's semantics do not depend on the filesystem the download writes to.
 
 use crate::utils::path_key;
 use fs4::TryLockError;
@@ -29,13 +32,89 @@ use std::{
 };
 
 /// Directory holding every lock file, created on first use.
-static LOCK_DIR: LazyLock<PathBuf> = LazyLock::new(|| std::env::temp_dir().join("fast-down-locks"));
+///
+/// Per user on Unix: one directory in a shared temp would be created by whoever
+/// ran first (typically `0755`), and every other user would then get `EACCES`,
+/// or could pre-create it. On Windows `%TEMP%` is already per user.
+static LOCK_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
+    let base = std::env::temp_dir();
+    #[cfg(unix)]
+    {
+        base.join(format!("fast-down-locks-{}", unix::uid()))
+    }
+    #[cfg(not(unix))]
+    {
+        base.join("fast-down-locks")
+    }
+});
 
 /// One run's exclusive hold on a `.fd` path, released on drop.
 #[derive(Debug)]
 pub struct Claim {
     /// The locked handle; closing it releases the OS lock.
     file: File,
+}
+
+/// Create the lock directory if needed and verify it is safe to use.
+///
+/// On Unix the directory must be a real directory owned by this user with mode
+/// `0700`: a temp directory shared with other users must not decide whether this
+/// process can lock, and must not let another user plant the directory the locks
+/// would go into.
+fn ensure_lock_dir() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+        if let Err(e) = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&*LOCK_DIR)
+            && !LOCK_DIR.is_dir()
+        {
+            return Err(e);
+        }
+        let meta = std::fs::symlink_metadata(&*LOCK_DIR)?;
+        if !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "the lock directory {} is not a directory",
+                    LOCK_DIR.display()
+                ),
+            ));
+        }
+        if meta.uid() != unix::uid() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "the lock directory {} is owned by another user",
+                    LOCK_DIR.display()
+                ),
+            ));
+        }
+        if meta.permissions().mode() & 0o777 != 0o700 {
+            std::fs::set_permissions(&*LOCK_DIR, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&*LOCK_DIR)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+mod unix {
+    /// The effective user id, naming this user's private lock directory.
+    pub(super) fn uid() -> u32 {
+        // SAFETY: `getuid` takes no arguments, cannot fail, and is always
+        // available on the Unix targets this crate builds for.
+        //
+        // `uid_t` is `u32` on every mainstream Unix; the cast keeps the exotic
+        // `i32`/`u16` aliases compiling too.
+        #[allow(clippy::unnecessary_cast)]
+        let uid = unsafe { libc::getuid() as u32 };
+        uid
+    }
 }
 
 /// The lock file paired with `key`.
@@ -61,7 +140,7 @@ fn lock_path(key: &Path) -> PathBuf {
 /// locked; the caller reports that rather than silently running unprotected.
 pub fn claim(fd_path: &Path) -> io::Result<Option<Claim>> {
     let key = path_key(fd_path);
-    std::fs::create_dir_all(&*LOCK_DIR)?;
+    ensure_lock_dir()?;
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -193,5 +272,24 @@ mod tests {
         std::fs::create_dir_all(&*LOCK_DIR).unwrap();
         std::fs::write(lock_path(&path_key(&path)), b"").unwrap();
         assert!(claim(&path).unwrap().is_some());
+    }
+
+    /// On a shared temp the lock directory has to belong to this user and be
+    /// private: one created `0755` by whoever ran first would otherwise make
+    /// every other user's `claim` fail.
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_directory_is_private_to_this_user() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let claim = claim(&fd_path("private")).unwrap().unwrap();
+        let meta = std::fs::metadata(&*LOCK_DIR).unwrap();
+        assert_eq!(meta.uid(), unix::uid(), "the locks belong to this user");
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o700,
+            "only this user may enter the lock directory"
+        );
+        drop(claim);
     }
 }
