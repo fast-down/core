@@ -5,21 +5,76 @@ use crate::{
 };
 use bytes::Bytes;
 
-/// File pusher combining [`CacheSeqPusher`] with [`StdFilePusher`].
+/// File pusher combining [`CacheSeqPusher`] with [`BufWriterPusher`] and
+/// [`StdFilePusher`].
 ///
 /// Provides out-of-order reordering on top of standard file I/O.
 ///
-/// The size and sync-all flag go to [`StdFilePusher::new`]; the write buffer
-/// size goes to [`BufWriterPusher`] and the watermarks to [`CacheSeqPusher`].
+/// The size and sync-all flag go to [`StdFilePusher::new`], which truncates or
+/// extends the file to exactly `size`; the write buffer size goes to
+/// [`BufWriterPusher`] and the watermarks to [`CacheSeqPusher`]. The three size
+/// knobs are validated by [`CacheFilePusher::new`].
 #[derive(Debug)]
 pub struct CacheFilePusher {
     inner: CacheSeqPusher<BufWriterPusher<StdFilePusher>>,
+}
+
+/// Largest value accepted for a buffer or watermark knob.
+///
+/// `BytesMut::with_capacity` panics above `isize::MAX`, and keeping every knob at
+/// or below it also keeps `buf.len() + bytes.len()` from overflowing.
+/// `usize::MAX / 2` is `isize::MAX` on every Rust target.
+const MAX_TUNING: usize = usize::MAX / 2;
+
+/// Reject tuning values that would degrade silently or panic later.
+///
+/// A zero write buffer silently turns the buffer into a pass-through, a zero
+/// high watermark evicts on every push, and a huge value panics inside
+/// `BytesMut::with_capacity`. All three are configuration mistakes, so they are
+/// reported at construction instead of much later (or not at all).
+fn validate_tuning(
+    high_watermark: usize,
+    low_watermark: usize,
+    buffer_size: usize,
+) -> std::io::Result<()> {
+    let invalid = |message: String| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            message,
+        ))
+    };
+    if buffer_size == 0 {
+        return invalid("the write buffer size must be at least 1 byte".to_owned());
+    }
+    if buffer_size > MAX_TUNING {
+        return invalid(format!(
+            "the write buffer size {buffer_size} exceeds the largest supported value {MAX_TUNING}"
+        ));
+    }
+    if high_watermark == 0 {
+        return invalid("the cache high watermark must be at least 1 byte".to_owned());
+    }
+    if high_watermark > MAX_TUNING {
+        return invalid(format!(
+            "the cache high watermark {high_watermark} exceeds the largest supported value {MAX_TUNING}"
+        ));
+    }
+    if low_watermark > high_watermark {
+        return invalid(format!(
+            "the cache low watermark {low_watermark} must not exceed the high watermark \
+             {high_watermark}"
+        ));
+    }
+    Ok(())
 }
 
 impl CacheFilePusher {
     /// # Errors
     /// 1. Returns an error if `fs::set_len` fails.
     /// 2. Returns an error if [`StdFilePusher`] initialization fails.
+    /// 3. Returns [`ErrorKind::InvalidInput`](std::io::ErrorKind::InvalidInput)
+    ///    if a tuning value is unusable: `buffer_size` or `high_watermark` is
+    ///    zero, either exceeds `isize::MAX`, or `low_watermark > high_watermark`.
     pub async fn new(
         file: tokio::fs::File,
         size: u64,
@@ -28,6 +83,7 @@ impl CacheFilePusher {
         low_watermark: usize,
         buffer_size: usize,
     ) -> std::io::Result<Self> {
+        validate_tuning(high_watermark, low_watermark, buffer_size)?;
         let file_pusher =
             BufWriterPusher::new(StdFilePusher::new(file, size, sync_all).await?, buffer_size);
         let inner = CacheSeqPusher::new(file_pusher, high_watermark, low_watermark);
@@ -91,5 +147,59 @@ mod tests {
             .read_to_end(&mut file_content)
             .unwrap();
         assert_eq!(file_content, b"\0\x00234\0\0\0\0\0");
+    }
+
+    #[tokio::test]
+    async fn test_cache_file_pusher_rejects_unusable_tuning() {
+        // Zero degrades silently (unbuffered writes / eviction on every push),
+        // an out-of-range value panics inside `BytesMut::with_capacity`, and a
+        // low watermark above the high one disables high-watermark eviction.
+        // All of them must be rejected at construction instead.
+        let cases: &[(usize, usize, usize, &str)] = &[
+            (1024, 512, 0, "zero write buffer"),
+            (1024, 512, usize::MAX, "huge write buffer"),
+            (0, 0, 1024, "zero high watermark"),
+            (usize::MAX, 0, 1024, "huge high watermark"),
+            (1024, 2048, 1024, "low above high"),
+        ];
+        for &(high, low, buffer, what) in cases {
+            let temp_file = NamedTempFile::new().unwrap();
+            let err = CacheFilePusher::new(
+                temp_file.reopen().unwrap().into(),
+                10,
+                false,
+                high,
+                low,
+                buffer,
+            )
+            .await
+            .expect_err(what);
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "{what} must be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cache_file_pusher_truncates_an_existing_file() {
+        // `size` is authoritative: an existing file is cut to it rather than
+        // keeping stale bytes past the end.
+        let temp_file = NamedTempFile::new().unwrap();
+        let path = temp_file.path().to_path_buf();
+        std::fs::write(&path, b"0123456789abcdef").unwrap();
+        let pusher = CacheFilePusher::new(
+            temp_file.reopen().unwrap().into(),
+            4,
+            false,
+            1024,
+            512,
+            1024,
+        )
+        .await
+        .unwrap();
+        drop(pusher);
+        assert_eq!(std::fs::read(&path).unwrap().len(), 4);
     }
 }
