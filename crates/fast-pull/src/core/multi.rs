@@ -31,6 +31,10 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
     pub concurrent: usize,
     /// Delay before retrying a failed pull or push.
     ///
+    /// Also paces re-requesting a range whose pull stream ended before it was
+    /// complete ([`download_multi`] only; [`download_single`](crate::single::download_single)
+    /// ends the download instead).
+    ///
     /// [`Duration::ZERO`] disables the backoff: a failed pull or push is retried
     /// immediately, as fast as the loop can spin. Combined with a zero
     /// [`stall_timeout`](Self::stall_timeout), which turns the watchdog off, a
