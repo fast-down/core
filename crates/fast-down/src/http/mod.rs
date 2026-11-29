@@ -14,7 +14,10 @@
 //!
 //! Most users do not use these types directly; instead they use
 //! `FastDownPuller` (from the `fast-puller` feature), which wraps
-//! [`HttpPuller`] with a smart-redirecting `reqwest` client.
+//! [`HttpPuller`] with a smart-redirecting `reqwest` client. `FastDownPuller`
+//! only pulls: resolving [`crate::UrlInfo`] is a separate step, done by calling
+//! [`Prefetch::prefetch`] on an [`HttpClient`] (the `fast-puller` feature's
+//! `build_client` returns one).
 
 mod content_disposition;
 pub mod manual_redirect;

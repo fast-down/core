@@ -76,47 +76,122 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::time::Duration;
     use url::Url;
 
-    use fast_down::{FileId, Proxy};
-    use fast_down::fast_puller::{FastDownPuller, FastDownPullerOptions};
-    use fast_pull::StdFilePusher;
-    use fast_pull::multi::{DownloadOptions, download_multi};
+    use fast_down::http::{Prefetch, PrefetchOptions};
+    use fast_down::multi::{DownloadOptions, download_multi};
+    use fast_down::single::{self, download_single};
+    use fast_down::{
+        Event, Proxy, StdFilePusher,
+        fast_puller::{CookieStore, FastDownPuller, FastDownPullerOptions, build_client},
+    };
 
     let url = Url::parse("https://example.com/large.bin")?;
+    // Resolve the size and range support before splitting the file into
+    // chunks: `0..u64::MAX` is not "the rest of the file" to the engine, it is
+    // a chunk the server keeps answering with 416.
+    let client = build_client(
+        Default::default(),
+        Proxy::System,
+        false,
+        false,
+        &CookieStore::default(),
+        None,
+        10,
+        Duration::from_secs(10),
+    )?;
+    let (info, response) = client
+        .prefetch(
+            url,
+            PrefetchOptions::new(
+                Duration::from_secs(10),
+                Duration::from_secs(60),
+                3,
+                Duration::from_millis(200),
+            ),
+        )
+        .await
+        // The pull result carries the optional `Retry-After`; the error is what
+        // the caller acts on.
+        .map_err(|(error, _retry_after)| error)?;
+    // The puller issues its own first request; dropping the metadata response
+    // keeps the example free of `parking_lot` types.
+    drop(response);
+
     let file = tokio::fs::File::create("large.bin").await?;
-    // `0` lets the file grow as chunks land; pass `info.size` from the resolved
-    // `UrlInfo` to pre-size it instead. The last argument fsyncs on flush.
-    let pusher = StdFilePusher::new(file, /* size */ 0, /* sync_all */ false).await?;
+    // Pre-size the file when the size is known; `0` lets it grow otherwise.
+    // The last argument fsyncs on flush.
+    let pusher = StdFilePusher::new(file, info.size, /* sync_all */ false).await?;
 
     let puller = FastDownPuller::new(FastDownPullerOptions {
-        url,
+        url: info.final_url.clone(),
         headers: Arc::new(Default::default()),
         proxy: Proxy::System,
         accept_invalid_certs: false,
         accept_invalid_hostnames: false,
         cookie_store: Default::default(),
-        file_id: FileId::default(),
+        file_id: info.file_id.clone(),
         resp: None,
         available_ips: Arc::from(Vec::<std::net::IpAddr>::new()),
         max_redirects: 10,
         connect_timeout: Duration::from_secs(10),
     })?;
 
-    let result = download_multi(
-        puller,
-        pusher,
-        DownloadOptions {
-            download_chunks: vec![0..u64::MAX].into_iter(),
-            concurrent: 8,
-            retry_gap: Duration::from_secs(1),
-            pull_timeout: Duration::from_secs(30),
-            stall_timeout: Duration::from_secs(60),
-            push_queue_cap: 1024,
-            min_chunk_size: 1 << 20,
-            max_speculative: 3,
-        },
-    );
+    // A known size plus range support is the multi-stream path; a server that
+    // refuses ranges (or never declared a size) needs the single-stream one.
+    let result = if info.fast_download {
+        download_multi(
+            puller,
+            pusher,
+            DownloadOptions {
+                download_chunks: vec![0..info.size].into_iter(),
+                concurrent: 8,
+                retry_gap: Duration::from_secs(1),
+                pull_timeout: Duration::from_secs(30),
+                stall_timeout: Duration::from_secs(60),
+                push_queue_cap: 1024,
+                min_chunk_size: 1 << 20,
+                max_speculative: 3,
+            },
+        )
+    } else {
+        download_single(
+            puller,
+            pusher,
+            single::DownloadOptions {
+                retry_gap: Duration::from_secs(1),
+                push_queue_cap: 1024,
+                stall_timeout: Duration::from_secs(60),
+                max_unproductive_attempts: 3,
+            },
+        )
+    };
 
-    while result.recv().await.is_ok() {}
+    // The event stream is how a failure surfaces. Draining it without looking,
+    // or dropping `result`, silently turns a failed download into a clean exit.
+    let mut failed = false;
+    while let Ok(event) = result.recv().await {
+        match event {
+            Event::PullError(_, error) => {
+                eprintln!("pull failed: {error}");
+                failed = true;
+            }
+            Event::PushError(_, _, error) => {
+                eprintln!("push failed: {error}");
+                failed = true;
+            }
+            Event::FlushError(error) => {
+                eprintln!("flush failed: {error}");
+                failed = true;
+            }
+            Event::Stalled(timeout) => {
+                eprintln!("no progress for {timeout:?}");
+                failed = true;
+            }
+            _ => {}
+        }
+    }
+    if failed {
+        return Err(std::io::Error::other("download failed").into());
+    }
     Ok(())
 }
 
@@ -124,7 +199,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn main() {}
 ```
 
-For a sequential, single-threaded download, swap `download_multi` for
-`fast_pull::single::download_single` and use `fast_pull::single::DownloadOptions`
+A sequential, single-threaded download uses
+`fast_down::single::download_single` and `fast_down::single::DownloadOptions`
 (which has `retry_gap`, `push_queue_cap`, `stall_timeout`, and
-`max_unproductive_attempts`).
+`max_unproductive_attempts`). The example above switches to it whenever the
+resource's size or range support is unknown, because the multi-stream entry
+point needs the chunk list it can only build from both.

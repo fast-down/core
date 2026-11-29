@@ -1,7 +1,8 @@
 //! Resolution of downloadable-resource metadata from an initial HTTP request.
 //!
-//! After a `FastDownPuller` performs a prefetch, it produces a
-//! [`UrlInfo`] describing the resource (size, name, content type, range support)
+//! An HTTP metadata prefetch (the `http` module's `Prefetch`, not
+//! `FastDownPuller`, which only pulls) produces a [`UrlInfo`] describing the
+//! resource (size, name, content type, range support)
 //! together with a [`FileId`] (derived from the `ETag` / `Last-Modified`
 //! headers) used to detect when a previously-downloaded file is still valid for
 //! incremental/resumable downloads.
@@ -16,9 +17,18 @@ use url::Url;
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub struct UrlInfo {
-    /// Total size of the resource in bytes, taken from the `Content-Length` header (0 if absent).
+    /// Total size of the resource in bytes.
+    ///
+    /// Taken from the metadata response's `Content-Length`; when that response
+    /// is chunked and declares no length, from the complete length in the range
+    /// probe's `Content-Range`. `0` when neither names one.
     pub size: u64,
-    /// Raw filename returned by the server. Sanitize invalid characters before using it safely.
+    /// The suggested filename, exactly as resolved from the response.
+    ///
+    /// The first non-empty of: the `Content-Disposition` `filename*`, its
+    /// `filename`, the percent-decoded last URL path segment, the host with dots
+    /// replaced by underscores, and finally the full URL with dots replaced.
+    /// Sanitize invalid characters before using it as a path.
     #[cfg_attr(
         feature = "sanitize-filename",
         doc = "Use the [`UrlInfo::filename()`] method to sanitize the filename"
