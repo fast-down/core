@@ -50,10 +50,7 @@ pub async fn claim_pair(
         let claim = match claim::claim(&fd_path) {
             Ok(Some(claim)) => claim,
             Ok(None) => continue,
-            Err(e) => {
-                let _ = tx.send(Event::BuildPusherError(e));
-                return Err(TerminationReason::Failed);
-            }
+            Err(e) => return Err(report_claim_error(tx, e)),
         };
         match open_create_new().open(&tmp_path).await {
             Ok(_) => match open_create_new().open(&fd_path).await {
@@ -83,12 +80,38 @@ pub async fn claim_pair(
     unreachable!("iter_stem is infinite")
 }
 
+/// Report a claim failure and stop the run.
+///
+/// A `None` from [`claim`](claim::claim) is a live owner and is handled by trying
+/// the next stem; an `Err` means the lock mechanism itself is unusable. That is
+/// [`Event::ClaimUnavailable`] (the lock file could not be created, opened, or
+/// locked, or the lock directory is unsafe), not a failure to open the output
+/// sink — reporting it as [`Event::BuildPusherError`] would blame the wrong path
+/// and lose the "retrying this run later can succeed" hint.
+fn report_claim_error(tx: &Tx, error: io::Error) -> TerminationReason {
+    let _ = tx.send(Event::ClaimUnavailable(error));
+    TerminationReason::Failed
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
 
+    /// The common (unpinned) start path must not report a broken claim as a
+    /// sink-open failure.
+    #[tokio::test]
+    async fn a_claim_failure_is_reported_as_claim_unavailable() {
+        let (tx, rx) = crate::create_channel();
+        let reason = report_claim_error(&tx, io::Error::other("lock directory unusable"));
+        assert_eq!(reason, TerminationReason::Failed);
+        drop(tx);
+        assert!(
+            matches!(rx.recv().await, Ok(Event::ClaimUnavailable(_))),
+            "a claim that cannot be set up must surface as ClaimUnavailable"
+        );
+    }
     /// Losing the claim for a stem must create nothing there: the winner may be
     /// about to persist its state under that very name, and deleting a pair this
     /// run never owned would take that state with it.
