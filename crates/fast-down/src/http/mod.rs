@@ -202,6 +202,15 @@ pub(crate) fn content_encoding(headers: &impl HttpHeaders) -> Option<String> {
     Some(encoding.to_string())
 }
 
+/// The body length a response's `Content-Length` declares, if it carries a
+/// parseable one.
+pub(crate) fn declared_body_length(headers: &impl HttpHeaders) -> Option<u64> {
+    headers
+        .get("content-length")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+}
+
 /// Errors that can occur during HTTP download operations.
 ///
 /// Maps to the various stages of an HTTP request: building, streaming chunks,

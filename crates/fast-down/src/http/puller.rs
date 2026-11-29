@@ -13,7 +13,7 @@
 
 use crate::http::{
     ContentRange, FileId, GetResponse, HttpClient, HttpError, HttpHeaders, HttpRequestBuilder,
-    HttpResponse, content_encoding,
+    HttpResponse, content_encoding, declared_body_length,
 };
 use async_stream::stream;
 use fast_pull::{ProgressEntry, PullResult, PullStream, Puller};
@@ -218,7 +218,13 @@ impl<Client: HttpClient> Puller for HttpPuller<Client> {
         {
             return Err((HttpError::MismatchedBody(new_file_id, current), None));
         }
-        let expected_end = requested_end.or(resource_len);
+        // A `200` has no `Content-Range`, so its `Content-Length` is the only
+        // statement of the expected length; without it an early stop is a clean
+        // EOF and a truncated body passes as a completed download.
+        let declared_body_len = declared_body_length(current.headers());
+        let expected_end = requested_end
+            .or(resource_len)
+            .or_else(|| declared_body_len.map(|len| start.saturating_add(len)));
 
         Ok(Box::pin(stream! {
             // One response per call. Retrying is the engine's job: a chunk error ends
@@ -838,13 +844,22 @@ mod tests {
     struct EndingClient {
         body_len: usize,
         content_range: Option<&'static str>,
+        content_length: Option<&'static str>,
     }
     impl EndingClient {
         fn new(body_len: usize, content_range: Option<&'static str>) -> Self {
             Self {
                 body_len,
                 content_range,
+                content_length: None,
             }
+        }
+
+        /// Make the response carry a `Content-Length`, as a `200` does when the
+        /// whole body is framed rather than chunked.
+        fn with_content_length(mut self, length: &'static str) -> Self {
+            self.content_length = Some(length);
+            self
         }
     }
     impl HttpClient for EndingClient {
@@ -862,7 +877,12 @@ mod tests {
         ) -> impl Future<Output = PullResult<Self::Response, Self::RequestError>> + Send {
             let body_len = self.0.body_len;
             let content_range = self.0.content_range;
-            std::future::ready(Ok(EndingResponse::new(body_len, content_range)))
+            let content_length = self.0.content_length;
+            std::future::ready(Ok(EndingResponse::new(
+                body_len,
+                content_range,
+                content_length,
+            )))
         }
     }
     #[derive(Debug)]
@@ -872,24 +892,35 @@ mod tests {
         headers: EndingHeaders,
     }
     impl EndingResponse {
-        fn new(body_len: usize, content_range: Option<&'static str>) -> Self {
+        fn new(
+            body_len: usize,
+            content_range: Option<&'static str>,
+            content_length: Option<&'static str>,
+        ) -> Self {
             Self {
                 url: Url::parse("http://mock-url").unwrap(),
                 remaining: body_len,
-                headers: EndingHeaders { content_range },
+                headers: EndingHeaders {
+                    content_range,
+                    content_length,
+                },
             }
         }
     }
-    /// Only `content-range` is ever present; its value is the fixture's verbatim.
+    /// Only `content-range` and `content-length` are ever present; their values
+    /// are the fixture's verbatim.
     #[derive(Debug)]
     struct EndingHeaders {
         content_range: Option<&'static str>,
+        content_length: Option<&'static str>,
     }
     impl HttpHeaders for EndingHeaders {
         type GetHeaderError = MockError;
         fn get(&self, header: &str) -> Result<Cow<'_, str>, Self::GetHeaderError> {
-            match (header, self.content_range) {
-                ("content-range", Some(value)) => Ok(Cow::Borrowed(value)),
+            match (header, self.content_range, self.content_length) {
+                ("content-range", Some(value), _) | ("content-length", _, Some(value)) => {
+                    Ok(Cow::Borrowed(value))
+                }
                 _ => Err(MockError),
             }
         }
@@ -1065,6 +1096,52 @@ mod tests {
             }
         }
         assert_eq!(total, 50);
+    }
+
+    /// A `200` carries no `Content-Range`, but its `Content-Length` still says
+    /// how long the body should be. A body that stops short of it is truncated,
+    /// and accepting the clean EOF would report a partial file as complete.
+    #[tokio::test]
+    async fn a_200_body_that_stops_before_its_content_length_is_irrecoverable() {
+        let url = Url::parse("http://localhost").unwrap();
+        let mut puller = HttpPuller::new(
+            Arc::new(url),
+            EndingClient::new(50, None).with_content_length("100"),
+            None,
+            FileId::new(None, None),
+        );
+        let mut stream = Puller::pull(&mut puller, None).await.unwrap();
+        assert_eq!(stream.try_next().await.unwrap().unwrap().len(), 50);
+        assert!(
+            matches!(
+                stream.try_next().await,
+                Err((HttpError::Irrecoverable, None))
+            ),
+            "a body short of its Content-Length must be Irrecoverable, not EOF"
+        );
+    }
+
+    /// Control: a `200` whose body matches its `Content-Length` still ends
+    /// cleanly.
+    #[tokio::test]
+    async fn a_200_body_that_matches_its_content_length_ends_cleanly() {
+        let url = Url::parse("http://localhost").unwrap();
+        let mut puller = HttpPuller::new(
+            Arc::new(url),
+            EndingClient::new(100, None).with_content_length("100"),
+            None,
+            FileId::new(None, None),
+        );
+        let mut stream = Puller::pull(&mut puller, None).await.unwrap();
+        let mut total = 0;
+        loop {
+            match stream.try_next().await {
+                Ok(Some(chunk)) => total += chunk.len(),
+                Ok(None) => break,
+                Err(e) => panic!("a body that matches its length must end cleanly, got {e:?}"),
+            }
+        }
+        assert_eq!(total, 100);
     }
 
     /// A slice rooted at 0 used to skip the `Content-Range` check because its
