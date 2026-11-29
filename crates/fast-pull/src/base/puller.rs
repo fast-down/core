@@ -68,12 +68,17 @@ pub trait PullerError: std::error::Error + Send + Sync + Unpin + 'static {
     /// There is no attempt limit on that path: a puller that fails forever keeps
     /// being retried until the session is cancelled or the stall watchdog
     /// ([`stall_timeout`](crate::multi::DownloadOptions::stall_timeout)) ends it.
+    /// [`download_single`](crate::single::download_single) additionally bounds
+    /// consecutive restarts that do not beat the furthest byte reached
+    /// ([`max_unproductive_attempts`](crate::single::DownloadOptions::max_unproductive_attempts)).
     ///
-    /// The default (`false`) means the error is recoverable and the stream is
-    /// polled again after the backoff. Implementors **must** override this to
-    /// return `true` for errors that leave the stream unusable.
+    /// The default (`true`) is deliberately the safe direction: an implementor
+    /// that forgets to override it abandons the current stream after the backoff
+    /// instead of polling a stream that may already be broken. Implementors that
+    /// know a particular failure leaves the stream usable must override this to
+    /// return `false`.
     fn is_irrecoverable(&self) -> bool {
-        false
+        true
     }
 }
 
@@ -101,10 +106,11 @@ mod tests {
     impl PullerError for DefaultErr {}
 
     #[test]
-    fn default_is_irrecoverable_is_false() {
-        // Exercises the default `PullerError::is_irrecoverable` body and the
-        // `Display` impl for `DefaultErr`.
-        assert!(!DefaultErr.is_irrecoverable());
+    fn default_is_irrecoverable_is_true() {
+        // The default must be the safe direction: an implementor that forgets to
+        // override it abandons a possibly broken stream instead of polling it
+        // forever.
+        assert!(DefaultErr.is_irrecoverable());
         assert_eq!(format!("{DefaultErr}"), "default error");
     }
 
@@ -127,10 +133,9 @@ mod tests {
     #[test]
     fn override_is_irrecoverable_is_true() {
         // An error that overrides the method reports `true`, which tells the
-        // engine to drop the current stream instead of polling it again. Pinned
-        // alongside the default `false`.
+        // engine to drop the current stream instead of polling it again.
         assert!(FatalErr.is_irrecoverable());
-        assert!(!DefaultErr.is_irrecoverable());
+        assert!(DefaultErr.is_irrecoverable());
     }
 
     #[test]
