@@ -308,11 +308,14 @@ impl<H: Handle> TaskQueue<H> {
     /// # What it actually does
     ///
     /// - **`threads` is taken literally, clamped only to at least 1.**
-    ///   `set_threads(0, ..)` keeps one worker rather than pausing the pool.
-    ///   Growth is fed by splitting the fattest range, so the pool stops on its
-    ///   own once no range can be split under `min_chunk_size`; how many workers
-    ///   a machine can actually run is the executor's call, not this queue's.
-    ///   `min_chunk_size` is clamped to at least 1.
+    ///   `set_threads(0, ..)` keeps one worker rather than pausing the pool, and
+    ///   there is no upper bound: growth stops only when `waiting` is empty and
+    ///   the fattest range can no longer be split, so the ceiling is the work
+    ///   available, not a constant. With `min_chunk_size == 1` (or unset) that
+    ///   is one worker per remaining unit. [`Executor::execute`] is called under
+    ///   the queue's lock and has no way to refuse a spawn, so callers that take
+    ///   the count from untrusted input must bound it themselves.
+    ///   `min_chunk_size` is clamped to at least 1 as well.
     /// - It first sweeps dead workers out of `running` (`Task::is_alive`), taking
     ///   any unclaimed range they still held back into `waiting`, then
     ///   grows or shrinks toward the requested count.
