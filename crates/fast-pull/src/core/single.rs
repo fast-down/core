@@ -12,6 +12,9 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 /// Options for a single-threaded download.
+///
+/// Not `#[non_exhaustive]`: adding a field is a breaking change for callers that
+/// build it literally.
 #[derive(Debug, Clone, Copy)]
 pub struct DownloadOptions {
     /// Delay before retrying a failed pull or push.
@@ -45,16 +48,48 @@ pub struct DownloadOptions {
     ///
     /// A pull error that leaves the stream unusable abandons the attempt and
     /// restarts it from byte 0, because a server without range support has no
-    /// cursor to resume from. Every delivered chunk counts as progress for
-    /// [`stall_timeout`](Self::stall_timeout), so a source that keeps sending the
-    /// same prefix and failing would restart forever. Once this many consecutive
-    /// restarts do not get past the furthest attempt, the session is cancelled
-    /// and `is_aborted()` reports the truncated download.
+    /// cursor to resume from. Every attempt that ends without getting past the
+    /// furthest byte reached so far counts as unproductive, whichever way it
+    /// ended: an irrecoverable stream error, a failed `pull` request, or a
+    /// stream that simply ends early. Every delivered chunk still counts as
+    /// progress for [`stall_timeout`](Self::stall_timeout), so a source that
+    /// keeps sending the same prefix and failing would otherwise restart
+    /// forever. Once this many consecutive restarts do not get past the
+    /// furthest attempt, the session is cancelled and `is_aborted()` reports the
+    /// truncated download.
     ///
     /// `0` disables the bound: the restarts are then limited only by
     /// [`stall_timeout`](Self::stall_timeout), which a source that delivers
     /// anything keeps at bay.
     pub max_unproductive_attempts: u32,
+}
+
+/// Record a finished pull attempt and report whether the session must give up.
+///
+/// An attempt is productive only when it reaches past the furthest byte any
+/// earlier attempt reached; everything else counts against
+/// `max_unproductive_attempts`, whichever way the attempt ended: a failed
+/// `pull` request, an irrecoverable stream error, or a stream that ended early
+/// after a previous attempt had written further. Cancels `token` when the bound
+/// is hit, so the caller only has to return.
+fn note_unproductive_attempt(
+    downloaded: u64,
+    furthest: &mut u64,
+    unproductive: &mut u32,
+    max_unproductive: u32,
+    token: &CancellationToken,
+) -> bool {
+    if downloaded > *furthest {
+        *furthest = downloaded;
+        *unproductive = 0;
+        return false;
+    }
+    *unproductive = (*unproductive).saturating_add(1);
+    if max_unproductive != 0 && *unproductive >= max_unproductive {
+        token.cancel();
+        return true;
+    }
+    false
 }
 
 /// Start a single-threaded sequential download.
@@ -64,13 +99,17 @@ pub struct DownloadOptions {
 ///
 /// # Completion
 ///
-/// The end of the pull stream — `Ok(None)` from `try_next` — **is** the end of
-/// the download: the pull task breaks out of its redownload loop, and no byte
-/// count is compared against anything. A stream that ends early, or returns
-/// nothing at all, is therefore reported as a completed download rather than an
-/// error, and the push driver flushes whatever it was given. This is the
-/// opposite of [`download_multi`](crate::multi::download_multi), where an ended
-/// stream only ends the pull attempt and the same range is requested again.
+/// The end of the pull stream — `Ok(None)` from `try_next` — normally ends the
+/// download: the pull task breaks out of its redownload loop and the push driver
+/// flushes whatever it was given, so an empty source is a completed download.
+/// The one exception is a stream that ends *before* the furthest byte an earlier
+/// attempt reached: the sink then still holds stale bytes past the end, which the
+/// new attempt did not overwrite. Reporting success would rename a corrupt file,
+/// so such an attempt is counted as unproductive (like a failed one) and the
+/// download restarts from byte 0 instead.
+///
+/// This differs from [`download_multi`](crate::multi::download_multi), where an
+/// ended stream only ends the pull attempt and the same range is requested again.
 ///
 /// An irrecoverable pull error abandons the attempt and restarts it from byte 0
 /// (there is no cursor to resume from on a server without Range support). After
@@ -210,6 +249,19 @@ pub fn download_single<R: Puller, W: Pusher>(
                     Ok(t) => break 'attempt t,
                     Err((e, retry_gap)) => {
                         let _ = tx.send(Event::PullError(ID, e));
+                        // A request that never produced a stream is a restart
+                        // that made no progress; without counting it here a
+                        // puller that always fails would only be stopped by the
+                        // stall watchdog (and never with `stall_timeout` off).
+                        if note_unproductive_attempt(
+                            downloaded,
+                            &mut furthest,
+                            &mut unproductive,
+                            max_unproductive,
+                            &pull_token,
+                        ) {
+                            return;
+                        }
                         retry_gap.unwrap_or(options.retry_gap)
                     }
                 };
@@ -234,7 +286,28 @@ pub fn download_single<R: Puller, W: Pusher>(
                         let _ = tx_push.send((span, chunk)).await;
                         downloaded += len;
                     }
-                    Ok(None) => break 'redownload,
+                    Ok(None) => {
+                        // The stream ended, but an earlier attempt got further:
+                        // the sink still holds bytes past `downloaded` that this
+                        // attempt never overwrote, so they may not match the
+                        // source any more. Treat it as a restart without progress
+                        // instead of reporting a corrupt file as complete.
+                        if downloaded < furthest {
+                            if note_unproductive_attempt(
+                                downloaded,
+                                &mut furthest,
+                                &mut unproductive,
+                                max_unproductive,
+                                &pull_token,
+                            ) {
+                                return;
+                            }
+                            drop(stream);
+                            puller = puller.clone();
+                            continue 'redownload;
+                        }
+                        break 'redownload;
+                    }
                     Err((e, retry_gap)) => {
                         let is_irrecoverable = e.is_irrecoverable();
                         let _ = tx.send(Event::PullError(ID, e));
@@ -247,20 +320,19 @@ pub fn download_single<R: Puller, W: Pusher>(
                             // error this only re-requests the range after the
                             // backoff; it does not end the session unless the
                             // restarts stop making progress (above).
-                            if downloaded <= furthest {
-                                unproductive += 1;
-                                if max_unproductive != 0 && unproductive >= max_unproductive {
-                                    // Nothing was gained by restarting, so the next
-                                    // attempt would repeat the same prefix again.
-                                    // Cancel the session instead; the caller sees
-                                    // `is_aborted()` and the API reports the
-                                    // download as incomplete.
-                                    pull_token.cancel();
-                                    return;
-                                }
-                            } else {
-                                furthest = downloaded;
-                                unproductive = 0;
+                            if note_unproductive_attempt(
+                                downloaded,
+                                &mut furthest,
+                                &mut unproductive,
+                                max_unproductive,
+                                &pull_token,
+                            ) {
+                                // Nothing was gained by restarting, so the next
+                                // attempt would repeat the same prefix again.
+                                // Cancel the session instead; the caller sees
+                                // `is_aborted()` and the API reports the
+                                // download as incomplete.
+                                return;
                             }
                             drop(stream);
                             puller = puller.clone();
@@ -1078,6 +1150,211 @@ mod tests {
         // The first attempt makes progress; the next three do not, so the fourth
         // one ends the session.
         assert_eq!(attempts.load(Ordering::SeqCst), 4);
+    }
+
+    /// A puller whose attempts are scripted: each call serves a prefix of one of
+    /// two payloads and either ends with an irrecoverable error or cleanly.
+    /// Attempts past the end of the script repeat its last entry.
+    #[derive(Debug, Clone)]
+    struct ScriptedPuller {
+        good: Arc<[u8]>,
+        bad: Arc<[u8]>,
+        /// `(use_bad, len, ends_with_error)` per attempt.
+        script: Arc<[(bool, usize, bool)]>,
+        attempts: Arc<AtomicUsize>,
+    }
+
+    impl ScriptedPuller {
+        fn new(
+            good: &[u8],
+            bad: &[u8],
+            script: &[(bool, usize, bool)],
+            attempts: &Arc<AtomicUsize>,
+        ) -> Self {
+            Self {
+                good: Arc::from(good),
+                bad: Arc::from(bad),
+                script: Arc::from(script),
+                attempts: attempts.clone(),
+            }
+        }
+    }
+
+    impl crate::Puller for ScriptedPuller {
+        type Error = FatalErr;
+        fn pull(
+            &mut self,
+            _range: Option<&crate::ProgressEntry>,
+        ) -> impl Future<
+            Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
+        > + Send {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+            let (use_bad, len, ends_with_error) = self.script[attempt.min(self.script.len() - 1)];
+            let source: &[u8] = if use_bad { &self.bad } else { &self.good };
+            let delivered = source[..len.min(source.len())].to_vec();
+            let items: Vec<crate::PullResult<Bytes, FatalErr>> = delivered
+                .chunks(64)
+                .map(|c| Ok(Bytes::copy_from_slice(c)))
+                .chain(if ends_with_error {
+                    Some(Err((FatalErr, Some(Duration::ZERO))))
+                } else {
+                    None
+                })
+                .collect();
+            std::future::ready(Ok(stream::iter(items)))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_single_stream_ending_early_after_a_longer_attempt_restarts() {
+        // Attempt 1 writes 1000 good bytes and fails. Attempt 2 ends cleanly
+        // after 500 bytes that do *not* match the source: breaking out there
+        // would keep the stale 500..1000 tail from attempt 1 and report success.
+        // The attempt must be restarted instead, and only the full attempt 3 may
+        // finish the download.
+        let good = build_mock_data(4096);
+        let mut bad = good.clone();
+        for b in &mut bad[..500] {
+            *b ^= 0xFF;
+        }
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let puller = ScriptedPuller::new(
+            &good,
+            &bad,
+            &[
+                (false, 1000, true),
+                (true, 500, false),
+                (false, 4096, false),
+            ],
+            &attempts,
+        );
+        let pusher = MemPusher::with_capacity(good.len());
+        let receive = pusher.receive.clone();
+        let result = download_single(
+            puller,
+            pusher,
+            DownloadOptions {
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 1024,
+                stall_timeout: Duration::from_secs(60),
+                max_unproductive_attempts: 3,
+            },
+        );
+        let mut finished = false;
+        timeout(Duration::from_secs(5), async {
+            while let Ok(event) = result.event_chain().recv().await {
+                if matches!(event, Event::Finished(_)) {
+                    finished = true;
+                }
+            }
+        })
+        .await
+        .expect("the session must end");
+        assert!(finished, "the third attempt completes the download");
+        assert!(!result.is_aborted());
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            &**receive.lock(),
+            good,
+            "the early-ending attempt must not leave its stale tail behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_single_repeated_early_end_aborts_the_session() {
+        // An early end after a longer attempt is unproductive, so repeats of it
+        // must hit the same bound an irrecoverable error does instead of being
+        // accepted (or retried) forever.
+        let good = build_mock_data(4096);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let puller = ScriptedPuller::new(
+            &good,
+            &good,
+            &[(false, 1024, true), (false, 512, false)],
+            &attempts,
+        );
+        let pusher = MemPusher::with_capacity(good.len());
+        let result = download_single(
+            puller,
+            pusher,
+            DownloadOptions {
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 1024,
+                stall_timeout: Duration::from_secs(60),
+                max_unproductive_attempts: 2,
+            },
+        );
+        let mut finished = false;
+        timeout(Duration::from_secs(5), async {
+            while let Ok(event) = result.event_chain().recv().await {
+                if matches!(event, Event::Finished(_)) {
+                    finished = true;
+                }
+            }
+        })
+        .await
+        .expect("repeated early-ending attempts must not hang the session");
+        assert!(result.is_aborted(), "the bound must cancel the session");
+        assert!(!finished, "a truncated download must not be finished");
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
+
+    /// The stream type a failed request can name without producing any chunks.
+    type EmptyStream = futures::stream::Empty<crate::PullResult<Bytes, RecoverableErr>>;
+
+    /// A puller whose every `pull` request fails, without ever producing a
+    /// stream.
+    #[derive(Debug, Clone)]
+    struct PullErrAlwaysPuller {
+        attempts: Arc<AtomicUsize>,
+    }
+
+    impl crate::Puller for PullErrAlwaysPuller {
+        type Error = RecoverableErr;
+        fn pull(
+            &mut self,
+            _range: Option<&crate::ProgressEntry>,
+        ) -> impl Future<
+            Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
+        > + Send {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Err::<EmptyStream, _>((
+                RecoverableErr,
+                Some(Duration::ZERO),
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_single_failed_pull_requests_count_towards_the_bound() {
+        // A request that never yields a stream used to be retried forever, so
+        // with the stall watchdog disabled the session could never end. It must
+        // count as an unproductive attempt like any other.
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let puller = PullErrAlwaysPuller {
+            attempts: attempts.clone(),
+        };
+        let result = download_single(
+            puller,
+            MemPusher::with_capacity(0),
+            DownloadOptions {
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 16,
+                stall_timeout: Duration::ZERO,
+                max_unproductive_attempts: 3,
+            },
+        );
+        timeout(Duration::from_secs(5), async {
+            while result.event_chain().recv().await.is_ok() {}
+        })
+        .await
+        .expect("failed pull requests must not keep the session alive");
+        assert!(result.is_aborted());
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            3,
+            "the bound must end the session at the configured number of attempts"
+        );
     }
 
     #[tokio::test]
