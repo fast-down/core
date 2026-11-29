@@ -322,6 +322,14 @@ fn pin_save_dir(fd_path: Option<&Path>, config: &mut crate::Config) -> Result<()
     Ok(())
 }
 
+/// How many empty stems the probe looks past before it stops walking.
+///
+/// Occupied stems form a prefix in practice, but a user (or a cleanup tool) can
+/// remove the first pair while a later stem still holds a resumable `.part`.
+/// Stopping at the first gap would report "nothing to reuse" and let the next
+/// start claim the empty stem, orphaning the later pair forever.
+const PROBE_GAP_STEMS: usize = 3;
+
 /// The `.fd` location to probe when the caller pinned none.
 ///
 /// `claim_pair` walks the output stems (`name`, `name (1)`, …)
@@ -329,18 +337,23 @@ fn pin_save_dir(fd_path: Option<&Path>, config: &mut crate::Config) -> Result<()
 /// a lower stem was occupied leaves its pair on a later one. Probing only the
 /// base path would miss that pair forever and make every next start claim yet
 /// another stem. Occupied stems form a prefix in practice, so this walks that
-/// prefix — stopping at the first stem with neither file — and returns the last
-/// pair it found. `None` means no stem holds either file and the caller should
-/// probe the base.
+/// prefix — looking a few stems past a gap so a removed earlier pair cannot hide
+/// a later one — and returns the last pair it found. `None` means no stem holds
+/// either file and the caller should probe the base.
 async fn probe_pair_fd(base: &Path) -> Option<PathBuf> {
     let mut found = None;
+    let mut gaps = 0usize;
     for stem in base.iter_stem() {
         let fd = stem.with_added_extension("fd");
         let part = crate::utils::part_path(&fd);
         if tokio::fs::metadata(&fd).await.is_ok() || tokio::fs::metadata(&part).await.is_ok() {
             found = Some(fd);
+            gaps = 0;
         } else {
-            break;
+            gaps += 1;
+            if gaps > PROBE_GAP_STEMS {
+                break;
+            }
         }
     }
     found
@@ -617,6 +630,23 @@ mod tests {
             Some(dir.join("out (1).bin.fd")),
             "the newest claimed stem is the pair to probe"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Removing the first pair must not hide a later stem that still holds a
+    /// resumable `.part`: the probe is allowed to look past a gap.
+    #[tokio::test]
+    async fn probing_finds_a_pair_past_a_removed_stem() {
+        let dir = temp_dir("probe_gap");
+        let base = dir.join("out.bin");
+
+        std::fs::write(dir.join("out (1).bin.part"), []).unwrap();
+        assert_eq!(
+            probe_pair_fd(&base).await,
+            Some(dir.join("out (1).bin.fd")),
+            "a pair behind an empty stem must still be found"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
