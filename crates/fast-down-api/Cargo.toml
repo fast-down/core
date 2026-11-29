@@ -20,12 +20,11 @@ fast-down = { workspace = true, features = [
     "cookie-store",
     "fast-puller",
     "file",
-    "getifaddrs",
     "reqwest-tls",
     "serde",
 ] }
 parking_lot.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs", "macros", "rt", "sync", "time"] }
 tokio-util = "0.7"
 url = { workspace = true, features = ["serde"] }
 serde = { version = "1.0.228", features = ["serde_derive"] }
@@ -59,6 +58,11 @@ tokio = { workspace = true, features = ["full", "test-util"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "http1"] }
 http-body-util = "0.1"
+
+[features]
+# Passthrough for consumers that enumerate local interfaces themselves (a CLI's
+# interface picker); nothing in this crate calls it, so it stays off by default.
+getifaddrs = ["fast-down/getifaddrs"]
 
 [lints]
 workspace = true
