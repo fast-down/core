@@ -216,6 +216,19 @@ pub(crate) fn declared_body_length(headers: &impl HttpHeaders) -> Option<u64> {
         .and_then(|raw| raw.trim().parse::<u64>().ok())
 }
 
+/// A URL rendered for logs: scheme, host, port and path only.
+///
+/// Userinfo and the query are credentials in practice: a presigned download URL
+/// signs with its query, and a proxy URL can embed `user:password`.
+pub(crate) fn redacted_url(url: &Url) -> String {
+    let mut cleaned = url.clone();
+    let _ = cleaned.set_username("");
+    let _ = cleaned.set_password(None);
+    cleaned.set_query(None);
+    cleaned.set_fragment(None);
+    cleaned.to_string()
+}
+
 /// Errors that can occur during HTTP download operations.
 ///
 /// Maps to the various stages of an HTTP request: building, streaming chunks,

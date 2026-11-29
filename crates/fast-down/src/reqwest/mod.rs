@@ -17,6 +17,7 @@
 use crate::http::{
     HttpClient, HttpHeaders, HttpRequestBuilder, HttpResponse,
     manual_redirect::{ReferrerPolicy, compute_referer},
+    redacted_url,
 };
 use fast_pull::{ProgressEntry, PullResult};
 use httpdate::parse_http_date;
@@ -114,6 +115,11 @@ pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     Some(duration)
 }
 
+/// A configured `Referer` rendered for logs, without its query or userinfo.
+fn redacted_referer(value: &str) -> String {
+    Url::parse(value).map_or_else(|_| "<redacted>".to_string(), |url| redacted_url(&url))
+}
+
 /// A [`reqwest::Client`] wrapper that handles HTTP redirects manually,
 /// respecting the `Referrer-Policy` header and RFC 9110 §15.4 redirect rules.
 #[derive(Clone)]
@@ -137,7 +143,15 @@ impl std::fmt::Debug for SmartRedirectClient {
             // The inner client prints its default headers, which this type
             // cannot know are free of credentials.
             .field("client", &"<reqwest::Client>")
-            .field("initial_referer", &self.initial_referer)
+            .field(
+                "initial_referer",
+                &self.initial_referer.as_ref().map(|value| {
+                    value
+                        .to_str()
+                        .ok()
+                        .map_or_else(|| "<redacted>".to_string(), redacted_referer)
+                }),
+            )
             .field("referrer_policy", &self.referrer_policy)
             .field("origin", &self.origin)
             .field(
@@ -1212,14 +1226,17 @@ mod tests {
         );
     }
 
-    /// The client holds the credentials it injects on the first hop; `Debug`
+    /// The client holds the credentials it injects on the first hop, and the
+    /// configured referrer is often a URL with a signature in its query; `Debug`
     /// must not turn a log line into a token leak.
     #[test]
     fn smart_redirect_client_debug_redacts_credentials() {
         let client = Client::builder().no_proxy().build().unwrap();
         let redirect_client = SmartRedirectClient::new(
             client,
-            None,
+            Some(HeaderValue::from_static(
+                "https://origin.example/path?token=hunter2",
+            )),
             None,
             Some(HeaderValue::from_static("https://origin.example")),
             Some(HeaderValue::from_static("Bearer hunter2")),
@@ -1229,9 +1246,13 @@ mod tests {
         let shown = format!("{redirect_client:?}");
         assert!(
             !shown.contains("hunter2"),
-            "Debug leaked Authorization/Cookie: {shown}"
+            "Debug leaked a credential: {shown}"
         );
         assert!(shown.contains("SmartRedirectClient"));
+        assert!(
+            shown.contains("https://origin.example/path"),
+            "the referrer's endpoint must stay readable for diagnostics: {shown}"
+        );
     }
 
     #[tokio::test]

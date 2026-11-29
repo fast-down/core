@@ -15,7 +15,7 @@
 use crate::Proxy;
 use crate::{
     FileId, ProgressEntry, PullResult, PullStream,
-    http::{HttpError, HttpPuller, ReferrerPolicy},
+    http::{HttpError, HttpPuller, ReferrerPolicy, redacted_url},
     reqwest::{BuildClientError, SmartRedirectClient},
 };
 use fast_pull::Puller;
@@ -209,16 +209,29 @@ pub struct FastDownPuller {
 // Field-level docs live on [`FastDownPullerOptions`], the public construction
 // surface; the runtime struct mirrors those fields.
 
+/// A proxy selection rendered for logs, without the credentials a custom proxy
+/// URL may embed.
+fn redacted_proxy<T: std::fmt::Display>(proxy: &Proxy<T>) -> String {
+    match proxy {
+        Proxy::No => "No".to_string(),
+        Proxy::System => "System".to_string(),
+        Proxy::Custom(value) => Url::parse(&value.to_string())
+            .map_or_else(|_| "<custom>".to_string(), |url| redacted_url(&url)),
+    }
+}
+
 impl std::fmt::Debug for FastDownPuller {
     /// Redacts the request headers and the prefetched response. `HeaderMap`
     /// commonly carries `Authorization` / `Cookie` values, and a `Response`
-    /// prints its headers too, so the derive would put credentials in logs.
+    /// prints its headers too, so the derive would put credentials in logs. The
+    /// URL keeps only scheme, host, port and path (a presigned URL's query is
+    /// itself a credential), and a custom proxy is printed without its userinfo.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FastDownPuller")
             .field("inner", &self.inner)
             .field("headers", &"<redacted>")
-            .field("proxy", &self.proxy)
-            .field("url", &self.url)
+            .field("proxy", &redacted_proxy(&self.proxy))
+            .field("url", &redacted_url(&self.url))
             .field("accept_invalid_certs", &self.accept_invalid_certs)
             .field("accept_invalid_hostnames", &self.accept_invalid_hostnames)
             .field("cookie_store", &self.cookie_store)
@@ -273,12 +286,13 @@ pub struct FastDownPullerOptions<'a> {
 
 impl std::fmt::Debug for FastDownPullerOptions<'_> {
     /// Redacts the request headers and the prefetched response, which carry
-    /// `Authorization` / `Cookie` values.
+    /// `Authorization` / `Cookie` values. The URL and a custom proxy are printed
+    /// without their query/userinfo for the same reason.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FastDownPullerOptions")
-            .field("url", &self.url)
+            .field("url", &redacted_url(&self.url))
             .field("headers", &"<redacted>")
-            .field("proxy", &self.proxy)
+            .field("proxy", &redacted_proxy(&self.proxy))
             .field("accept_invalid_certs", &self.accept_invalid_certs)
             .field("accept_invalid_hostnames", &self.accept_invalid_hostnames)
             .field("cookie_store", &self.cookie_store)
@@ -566,19 +580,23 @@ mod tests {
         mock.assert_async().await;
     }
 
-    /// The headers commonly carry `Authorization` / `Cookie`; both the options
-    /// and the built puller must keep them out of `Debug`.
+    /// The headers commonly carry `Authorization` / `Cookie`, a presigned URL
+    /// carries its credential in the query, and a custom proxy URL can embed
+    /// userinfo; none of them may reach a log line.
     #[test]
     fn debug_output_redacts_request_headers() {
         let mut headers = HeaderMap::new();
         headers.insert("authorization", HeaderValue::from_static("Bearer hunter2"));
-        let mut opts = make_options(Url::parse("http://example.com/a.bin").unwrap());
+        let mut opts = make_options(
+            Url::parse("http://user:hunter2@example.com/a.bin?X-Amz-Signature=hunter2").unwrap(),
+        );
         opts.headers = Arc::new(headers);
+        opts.proxy = Proxy::Custom("http://user:hunter2@127.0.0.1:1080");
 
         let options = format!("{opts:?}");
         assert!(
             !options.contains("hunter2"),
-            "options Debug leaked the header: {options}"
+            "options Debug leaked a credential: {options}"
         );
         assert!(options.contains("<redacted>"));
 
@@ -586,7 +604,7 @@ mod tests {
         let puller = format!("{puller:?}");
         assert!(
             !puller.contains("hunter2"),
-            "puller Debug leaked the header: {puller}"
+            "puller Debug leaked a credential: {puller}"
         );
         assert!(puller.contains("<redacted>"));
     }

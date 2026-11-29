@@ -13,7 +13,7 @@
 
 use crate::http::{
     ContentRange, FileId, GetResponse, HttpClient, HttpError, HttpHeaders, HttpRequestBuilder,
-    HttpResponse, content_encoding, declared_body_length,
+    HttpResponse, content_encoding, declared_body_length, redacted_url,
 };
 use async_stream::stream;
 use fast_pull::{ProgressEntry, PullResult, PullStream, Puller};
@@ -76,7 +76,9 @@ impl<Client: HttpClient> HttpPuller<Client> {
 impl<Client: HttpClient> Debug for HttpPuller<Client> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpPuller")
-            .field("url", &self.url)
+            // The URL is printed without userinfo or query: a presigned one
+            // carries its credential there.
+            .field("url", &redacted_url(&self.url))
             .field("file_id", &self.file_id)
             .field("client", &"...")
             .field("resp", &"...")
