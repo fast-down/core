@@ -30,8 +30,13 @@ pub enum Event<PullError, PushError> {
     /// A range was successfully written to the sink.
     PushProgress(ProgressEntry),
     /// The sink is being flushed.
+    ///
+    /// Sent before every flush attempt, including retries.
     Flushing,
     /// Flushing the sink failed.
+    ///
+    /// Sent for every failed attempt, so a flush that keeps failing reports one
+    /// event per retry.
     FlushError(PushError),
     /// A worker completed its assigned range and exited.
     Finished(WorkerId),

@@ -137,9 +137,8 @@ fn spawn_stall_watch<PullError, PushError>(
 /// Lower bound on the interval between flush retries.
 ///
 /// A zero `retry_gap` means "retry as soon as possible" for pulls and pushes; in
-/// the flush loop it would spin at full speed for the whole stall window,
-/// emitting one `FlushError` per iteration. A millisecond keeps the retry
-/// responsive while bounding that.
+/// the flush loop it would spin at full speed for the whole stall window. A
+/// millisecond keeps the retry responsive while bounding that.
 const FLUSH_RETRY_FLOOR: Duration = Duration::from_millis(1);
 
 /// Flush the sink, retrying until it succeeds, the session is cancelled, or
@@ -149,7 +148,11 @@ const FLUSH_RETRY_FLOOR: Duration = Duration::from_millis(1);
 /// failing ends instead of looping forever. `watch_stop` ends the stall watchdog
 /// first: every pulled chunk has been handled and only the flush is left, which
 /// the watchdog must not cut short. Retries are spaced by `retry_gap` but never
-/// closer than [`FLUSH_RETRY_FLOOR`].
+/// closer than [`FLUSH_RETRY_FLOOR`], and never longer than what is left of the
+/// stall window, so the session gives up on time even when `retry_gap` is huge.
+///
+/// Events describe attempts rather than state changes: every attempt reports
+/// `Flushing` before it starts and `FlushError` if it fails.
 fn flush_sink<W, PullError, PushError>(
     pusher: &mut W,
     tx: &crossfire::MTx<mpmc::List<Event<PullError, PushError>>>,
@@ -170,18 +173,23 @@ fn flush_sink<W, PullError, PushError>(
             return;
         }
         let _ = tx.send(Event::Flushing);
-        match pusher.flush() {
-            Ok(()) => return,
-            Err(err) => {
-                let _ = tx.send(Event::FlushError(err));
-                let since = *first_failure.get_or_insert_with(Instant::now);
-                if !stall_timeout.is_zero() && since.elapsed() >= stall_timeout {
-                    token.cancel();
-                    return;
-                }
+        let Err(err) = pusher.flush() else {
+            return;
+        };
+        let since = *first_failure.get_or_insert_with(Instant::now);
+        let _ = tx.send(Event::FlushError(err));
+        let mut wait = retry_gap;
+        if !stall_timeout.is_zero() {
+            let elapsed = since.elapsed();
+            if elapsed >= stall_timeout {
+                token.cancel();
+                return;
             }
+            wait = wait
+                .min(stall_timeout.saturating_sub(elapsed))
+                .max(FLUSH_RETRY_FLOOR);
         }
-        std::thread::park_timeout(retry_gap);
+        std::thread::park_timeout(wait);
     }
 }
 

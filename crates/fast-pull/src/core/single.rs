@@ -904,13 +904,18 @@ mod tests {
         );
         let started = std::time::Instant::now();
         let mut flush_errors = 0;
+        let mut flushings = 0;
         tokio::time::timeout(Duration::from_secs(5), async {
             while let Ok(event) = result.event_chain().recv().await {
-                if matches!(event, Event::FlushError(_)) {
-                    flush_errors += 1;
-                    if flush_errors == 20 {
-                        result.abort();
+                match event {
+                    Event::Flushing => flushings += 1,
+                    Event::FlushError(_) => {
+                        flush_errors += 1;
+                        if flush_errors == 20 {
+                            result.abort();
+                        }
                     }
+                    _ => {}
                 }
             }
         })
@@ -920,6 +925,11 @@ mod tests {
         assert!(
             flush_errors >= 20,
             "the failure must still be reported, saw {flush_errors}"
+        );
+        // Every attempt announces itself, including the retries.
+        assert!(
+            flushings >= 20,
+            "every flush attempt must report `Flushing`, saw {flushings}"
         );
         // 20 retries at a 1 ms floor cannot finish in under 19 ms; a busy loop
         // emits them in well under a millisecond.
@@ -933,7 +943,9 @@ mod tests {
     #[tokio::test]
     async fn test_single_failing_flush_gives_up() {
         // A flush that keeps failing must end the session after the stall
-        // window instead of retrying forever.
+        // window instead of retrying forever. The window is a full second so a
+        // loaded machine cannot trip the watchdog before the flush starts (the
+        // assertion below is about the flush being reported, not about timing).
         let mock_data = build_mock_data(3 * 1024);
         let puller = MockPuller::new(&mock_data);
         let mut sink = FlakySink::new();
@@ -944,7 +956,7 @@ mod tests {
             DownloadOptions {
                 retry_gap: Duration::from_millis(10),
                 push_queue_cap: 1024,
-                stall_timeout: Duration::from_millis(100),
+                stall_timeout: Duration::from_secs(1),
                 max_unproductive_attempts: 3,
             },
         );
@@ -960,6 +972,40 @@ mod tests {
         .expect("a failing flush must end after the stall window");
         assert!(flush_errors > 0, "the failure must be reported");
         assert!(result.is_aborted(), "the engine must abort the session");
+    }
+
+    #[tokio::test]
+    async fn test_single_flush_gives_up_within_the_stall_window() {
+        // `retry_gap` (10 s) is far longer than `stall_timeout` (100 ms): the
+        // give-up check must happen when the window expires, not after the next
+        // whole retry gap, or a failing flush would outlive its own bound by
+        // `retry_gap`.
+        let mock_data = build_mock_data(1024);
+        let puller = MockPuller::new(&mock_data);
+        let mut sink = FlakySink::new();
+        sink.always_fail_flush = true;
+        let started = std::time::Instant::now();
+        let result = download_single(
+            puller,
+            sink,
+            DownloadOptions {
+                retry_gap: Duration::from_secs(10),
+                push_queue_cap: 1024,
+                stall_timeout: Duration::from_millis(100),
+                max_unproductive_attempts: 3,
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while result.event_chain().recv().await.is_ok() {}
+        })
+        .await
+        .expect("a failing flush must end within its stall window");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the flush gave up after {:?}, i.e. on the retry gap instead of the stall window",
+            started.elapsed()
+        );
+        assert!(result.is_aborted());
     }
 
     #[tokio::test]
