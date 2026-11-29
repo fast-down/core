@@ -53,7 +53,10 @@ impl<P: Pusher> CacheMergePusher<P> {
 
         let runs = runs_longest_first(&self.cache);
 
-        let mut curr_buf = BytesMut::with_capacity(self.cache_size);
+        // Grown on demand: reserving the whole cache up front meant every
+        // eviction (even one that drains a single chunk) allocated as much as
+        // the entire buffer, and `split()` then handed that allocation away.
+        let mut curr_buf = BytesMut::new();
         let mut err = None;
         for (start, total_len) in runs {
             let need_push = err.is_none() && self.cache_size > target_size;
@@ -70,6 +73,7 @@ impl<P: Pusher> CacheMergePusher<P> {
             let chunk = if first_bytes.len() == total_len {
                 first_bytes
             } else {
+                curr_buf.reserve(total_len);
                 curr_buf.extend_from_slice(&first_bytes);
                 let mut curr_key = start + first_bytes.len() as u64;
                 let end = start + total_len as u64;
@@ -94,8 +98,10 @@ impl<P: Pusher> CacheMergePusher<P> {
                         ret_bytes,
                     );
                 }
-            } else if let Some(old) = self.cache.insert(start, chunk) {
-                self.cache_size -= old.len();
+            } else {
+                // The entry at `start` was removed just above, so this insert
+                // cannot replace anything and cannot change `cache_size`.
+                self.cache.insert(start, chunk);
             }
         }
         err.map_or(Ok(()), Err)
