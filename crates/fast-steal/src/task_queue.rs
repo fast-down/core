@@ -40,7 +40,9 @@ pub enum StealOutcome {
     /// [`set_threads`](TaskQueue::set_threads) registers it again.
     NoWork,
     /// The caller was registered but `task` is not its registered task, or `id`
-    /// matches no registered worker. Nothing was changed.
+    /// matches no registered worker. The caller's registration and `*task` are
+    /// untouched and no work is handed out; dead registrations are still swept,
+    /// as at the start of every queue operation.
     Unregistered,
 }
 
@@ -211,14 +213,14 @@ impl<H: Handle> TaskQueue<H> {
     ///   [`Unregistered`](StealOutcome::Unregistered) and changes nothing.
     ///   Identity is what counts (`same_identity`): sharing the progress cursor
     ///   is not enough, because a speculative twin has its own registration.
-    /// - **`task` should be exhausted.** Every path that reports
-    ///   [`Refilled`](StealOutcome::Refilled) **overwrites `*task`**, dropping the
-    ///   `ArmedTask` the caller passed in — and with it the worker's identity
-    ///   (and, for a speculative sharer, its reference to the
-    ///   shared cursor). Whatever is still unclaimed in it is first taken and put
-    ///   back into the queue, so a caller that skips this precondition loses no
-    ///   work; it is still a misuse, because the range is handed out again while
-    ///   the caller may believe it owns it.
+    /// - **`task` should be exhausted.** Once the caller is authenticated,
+    ///   whatever is still unclaimed in its task is first taken and put back
+    ///   into the queue, whatever the outcome, so a caller that skips this
+    ///   precondition loses no work; it is still a misuse, because the range is
+    ///   handed out again while the caller may believe it owns it. A refill then
+    ///   **overwrites `*task`**, dropping the `ArmedTask` the caller passed in —
+    ///   and with it the worker's identity (and, for a speculative sharer, its
+    ///   reference to the shared cursor).
     ///
     /// A dead registration is swept before the caller is authenticated: its
     /// unclaimed range joins `waiting`, exactly as in
@@ -235,15 +237,17 @@ impl<H: Handle> TaskQueue<H> {
     /// - [`NoWork`](StealOutcome::NoWork): the worker was registered, but
     ///   nothing was stealable. It is *deregistered* as a side effect — finding
     ///   no work means it is leaving — and only
-    ///   [`set_threads`](TaskQueue::set_threads) registers it again. `*task` is
-    ///   left as the caller passed it.
+    ///   [`set_threads`](TaskQueue::set_threads) registers it again. `*task`
+    ///   holds whatever the reclaim above left in it: its previous value for an
+    ///   exhausted task, nothing for a caller that skipped the precondition.
     /// - [`Unregistered`](StealOutcome::Unregistered): `id` matches no
     ///   registered worker, or `task` is not that worker's registered task. E.g.
     ///   [`Handle::is_self`](crate::Handle::is_self) misidentifies its worker, a
     ///   previous `NoWork` already deregistered it, or the caller passed a peer's
-    ///   task. Nothing is changed: no queue state is touched, no worker is
-    ///   deregistered, no work is handed out, and `*task` keeps its previous
-    ///   value.
+    ///   task. Nothing about the caller changes: no worker is deregistered, no
+    ///   work is handed out, and `*task` keeps its previous value. The sweep
+    ///   above still ran, so dead registrations may have been dropped and their
+    ///   unclaimed ranges moved to `waiting`.
     pub fn steal(
         &self,
         id: &H::Id,
@@ -1351,6 +1355,28 @@ mod tests {
             "`Unregistered` consumes no work"
         );
         assert_eq!(t.get(), 0..0);
+    }
+
+    /// `Unregistered` touches nothing belonging to the caller, but the liveness
+    /// sweep that opens every queue operation still runs: a dead registration is
+    /// reaped and its unclaimed range moves to `waiting` before the caller is
+    /// rejected. A caller that reads the outcome as "the queue was not touched"
+    /// would misjudge the pool.
+    #[test]
+    fn steal_unregistered_still_reaps_a_dead_peer() {
+        let ex = SyncExecutor::new();
+        let q = TaskQueue::new([0..10, 100..200].into_iter());
+        q.set_threads(2, 1, Some(&ex)).unwrap();
+        // Worker 1 dies holding all of 100..200; worker 0 is still live.
+        ex.kill(1);
+
+        let mut t = ArmedTask::new(0..0);
+        assert_eq!(q.steal(&999, &mut t, 1, 1), StealOutcome::Unregistered);
+        assert_eq!(t.get(), 0..0, "the rejected caller's task is untouched");
+        let guard = q.inner.lock();
+        assert_eq!(guard.running.len(), 1, "the dead entry was still swept");
+        assert_eq!(guard.waiting.len(), 1, "its range came back");
+        assert_eq!(guard.waiting[0].get(), 100..200);
     }
 
     #[test]
