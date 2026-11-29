@@ -365,7 +365,10 @@ where
                     break 'task;
                 }
                 let _ = tx.send(Event::Pulling(id));
-                let download_range = start..task.get().end;
+                // Both bounds come from the same snapshot (`start` is
+                // `current.start`), so a steal that moves `end` between two loads
+                // cannot produce a range mixing an older start with a newer end.
+                let download_range = start..current.end;
                 let mut stream = 'attempt: {
                     // The `select!` result may borrow `puller` through the stream it
                     // returns, so it lives in its own scope: that borrow ends here and
