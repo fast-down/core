@@ -1103,12 +1103,17 @@ mod tests {
             .unwrap();
         let _mock = server
             .mock("GET", "/dst")
+            .match_header("origin", "https://origin.example")
+            .match_header("authorization", "secret-token")
+            .match_header("cookie", "cookie-value")
             .with_status(200)
             .with_header("Content-Length", "5")
             .with_body("hello")
             .create_async()
             .await;
-        // Resource headers are attached to the request; this mock matches any.
+        // The delivery of the headers is the assertion: the mock matches only when
+        // all three arrive, so a reply of 200 means they were injected. Without the
+        // match this test passed even when nothing was sent.
         let redirect_client = SmartRedirectClient::new(
             client,
             None,
