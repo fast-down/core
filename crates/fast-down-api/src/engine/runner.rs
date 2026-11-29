@@ -417,14 +417,14 @@ async fn drive(
             // as such, not as a build failure. The pair this run just created holds
             // no bytes, so drop it rather than leave a 0% "resumable" task behind.
             None => {
-                discard_unused_pair(fresh, &record, &fd_path, &tmp_path).await;
+                discard_unused_pair(fresh, &record, &fd_path, &tmp_path, tx).await;
                 return TerminationReason::Cancelled;
             }
             Some(Err(event)) => {
                 let _ = tx.send(event);
                 // A pair this run just created and never wrote to would otherwise
                 // stay on disk as a permanent 0-byte "resumable" task.
-                discard_unused_pair(fresh, &record, &fd_path, &tmp_path).await;
+                discard_unused_pair(fresh, &record, &fd_path, &tmp_path, tx).await;
                 return TerminationReason::Failed;
             }
             Some(Ok(built)) => built,
@@ -444,15 +444,15 @@ async fn drive(
     if token.is_cancelled() {
         // A cancel that arrived before any byte was recorded leaves nothing to
         // resume, so drop the empty pair instead of a permanent 0% task.
-        discard_unused_pair(fresh, &record, &fd_path, &tmp_path).await;
+        discard_unused_pair(fresh, &record, &fd_path, &tmp_path, tx).await;
         return TerminationReason::Cancelled;
     }
     if !record.is_complete(info.size) {
-        discard_unused_pair(fresh, &record, &fd_path, &tmp_path).await;
+        discard_unused_pair(fresh, &record, &fd_path, &tmp_path, tx).await;
         return TerminationReason::Incomplete;
     }
     if engine_aborted {
-        discard_unused_pair(fresh, &record, &fd_path, &tmp_path).await;
+        discard_unused_pair(fresh, &record, &fd_path, &tmp_path, tx).await;
         return TerminationReason::Failed;
     }
 
@@ -590,7 +590,7 @@ async fn resolve_target(
     if let Err(e) = record.store(&fd_path).await {
         // The pair was just created and holds no bytes; do not leave it behind
         // as a 0% "resumable" task.
-        discard_unused_pair(fresh, &record, &fd_path, &tmp_path).await;
+        discard_unused_pair(fresh, &record, &fd_path, &tmp_path, tx).await;
         let _ = tx.send(Event::StateSaveError(e));
         return Err(TerminationReason::Failed);
     }
@@ -753,6 +753,11 @@ async fn drive_session(
     });
     progress_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
+    // A writer that died (panicked, or its task was dropped) closes the snapshot
+    // channel: without this flag the loop would keep "persisting" nothing and
+    // report success at the end.
+    let mut writer_failure_reported = false;
+
     loop {
         tokio::select! {
             biased;
@@ -768,10 +773,16 @@ async fn drive_session(
             // `Event::Progress` — which are promised to fire on their own
             // cadence, independent of how busy the stream is.
             _ = persist_tick.tick() => {
-                // Bounded to one snapshot: a slower-than-one-second disk
-                // skips a tick instead of piling up snapshots. Check capacity
-                // first so a full channel costs no throwaway `Record` clone.
-                if snap_tx.capacity() > 0 {
+                if snap_tx.is_closed() {
+                    // Reporting every tick would flood the channel; one notice is
+                    // enough — the state is no longer being persisted either way.
+                    report_writer_stopped(tx, &mut writer_failure_reported);
+                } else if snap_tx.capacity() > 0 {
+                    // Bounded to one snapshot: a slower-than-one-second disk
+                    // skips a tick instead of piling up snapshots. Check capacity
+                    // first so a full channel costs no throwaway `Record` clone.
+                    // A full channel is a skipped tick, not a failure.
+                    //
                     // Stamp the snapshot with the live elapsed, so a run that is
                     // killed (not gracefully cancelled) still persists its active
                     // time instead of the value from before it started.
@@ -800,7 +811,11 @@ async fn drive_session(
 
     // Stop the writer, flush the final state, emit one terminal sample.
     drop(snap_tx);
-    let _ = writer.await;
+    // The final store below still runs, so a failed snapshot task does not lose
+    // the last state; it only means no intermediate snapshot was written.
+    if writer.await.is_err() {
+        report_writer_stopped(tx, &mut writer_failure_reported);
+    }
     let elapsed = loaded_elapsed.saturating_add(start.elapsed());
     record.elapsed = elapsed;
     if let Err(e) = record.store(fd_path).await {
@@ -860,11 +875,45 @@ async fn finalize(
 /// the progress check keeps a cancelled mid-download pair, whose recorded bytes
 /// are still worth resuming. The removal lives here rather than in a standalone
 /// helper so there is no unchecked way to delete a pair.
-async fn discard_unused_pair(fresh: bool, record: &Record, fd_path: &Path, tmp_path: &Path) {
-    if fresh && record.progress().is_empty() {
-        let _ = fs::remove_file(tmp_path).await;
-        let _ = fs::remove_file(fd_path).await;
+///
+/// A removal that fails leaves exactly the 0% "resumable" pair this cleanup
+/// exists to prevent, so it is reported as
+/// [`StateSaveError`](Event::StateSaveError) instead of being swallowed. A file
+/// that is already gone is not a failure.
+async fn discard_unused_pair(
+    fresh: bool,
+    record: &Record,
+    fd_path: &Path,
+    tmp_path: &Path,
+    tx: &Tx,
+) {
+    if !fresh || !record.progress().is_empty() {
+        return;
     }
+    for path in [tmp_path, fd_path] {
+        match fs::remove_file(path).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                let _ = tx.send(Event::StateSaveError(StateError::Remove(e)));
+            }
+        }
+    }
+}
+
+/// Report (once) that the background `.fd` writer is gone.
+///
+/// The run's own final flush still happens; what is lost is every intermediate
+/// snapshot, so a crash between now and the end cannot be resumed from.
+fn report_writer_stopped(tx: &Tx, reported: &mut bool) {
+    if *reported {
+        return;
+    }
+    *reported = true;
+    let _ = tx.send(Event::StateSaveError(StateError::Save(io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "the .fd snapshot writer stopped; progress is no longer persisted between flushes",
+    ))));
 }
 
 /// Persist snapshots until the sender is dropped. Reports save failures straight
@@ -1013,5 +1062,138 @@ mod tests {
         );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    fn download_url() -> url::Url {
+        url::Url::parse("https://example.com/video.mp4").unwrap()
+    }
+
+    fn one_byte_info() -> UrlInfo {
+        UrlInfo {
+            size: 1,
+            raw_name: "video.mp4".to_string(),
+            range_probe: fast_down::RangeProbe::Supported,
+            fast_download: true,
+            final_url: download_url(),
+            file_id: fast_down::FileId::new(Some("e"), None),
+            content_type: None,
+        }
+    }
+
+    /// A fresh fallback over an existing pair must keep the name that resolved
+    /// `final_path`, or the next resolve reads the `.fd` and looks for a
+    /// different output.
+    #[tokio::test]
+    async fn a_fresh_start_keeps_the_name_that_resolved_the_output() {
+        let dir = std::env::temp_dir().join(format!("fd_runner_name_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let fd = dir.join("out.fd");
+        let final_path = dir.join("named.bin");
+
+        let mut record = Record::new(
+            download_url(),
+            PartialConfig {
+                filename: Some("named.bin".into()),
+                ..PartialConfig::default()
+            },
+        );
+        record.size = 1;
+        record.etag = Some("e".into());
+        let origin = PartialConfig {
+            save_dir: Some(dir.clone()),
+            ..PartialConfig::default()
+        };
+        let name = RecordedName {
+            filename: Some("named.bin".into()),
+            parse_filename: None,
+        };
+        let (tx, _rx) = create_channel();
+        let target = resolve_target(
+            record,
+            &origin,
+            Some(fd.clone()),
+            &final_path,
+            &one_byte_info(),
+            Some(&name),
+            false,
+            &tx,
+        )
+        .await
+        .expect("resolve a fresh start over the pinned pair");
+
+        assert_eq!(
+            target.record.config.filename.as_deref(),
+            Some("named.bin"),
+            "the in-memory record keeps the resolved name"
+        );
+        let stored = Record::load(&fd).await.expect("the starting .fd is stored");
+        assert_eq!(
+            stored.config.filename.as_deref(),
+            Some("named.bin"),
+            "a later resolve must still find the same output"
+        );
+
+        drop(target);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A pair this run created and never wrote to is removed; a removal failure
+    /// is reported (a silent one leaves exactly the 0% pair this cleanup exists
+    /// to prevent), while an already-missing file is not an error.
+    #[tokio::test]
+    async fn discarding_a_pair_reports_removal_failures() {
+        let dir = std::env::temp_dir().join(format!("fd_runner_discard_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let tmp = dir.join("p.part");
+        let fd = dir.join("p.fd");
+        // `remove_file` on a directory fails on every platform.
+        tokio::fs::create_dir(&tmp).await.unwrap();
+        tokio::fs::create_dir(&fd).await.unwrap();
+        let record = Record::new(download_url(), PartialConfig::default());
+
+        let (tx, rx) = create_channel();
+        discard_unused_pair(true, &record, &fd, &tmp, &tx).await;
+        discard_unused_pair(
+            true,
+            &record,
+            &dir.join("gone.fd"),
+            &dir.join("gone.part"),
+            &tx,
+        )
+        .await;
+        drop(tx);
+
+        let mut removal_errors = 0;
+        while let Ok(event) = rx.recv().await {
+            if matches!(event, Event::StateSaveError(StateError::Remove(_))) {
+                removal_errors += 1;
+            }
+        }
+        assert_eq!(
+            removal_errors, 2,
+            "each path whose removal failed must be reported, and a missing one must not"
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A dead snapshot writer closes the channel; the run must report it once
+    /// rather than keep pretending progress is being persisted.
+    #[tokio::test]
+    async fn a_dead_snapshot_writer_is_reported_once() {
+        let (tx, rx) = create_channel();
+        let mut reported = false;
+        report_writer_stopped(&tx, &mut reported);
+        report_writer_stopped(&tx, &mut reported);
+        drop(tx);
+
+        let mut errors = 0;
+        while let Ok(event) = rx.recv().await {
+            if matches!(event, Event::StateSaveError(_)) {
+                errors += 1;
+            }
+        }
+        assert_eq!(errors, 1, "one notice per run, not one per tick");
     }
 }
