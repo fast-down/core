@@ -357,6 +357,11 @@ where
                     {
                         continue 'task;
                     }
+                    // Only this exit means the worker ran out of work. Every
+                    // other one (abort, a shrink that reclaims the range, a twin
+                    // that drained it) leaves through another `break 'task`
+                    // above or below and must not report a completed range.
+                    let _ = tx.send(Event::Finished(id));
                     break 'task;
                 }
                 let _ = tx.send(Event::Pulling(id));
@@ -493,7 +498,6 @@ where
                     }
                 }
             }
-            let _ = tx.send(Event::Finished(id));
         });
         TokioHandle { id, token }
     }
@@ -609,6 +613,59 @@ mod tests {
         assert!(
             written <= mock_data.len(),
             "abort must not write beyond the source"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelled_worker_does_not_report_a_finished_range() {
+        // `Finished` means "ran out of work", not "the task ended": a worker
+        // cancelled while parked on a request must not report its range as
+        // completed, or a stats consumer shows a truncated download as finished.
+        // The gate stays closed so the worker parks inside `pull`, where only
+        // the cancellation exit can take it out.
+        let (gate_tx, gate_rx) = watch::channel(false);
+        let data = build_mock_data(128);
+        let puller = GatedPuller {
+            data: Arc::from(data.as_slice()),
+            gate: gate_rx,
+            hold: watch::channel(false).1,
+        };
+        let result = download_multi(
+            puller,
+            MemPusher::with_capacity(data.len()),
+            DownloadOptions {
+                concurrent: 1,
+                retry_gap: Duration::from_secs(1),
+                push_queue_cap: 16,
+                download_chunks: std::iter::once(0..data.len() as u64),
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout: Duration::from_secs(60),
+                min_chunk_size: 1,
+                max_speculative: 1,
+            },
+        );
+
+        let mut puller_started = false;
+        let mut finished = Vec::new();
+        timeout(Duration::from_secs(10), async {
+            while let Ok(event) = result.event_chain().recv().await {
+                match event {
+                    Event::Pulling(_) if !puller_started => {
+                        puller_started = true;
+                        result.abort();
+                    }
+                    Event::Finished(id) => finished.push(id),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the session must end after the abort");
+        drop(gate_tx);
+        assert!(puller_started, "the worker never reached a pull");
+        assert!(
+            finished.is_empty(),
+            "a cancelled worker must not report a finished range: {finished:?}"
         );
     }
 
