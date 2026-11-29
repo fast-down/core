@@ -418,6 +418,50 @@ async fn fresh_download_completes_and_renames() {
     );
 }
 
+/// Progress belongs to the `.fd`, never to the caller: `build` reports a fresh
+/// plan with an empty record, and a caller that edits the public `record`
+/// before starting must not seed the download with ranges nothing on disk holds.
+/// The engine would skip those bytes, the sink would leave zeros there, and the
+/// run would still report completion.
+#[tokio::test(flavor = "multi_thread")]
+async fn progress_added_to_the_plan_cannot_seed_a_fresh_run() {
+    let payload: Vec<u8> = (0..FILE_SIZE).map(|i| (i * 5 % 251) as u8).collect();
+    let (_server, url) = start_server(payload.clone(), "v1", true).await;
+    let dir = temp_dir("injected_progress");
+
+    let (tx, rx) = create_channel();
+    let ctx = Ctx::new();
+    let mut ready = State::new(Url::parse(&url).unwrap(), make_config(&dir))
+        .build(&tx)
+        .await
+        .expect("build");
+    assert!(matches!(&ready.outcome, ResumeOutcome::Fresh));
+    assert!(
+        ready.fd_path.is_none(),
+        "a new download has no pair picked yet"
+    );
+    ready.record.set_progress(vec![0..PARTIAL]);
+    assert_eq!(
+        ready.progress(),
+        vec![0..PARTIAL],
+        "precondition: the plan now claims progress"
+    );
+
+    let out_path = ready.final_path.clone();
+    let drain = tokio::spawn(run_to_end(rx));
+    let _handle = ready.start(StartMode::Auto, tx, &ctx);
+    assert_eq!(drain.await.unwrap(), TerminationReason::Completed);
+    let got = tokio::fs::read(&out_path).await.expect("read final file");
+    assert!(
+        got[..PARTIAL as usize] == payload[..PARTIAL as usize],
+        "the bytes the plan claimed must be fetched from the remote, not left as zeros"
+    );
+    assert!(
+        got == payload,
+        "the whole file must match the served bytes, not a claimed prefix plus the rest"
+    );
+}
+
 /// A `.fd` left behind without its `.part` has nothing safe to continue, but it
 /// still names the pair. A fresh start must reuse that `.fd` instead of leaving
 /// it orphaned under a new `name (1)` stem.
@@ -850,6 +894,46 @@ async fn forced_resume_refuses_a_truncated_part_when_the_identity_changed() {
         tokio::fs::read(&final_path).await.unwrap(),
         payload,
         "Auto must still redownload the whole file"
+    );
+}
+
+/// A `Forced` resume accepts an identity change because the size still matches,
+/// but it cannot splice bytes that are not there: with the `.part` gone there is
+/// nothing to continue, so the run downloads the whole file over the same pair
+/// instead of failing to open a file it never creates.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forced_resume_without_a_part_redownloads_the_whole_file() {
+    let payload: Vec<u8> = (0..FILE_SIZE).map(|i| (i % 239) as u8).collect();
+    let (_server, url) = start_server(payload.clone(), "v2", true).await;
+    let dir = temp_dir("forced_no_part");
+    let (final_path, info) = probe(&url, &dir).await;
+    let fd = seed_partial(&url, &dir, &final_path, &info, "v1", &payload, PARTIAL).await;
+    let part = fd.with_extension("part");
+    tokio::fs::remove_file(&part).await.expect("drop the .part");
+
+    let (tx, rx) = create_channel();
+    let ctx = Ctx::new();
+    let ready = State::new(Url::parse(&url).unwrap(), make_config(&dir))
+        .build(&tx)
+        .await
+        .expect("build");
+    assert!(
+        matches!(&ready.outcome, ResumeOutcome::Fresh),
+        "a `.fd` without its `.part` has nothing to continue, got {:?}",
+        ready.outcome
+    );
+
+    let drain = tokio::spawn(run_to_end(rx));
+    let _handle = ready.start(StartMode::Forced, tx, &ctx);
+    assert_eq!(
+        drain.await.unwrap(),
+        TerminationReason::Completed,
+        "the forced run must download the file again, not fail on the missing .part"
+    );
+    assert_eq!(tokio::fs::read(&final_path).await.unwrap(), payload);
+    assert!(
+        !fd.exists() && !part.exists(),
+        "the reused pair is consumed, not left behind"
     );
 }
 
@@ -1789,6 +1873,49 @@ async fn an_unanswered_range_probe_is_a_mismatch_not_a_fresh_start() {
         before,
         "the .fd must be byte-for-byte unchanged"
     );
+}
+
+/// The same unanswered probe, with no `.part` to continue from: there is nothing
+/// to protect, so the state falls back to a fresh whole-file download over the
+/// same location instead of refusing every start of the same `.fd`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unanswered_probe_without_a_part_still_downloads() {
+    let payload: Vec<u8> = (0..4096usize).map(|i| (i % 251) as u8).collect();
+    let (_server, url) = start_server_failing_probe(payload.clone(), "v1").await;
+    let dir = temp_dir("probe_unknown_no_part");
+    let (final_path, info) = probe(&url, &dir).await;
+    let fd = seed_partial(&url, &dir, &final_path, &info, "v1", &payload, 1024).await;
+    tokio::fs::remove_file(fd.with_extension("part"))
+        .await
+        .expect("drop the .part");
+
+    let (tx, rx) = create_channel();
+    let ctx = Ctx::new();
+    let ready = State::new(Url::parse(&url).unwrap(), make_config(&dir))
+        .build(&tx)
+        .await
+        .expect("build");
+    assert!(
+        matches!(&ready.outcome, ResumeOutcome::Fresh),
+        "nothing to continue must not be refused for an unanswered probe, got {:?}",
+        ready.outcome
+    );
+    assert_eq!(
+        ready.fd_path.as_deref(),
+        Some(fd.as_path()),
+        "the known `.fd` keeps its location"
+    );
+
+    let out_path = ready.final_path.clone();
+    let drain = tokio::spawn(run_to_end(rx));
+    let _handle = ready.start(StartMode::Auto, tx, &ctx);
+    assert_eq!(drain.await.unwrap(), TerminationReason::Completed);
+    assert_eq!(
+        tokio::fs::read(&out_path).await.expect("read final file"),
+        payload,
+        "the whole file must come from the remote"
+    );
+    assert!(!fd.exists(), "a completed run removes its state");
 }
 
 /// The same unanswered probe, with a policy that says "download anyway": the

@@ -744,6 +744,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A `.part` that is gone, or a record claiming no progress, leaves nothing
+    /// to splice, so it decides before the probe and identity checks: those say
+    /// nothing about bytes that were never written. Decided after them, a
+    /// `Forced` policy would resume into a missing `.part` and an unanswered
+    /// probe would block a download that has nothing to lose.
+    #[tokio::test]
+    async fn a_missing_or_empty_part_is_fresh_whatever_the_remote_says() {
+        let dir = temp_dir("no_part_order");
+        let fd = dir.join("video.mp4.fd");
+        let part = crate::utils::part_path(&fd);
+
+        // Same size, different identity, and no `.part`: a mismatch the old
+        // order returned before ever looking at the `.part`.
+        let mut record = Record::new(url(), PartialConfig::default());
+        record.size = 100;
+        record.etag = Some("old".into());
+        record.set_progress(vec![0..64]);
+        let (fresh, outcome) = classify(
+            record,
+            &url(),
+            &info(100),
+            &PartialConfig::default(),
+            None,
+            &fd,
+            fresh_record,
+        )
+        .await;
+        assert!(
+            matches!(outcome, ResumeOutcome::Fresh),
+            "nothing to continue must be fresh whatever the identity says, got {outcome:?}"
+        );
+        assert!(
+            fresh.progress().is_empty(),
+            "a fresh record must not keep progress no `.part` holds"
+        );
+
+        // Bytes in the `.part` without recorded progress are `Empty`: an
+        // unanswered probe has nothing to protect either.
+        std::fs::write(&part, vec![0u8; 32]).unwrap();
+        let mut record = Record::new(url(), PartialConfig::default());
+        record.size = 100;
+        record.etag = Some("e".into());
+        let mut remote = info(100);
+        remote.range_probe = RangeProbe::Unknown;
+        remote.fast_download = false;
+        let (_, outcome) = classify(
+            record,
+            &url(),
+            &remote,
+            &PartialConfig::default(),
+            None,
+            &fd,
+            fresh_record,
+        )
+        .await;
+        assert!(
+            matches!(outcome, ResumeOutcome::Fresh),
+            "an unknown probe over unrecorded bytes must not refuse the run, got {outcome:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Bytes in the `.part` are not progress: without a recorded range a resume
     /// would be a 0% task, so the pair is fresh even when the file is not empty.
     #[tokio::test]

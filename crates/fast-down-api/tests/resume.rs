@@ -2050,6 +2050,61 @@ async fn test_resume_disabled_ignores_valid_state() {
     assert_eq!(got, original_bytes(), "content mismatch");
 }
 
+/// With `resume = false` the run must still reuse the pair the probe found: the
+/// location says nothing about whose progress may be trusted, and the run adopts
+/// none of it. Claiming a new stem instead would abandon the interrupted
+/// `.part` (and every byte in it) for good, and each later run would do the same.
+#[tokio::test]
+async fn test_resume_disabled_reuses_the_probed_pair() {
+    let dir = temp_dir("resume_disabled_reuse");
+    let (_server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
+
+    let cancel = CancellationToken::new();
+    partial_download_via_cancel(&url, &dir, cancel).await;
+
+    let final_path = dir.join("out.bin");
+    let fd = final_path.with_added_extension("fd");
+    let part = final_path.with_added_extension("part");
+    assert!(
+        fd.exists() && part.exists(),
+        "precondition: an interrupted pair must be on disk"
+    );
+
+    let mut cfg = make_config(&dir);
+    cfg.resume = Some(false);
+    let (tx, rx) = create_channel();
+    let cancel2 = CancellationToken::new();
+    download(Url::parse(&url).expect("valid url"), cfg, tx, cancel2);
+    let events = timeout(Duration::from_secs(30), drain(rx))
+        .await
+        .expect("drain timed out");
+
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Resumed { .. })),
+        "resume=false must never emit Resumed"
+    );
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Renamed(_))),
+        "download() must complete"
+    );
+    let got = tokio::fs::read(&final_path).await.expect("read final file");
+    assert_eq!(got, original_bytes(), "content mismatch");
+    assert!(
+        !fd.exists() && !part.exists(),
+        "the reused pair is consumed instead of being orphaned"
+    );
+    let other_stems: Vec<String> = std::fs::read_dir(&dir)
+        .expect("list save dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("out ("))
+        .collect();
+    assert!(
+        other_stems.is_empty(),
+        "no later stem may be claimed, found {other_stems:?}"
+    );
+}
+
 /// A stray `.part` without a matching `.fd` names the scratch pair an
 /// interrupted run left behind. `build` finds that stem and reuses it: the file
 /// holds no recorded progress, so the run starts over there instead of advancing
