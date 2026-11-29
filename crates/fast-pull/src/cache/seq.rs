@@ -11,9 +11,12 @@ use super::util::rebuffer_tail;
 /// Buffers chunks in a `BTreeMap` keyed by offset. Eviction starts once the buffered
 /// size reaches `high_watermark` and hands chunks to the inner pusher in ascending
 /// offset order — across gaps if need be, so memory stays bounded while a gap is
-/// still unfilled — until the size falls back to `low_watermark`. It then keeps going
-/// for as long as the next chunk continues the one just written, so a contiguous run
-/// is never cut in half. `flush` drains the whole buffer.
+/// still unfilled — until the size falls back to `low_watermark`. Within that
+/// single eviction pass it then keeps going for as long as the next chunk
+/// continues the one just written, so a contiguous run is not cut in half by that
+/// pass. The continuation position is local to a pass, though: a later pass starts
+/// over from the lowest buffered offset, so a run that survives across passes can
+/// still be split at a pass boundary. `flush` drains the whole buffer.
 #[derive(Debug)]
 pub struct CacheSeqPusher<P> {
     inner: P,

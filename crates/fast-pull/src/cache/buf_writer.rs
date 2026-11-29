@@ -41,6 +41,11 @@ pub struct BufWriterPusher<P> {
 
 impl<P: Pusher> BufWriterPusher<P> {
     /// Build a buffered pusher with the given inner sink and buffer capacity.
+    ///
+    /// A zero capacity is accepted but degenerate: every write is at least as
+    /// large as the capacity, so it bypasses the buffer and goes straight to the
+    /// inner pusher. [`CacheFilePusher::new`](crate::CacheFilePusher::new)
+    /// rejects it for the file pipeline.
     #[must_use]
     pub fn new(inner: P, capacity: usize) -> Self {
         Self {
@@ -61,8 +66,11 @@ impl<P: Pusher> BufWriterPusher<P> {
         }
         let start = self.run_start;
         let len = self.buf.len();
-        // `BytesMut::split()` yields the filled prefix as a `Bytes` (O(1)) and
-        // leaves `self.buf` empty but capacity-retained for the next run.
+        // `BytesMut::split()` yields the filled prefix as a `Bytes` (O(1)). The
+        // allocation goes with that `Bytes`, so `self.buf` is left empty **and
+        // without capacity**: the next run starts from scratch and reallocates
+        // on its first write. Keeping the capacity would mean copying the chunk
+        // instead, which is exactly what this decorator avoids.
         let chunk: Bytes = self.buf.split().freeze();
         match self.inner.push(&(start..start + len as u64), chunk) {
             Ok(()) => Ok(()),
