@@ -291,7 +291,9 @@ pub enum HttpError<Client: HttpClient> {
     },
     /// The response body is longer than the span its `Content-Range` announced.
     /// The excess belongs to no offset the caller asked for, so the body cannot
-    /// be streamed as the requested range.
+    /// be streamed as the requested range. The bytes the response did deliver
+    /// inside the announced span are handed over first; the response is then
+    /// abandoned.
     #[error(
         "body over-delivery: the response announced {expected} bytes but delivered more\n  response: {resp:?}"
     )]

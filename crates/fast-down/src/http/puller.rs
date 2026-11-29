@@ -253,9 +253,17 @@ impl<Client: HttpClient> Puller for HttpPuller<Client> {
                             && delivered > expected
                         {
                             // The body is longer than the span it announced, so the
-                            // excess belongs to no offset the caller asked for. Report
-                            // it and keep reporting the failure instead of handing a
-                            // body that does not match the requested range out.
+                            // excess belongs to no offset the caller asked for. What
+                            // it did deliver inside the span is still exactly those
+                            // bytes, so hand that prefix over before reporting the
+                            // failure: dropping it too would spend the progress the
+                            // engine has no way to recover from this attempt.
+                            let keep = usize::try_from(expected.saturating_sub(yielded))
+                                .unwrap_or(chunk.len())
+                                .min(chunk.len());
+                            if keep > 0 {
+                                yield Ok(chunk.slice(..keep));
+                            }
                             yield Err((
                                 HttpError::OverDelivery {
                                     expected,
@@ -1215,7 +1223,10 @@ mod tests {
     }
 
     /// A body longer than the span its own `Content-Range` announced is not the
-    /// range that was asked for; the excess belongs to no requested offset.
+    /// range that was asked for; the excess belongs to no requested offset. The
+    /// part inside the span is still exactly the requested bytes, so it is
+    /// delivered before the excess is reported: dropping it would make a server
+    /// that always over-delivers by a byte impossible to advance past.
     #[tokio::test]
     async fn a_body_longer_than_the_announced_span_is_rejected() {
         let url = Url::parse("http://localhost").unwrap();
@@ -1227,6 +1238,16 @@ mod tests {
         );
         let range = 0..50;
         let mut stream = Puller::pull(&mut puller, Some(&range)).await.unwrap();
+        let prefix = stream
+            .try_next()
+            .await
+            .expect("the in-span prefix is still the requested range")
+            .expect("the prefix must be delivered, not dropped");
+        assert_eq!(
+            prefix.len(),
+            50,
+            "the whole announced span must be handed over before the excess"
+        );
         assert!(
             matches!(
                 stream.try_next().await,
