@@ -185,12 +185,25 @@ impl<Client: HttpClient> Puller for HttpPuller<Client> {
         // length all come from the same value. Re-reading it per check would cost
         // a second parse and let a hypothetical disagreement between calls pick
         // different answers for one response.
-        let content_range = current
-            .headers()
-            .get("content-range")
-            .ok()
-            .and_then(|raw| ContentRange::parse(&raw));
+        //
+        // A present but unparseable value is not the same as a missing one: it
+        // cannot prove where the body starts, so it is refused. Reading it as
+        // "no header" would let a request rooted at 0 accept a body of unknown
+        // origin and write it at offset 0.
+        let raw_content_range = current.headers().get("content-range").ok();
+        let content_range = raw_content_range
+            .as_deref()
+            .and_then(ContentRange::parse);
         let requested_start = range.map_or(0, |r| r.start);
+        if raw_content_range.is_some() && content_range.is_none() {
+            return Err((
+                HttpError::RangeIgnored {
+                    start: requested_start,
+                    resp: current,
+                },
+                None,
+            ));
+        }
         let answered_start = content_range.and_then(ContentRange::first_byte);
         let mut current = reject_wrong_start(current, requested_start, answered_start)?;
 
@@ -1195,6 +1208,32 @@ mod tests {
         assert!(
             matches!(err, HttpError::RangeIgnored { start: 0, .. }),
             "expected RangeIgnored at 0, got {err:?}"
+        );
+    }
+
+    /// A `Content-Range` that is present but unparseable says nothing about
+    /// where the body starts. It must not be read as "no header": a request
+    /// rooted at 0 would accept it as a whole-file answer and write a body of
+    /// unknown origin at offset 0, which is the corruption the range check
+    /// exists to prevent.
+    #[tokio::test]
+    async fn a_malformed_content_range_is_not_read_as_absent() {
+        let url = Url::parse("http://localhost").unwrap();
+        let mut puller = HttpPuller::new(
+            Arc::new(url),
+            EndingClient::new(100, Some("bytes 100..199/200")),
+            None,
+            FileId::new(None, None),
+        );
+        let range = 0..100;
+        let err = Puller::pull(&mut puller, Some(&range))
+            .await
+            .err()
+            .expect("a malformed Content-Range cannot prove the body starts at 0")
+            .0;
+        assert!(
+            matches!(err, HttpError::RangeIgnored { start: 0, .. }),
+            "expected RangeIgnored at 0 for a malformed header, got {err:?}"
         );
     }
 
