@@ -248,18 +248,14 @@ impl State {
                 .await;
                 (record, outcome, Some(probe_fd_path))
             }
-            // Resume was disabled, so no location was learned: only a pinned
-            // `.fd` keeps its place.
-            ResumeState::Disabled => (
-                fresh_record(),
-                ResumeOutcome::Fresh,
-                caller_pinned.then_some(probe_fd_path),
-            ),
-            // No `.fd` was found. A `.part` on that stem still names the pair an
-            // interrupted run left there; reusing its location keeps the next
-            // start from writing yet another stem. With nothing found, `start`
-            // claims a free pair.
-            ResumeState::Missing => (
+            // Nothing to resume from: resume was disabled, or no `.fd` was
+            // found. The probe may still have learned where an interrupted pair
+            // lives (a `.part` on one of the stems), and that location is worth
+            // keeping either way — reusing it says nothing about whose progress
+            // may be trusted, since `use_recorded` alone decides that — whereas
+            // claiming a new stem would abandon the old `.part` and its bytes
+            // for good. With nothing found, `start` claims a free pair.
+            ResumeState::Disabled | ResumeState::Missing => (
                 fresh_record(),
                 ResumeOutcome::Fresh,
                 (caller_pinned || pair_found).then_some(probe_fd_path),

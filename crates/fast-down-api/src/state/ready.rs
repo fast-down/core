@@ -41,8 +41,9 @@ pub struct Ready {
     /// only when resuming.
     pub record: Record,
     /// `Some` when a known pair's location should be reused (resuming, a `.fd`
-    /// whose `.part` is gone, or a lone `.part` left by an interrupted run);
-    /// `None` when `start` must claim a free `.fd`/`.part` pair.
+    /// whose `.part` is gone, a lone `.part` left by an interrupted run, or a
+    /// pair found while resume was disabled); `None` when `start` must claim a
+    /// free `.fd`/`.part` pair.
     pub fd_path: Option<PathBuf>,
     /// The base output path from `gen_path`, **before** the final-name
     /// uniquification that [`Ready::start`] performs when `overwrite` is off.
