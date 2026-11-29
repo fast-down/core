@@ -18,6 +18,85 @@ made before it was introduced.
 
 ## [Unreleased]
 
+### Added
+
+- **`fast-down-api`**: a `getifaddrs` feature that passes through to `fast-down`,
+  for a caller that enumerates local interfaces itself. Nothing in the crate
+  calls it, so it stays off by default.
+
+### Changed
+
+- **`fast-pull`**: `PullerError::is_irrecoverable` defaults to `true`. An
+  implementor that leaves the default now abandons the stream after any error,
+  because an error it does not recognise may have left the stream broken;
+  override it to return `false` for an error that leaves the stream usable.
+- **`fast-pull`**: `CacheFilePusher::new` refuses a tuning value that cannot
+  work — a zero or oversized write buffer or high watermark, or a low watermark
+  above the high one — with `InvalidInput` instead of degrading silently or
+  panicking.
+- **`fast-pull`**: a `StdFilePusher` built for a fixed size refuses a push past
+  it, as `MmapFilePusher` already did, instead of growing the file.
+- **`fast-pull`**: a failed `pull` request and a stream that ends before the
+  furthest byte reached count toward `max_unproductive_attempts`, so a source
+  that never yields a usable stream ends the session instead of retrying it
+  forever when `stall_timeout` is off.
+- **`fast-pull`**: eviction drains runs of equal length in offset order, so
+  which run goes first no longer depends on the sort's tie-breaking.
+- **`fast-down`**: `PrefetchOptions::probe_timeout` bounds the range probe as a
+  whole, retries included, instead of each attempt; attempts stop once it is
+  spent.
+- **`fast-down`**: the metadata request goes out before the range probe, so a
+  URL that serves a single request is not spent on the probe.
+- **`fast-down`**: `HttpError` gained `UnexpectedContentRange` and
+  `SizeMismatch`; the enum is `#[non_exhaustive]`, so a caller's `match` needs
+  no change.
+- **`fast-down`**: `build_client` treats a `ZERO` `connect_timeout` as unbounded;
+  passing it to `reqwest` made every connect time out at once.
+- **`fast-down`**: interface enumeration is compiled only off wasm targets; the
+  wasm stub that always returned an empty list is gone.
+- **`fast-down-api`**: `ResumeOutcome` and `PartState` are `#[non_exhaustive]`,
+  so new variants can be added without a breaking change. A downstream `match`
+  over either needs a wildcard arm.
+- **`fast-down-api`**: a resolve that pins no `.fd` looks at the stems
+  `claim_pair` walks, so a pair an interrupted run claimed on `out (1).fd` is
+  found again, and a lone `.part` keeps its location instead of claiming yet
+  another stem.
+- **`fast-down-api`**: the claim's lock directory is per user —
+  `<temp>/fast-down-locks-<uid>` on Unix, created `0700` and refused when
+  another user owns it — so a shared temp cannot break or pre-own the locks.
+- **`fast-down-api`**: a `.fd` that records no progress is `PartState::Empty`
+  even when its `.part` holds bytes, so the file is downloaded whole instead of
+  keeping a 0% task alive.
+
+### Fixed
+
+- **`fast-pull`**: a failing flush stops when the stall window expires instead of
+  sleeping a longer `retry_gap` past it.
+- **`fast-pull`**: `InvertIter` clamps entries that run past the resource size,
+  so no worker asks for a range beyond the end of the file.
+- **`fast-pull`**: `Box<dyn AnyError>` forwards `source()`, so a type-erased
+  pusher error no longer hides its cause.
+- **`fast-down`**: an empty `filename*` in `Content-Disposition` no longer
+  discards a valid `filename` beside it.
+- **`fast-down`**: `Debug` for `SmartRedirectClient` and `CookieStore` redacts
+  the `Authorization`/`Cookie` values and the jar's contents.
+- **`fast-down`**: a metadata response that carries `Content-Range`, or declares
+  a size the range probe contradicts, is refused instead of adopting a slice
+  length that would truncate the download.
+- **`fast-down`**: a body that stops short is detected when `Content-Length` is
+  the only bound, not just when `Content-Range` names the complete length.
+- **`fast-down`**: `HttpError::MismatchedBody`'s message names the identity the
+  server reported instead of calling it the expected one.
+- **`fast-down-api`**: a pair a run created but never wrote a byte to is removed
+  when the run ends early, and a failing save or removal is reported as
+  `Event::StateSaveError` instead of being dropped; a writer that dies no longer
+  lets the run report success.
+- **`fast-down-api`**: a pinned relative `.fd` (`out.fd`) resolves against the
+  current directory instead of leaving the output directory empty and failing
+  after the prefetch.
+- **`fast-down-api`**: `PlanError::BadStatePath` and the `GenPathError` it emits
+  share one message.
+
 ## [fast-down 9.0.0] - 2026-11-19
 
 ### Added
