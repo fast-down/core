@@ -15,12 +15,20 @@ pub fn get_available_local_ips() -> std::io::Result<Vec<InterfaceInfo>> {
     let mut ips = Vec::new();
     let interfaces = getifaddrs()?;
     for interface in interfaces {
+        // Windows names an adapter `ethernet_<LUID>` and keeps the vendor's
+        // friendly name ("VMware Network Adapter VMnet1", "Hyper-V Virtual
+        // Ethernet Adapter") only in `description`. Filtering by `name` alone
+        // therefore never recognized a virtual adapter there.
+        #[cfg(windows)]
+        let description = Some(interface.description.as_str());
+        #[cfg(not(windows))]
+        let description = None;
         if interface.flags.contains(InterfaceFlags::UP)
             && !interface.flags.contains(InterfaceFlags::LOOPBACK)
             && let Some(ip_addr) = interface.address.ip_addr()
             && !ip_addr.is_unspecified()
             && !is_link_local(&ip_addr)
-            && !is_virtual_name(&interface.name)
+            && !is_virtual_interface(&interface.name, description)
         {
             ips.push(InterfaceInfo {
                 name: interface.name,
@@ -29,6 +37,12 @@ pub fn get_available_local_ips() -> std::io::Result<Vec<InterfaceInfo>> {
         }
     }
     Ok(ips)
+}
+
+/// Whether an interface is virtual, judging by its OS name and, where the
+/// platform provides one, its friendly description.
+fn is_virtual_interface(name: &str, description: Option<&str>) -> bool {
+    is_virtual_name(name) || description.is_some_and(is_virtual_name)
 }
 
 /// Whether `name` looks like a virtual interface rather than a physical one.
@@ -80,7 +94,7 @@ pub struct InterfaceInfo {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use super::{get_available_local_ips, is_link_local, is_virtual_name};
+    use super::{get_available_local_ips, is_link_local, is_virtual_interface, is_virtual_name};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     #[test]
@@ -190,6 +204,35 @@ mod tests {
         ] {
             assert!(is_virtual_name(name), "{name} must be filtered as virtual");
         }
+    }
+
+    /// Windows reports `ethernet_<LUID>` as the name, so a `VMware`, Hyper-V or
+    /// Tailscale adapter is only recognizable from its description. Missing that
+    /// put a virtual adapter's address into the rotation, where binding to it
+    /// makes every outbound connection time out.
+    #[test]
+    fn windows_adapters_are_filtered_by_their_description() {
+        for description in [
+            "VMware Virtual Ethernet Adapter for VMnet8",
+            "Hyper-V Virtual Ethernet Adapter",
+            "Tailscale Tunnel",
+            "TAP-Windows Adapter V9",
+        ] {
+            assert!(
+                is_virtual_interface("ethernet_32775", Some(description)),
+                "{description} must be filtered as virtual"
+            );
+        }
+        assert!(
+            !is_virtual_interface(
+                "ethernet_32776",
+                Some("Intel(R) Ethernet Connection I219-V")
+            ),
+            "a physical adapter must survive the description check"
+        );
+        // Unix has no description; the name alone decides.
+        assert!(is_virtual_interface("docker0", None));
+        assert!(!is_virtual_interface("eth0", None));
     }
 
     #[test]
