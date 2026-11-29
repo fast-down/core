@@ -37,7 +37,9 @@ use portable_atomic::AtomicU128;
 ///
 /// `Task` deliberately implements neither `PartialEq` nor `Eq`: equality had two
 /// meanings (same progress cursor, same worker identity) that callers kept
-/// confusing. Ask for one explicitly with `same_cursor` or `same_identity`.
+/// confusing. Neither question has a public predicate; compare [`get`](Task::get)
+/// snapshots if you need one, keeping in mind that another worker may advance
+/// the cursor between the two loads.
 #[derive(Clone)]
 pub struct Task {
     inner: Arc<TaskInner>,
