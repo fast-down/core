@@ -298,7 +298,7 @@ pub struct TransferStats {
     /// *current* speed, so the estimate stays honest after a resume at a
     /// different speed), falling back to `avg_bps` while `bps` is still zero.
     /// `None` until a rate can be measured and `Some(Duration::ZERO)` once
-    /// `downloaded == total`.
+    /// `downloaded == total`; a zero-size file reports `None`.
     pub eta: Option<Duration>,
 }
 
@@ -344,7 +344,17 @@ impl TransferStats {
 
     /// Remaining time at the recent rate, falling back to the average rate.
     fn eta(total: u64, downloaded: u64, bps: u64, avg_bps: u64) -> Option<Duration> {
+        // A finished transfer has no time left even when the session was too
+        // short to measure a rate (a small file, or a local server): reporting
+        // `None` next to 100% reads as "unknown" to a UI. A zero-size file has
+        // nothing to estimate either.
+        if total == 0 {
+            return None;
+        }
         let remaining = total.saturating_sub(downloaded);
+        if remaining == 0 {
+            return Some(Duration::ZERO);
+        }
         let rate = if bps > 0 { bps } else { avg_bps };
         if rate == 0 {
             None
@@ -384,4 +394,34 @@ pub enum WorkerState {
     Finished,
     /// Its fetch exceeded the time budget; the range will be re-pulled.
     TimedOut,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A finished transfer has no time left, even when the whole session was
+    /// shorter than a millisecond and no rate could be measured. Reporting
+    /// `None` next to 100% would contradict the documented contract.
+    #[test]
+    fn a_finished_transfer_reports_a_zero_eta() {
+        let stats = TransferStats::new(100, 0, 100, Duration::ZERO);
+        assert_eq!(stats.eta, Some(Duration::ZERO));
+        assert!((stats.percent - 100.0).abs() < f64::EPSILON);
+    }
+
+    /// A zero-size file has nothing to estimate, and its percentage is `0`
+    /// rather than a division by zero.
+    #[test]
+    fn a_zero_size_file_has_no_eta() {
+        let stats = TransferStats::new(0, 0, 0, Duration::ZERO);
+        assert!(stats.eta.is_none());
+        assert!(stats.percent.abs() < f64::EPSILON);
+    }
+
+    /// While bytes remain and no rate is known yet, the estimate stays absent.
+    #[test]
+    fn an_unmeasured_incomplete_transfer_has_no_eta() {
+        assert!(TransferStats::new(50, 0, 100, Duration::ZERO).eta.is_none());
+    }
 }
