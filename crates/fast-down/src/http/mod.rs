@@ -238,7 +238,13 @@ pub enum HttpError<Client: HttpClient> {
     /// Reading a response body chunk failed.
     #[error("HTTP chunk read failed: {0}\n  response: {1:?}")]
     Chunk(#[source] GetChunkError<Client>, GetResponse<Client>),
-    /// A pull failure the engine must not retry.
+    /// The current stream is unusable: the engine must drop it and rebuild the
+    /// puller before retrying the same range.
+    ///
+    /// This is not fatal and does not end the session. The engine abandons this
+    /// attempt and requests the same range again after its backoff, exactly as
+    /// it does for a recoverable failure; the difference is that the broken
+    /// stream is discarded instead of being polled again.
     #[error("irrecoverable pull error")]
     Irrecoverable,
     /// The response's file identity did not match the expected one.

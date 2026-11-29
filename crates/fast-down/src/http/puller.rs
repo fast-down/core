@@ -6,10 +6,10 @@
 //! [`crate::FileId`] so that a changed file is reported as [`crate::http::HttpError::MismatchedBody`]
 //! rather than silently corrupting an incremental download, and it verifies the
 //! `Content-Range` of every response: its first byte must be the offset that was
-//! requested, a range it declares shorter than the request is reported as a
-//! changed resource, and a mid-file request answered without one is refused —
-//! so a server that ignores `Range` cannot have its whole-file body written at
-//! the requested offset.
+//! requested, a `Content-Range` whose complete length is shorter than the
+//! request is reported as a changed resource, and a mid-file request answered
+//! without one is refused — so a server that ignores `Range` cannot have its
+//! whole-file body written at the requested offset.
 
 use crate::http::{
     ContentRange, FileId, GetResponse, HttpClient, HttpError, HttpHeaders, HttpRequestBuilder,
