@@ -723,4 +723,37 @@ mod tests {
         let pc: PartialConfig = toml::from_str(toml).unwrap();
         assert_eq!(pc.downloaded_chunk, Some(vec![0..32]));
     }
+
+    /// Every field documents a recommended value next to its default; pin them
+    /// so changing one without the other cannot go unnoticed.
+    #[test]
+    fn defaults_match_the_documented_values() {
+        let config = Config::default();
+        assert_eq!(config.threads, 32);
+        assert_eq!(config.min_chunk_size, 1024 * 1024);
+        assert_eq!(config.write_buffer_size, 16 * 1024 * 1024);
+        assert_eq!(config.cache_high_watermark, 16 * 1024 * 1024);
+        assert_eq!(config.cache_low_watermark, 8 * 1024 * 1024);
+        assert_eq!(config.write_queue_cap, 10240);
+        assert_eq!(config.retry_gap, Duration::from_millis(500));
+        assert_eq!(config.pull_timeout, Duration::from_secs(5));
+        assert_eq!(config.stall_timeout, Duration::from_secs(60));
+        assert_eq!(config.max_unproductive_attempts, 3);
+        assert_eq!(config.connect_timeout, Duration::from_secs(10));
+        assert_eq!(config.progress_emit_gap, Duration::from_millis(500));
+        assert_eq!(config.retry_times, 10);
+        assert_eq!(config.prefetch_timeout, Duration::from_secs(60));
+        assert_eq!(config.probe_timeout, Duration::from_secs(10));
+        assert_eq!(config.probe_attempts, 3);
+        assert_eq!(config.probe_gap, Duration::from_millis(200));
+        assert_eq!(config.max_speculative, 3);
+        assert_eq!(config.chunk_window, 8 * 1024);
+        assert_eq!(config.max_redirects, 20);
+        assert!(config.resume, "resume is on by default");
+        assert!(!config.pre_alloc, "pre-allocation is off by default");
+        assert!(!config.sync_all);
+        assert!(!config.cookie_store);
+        assert!(!config.overwrite);
+        assert_eq!(config.write_method, WriteMethod::Mmap);
+    }
 }
