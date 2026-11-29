@@ -9,7 +9,11 @@ use crate::ProgressEntry;
 /// such a short entry is treated as *missing* and included in a gap, so it is
 /// downloaded again in one piece instead of resuming from (and issuing a request
 /// for) every tiny fragment. Entries at or above `window` are kept as downloaded.
-/// Gaps themselves are never filtered by `window`.
+/// An entry that begins exactly at the end of the confirmed prefix is kept whatever
+/// `window` says: the prefix in front of it is already downloaded, so there is no
+/// adjacent gap it could be merged into and treating it as missing would only
+/// re-fetch bytes already on disk. `window` bounds fragmentation *after* a gap, not
+/// the size of the leading run. Gaps themselves are never filtered by `window`.
 ///
 /// # Preconditions
 ///

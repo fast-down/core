@@ -183,9 +183,10 @@ mod tests {
 
     /// Simulate concurrent, out-of-order chunk delivery where each chunk is
     /// *adjacent* (touching but not overlapping) the next — the worst case for
-    /// `download_complete`'s `x.len() == 1` check in `overwrite.rs`. This must
-    /// still coalesce into a single `[0..200]` entry, otherwise the download
-    /// would be wrongly reported as incomplete and the `.part` never renamed.
+    /// `fast-down-api`'s `Record::is_complete`, which accepts only a single
+    /// `0..total` entry. This must still coalesce into one `[0..200]` entry,
+    /// otherwise the download would be reported as incomplete and the `.part`
+    /// never renamed.
     #[test]
     fn test_merge_out_of_order_adjacent_coalesces_to_single() {
         let mut v: Vec<ProgressEntry> = vec![];
@@ -254,8 +255,9 @@ mod tests {
     #[test]
     fn merge_full_file_coalesces_to_single_regardless_of_order() {
         // 50 four-byte chunks of a 200-byte file, merged in a shuffled order,
-        // must collapse into a single [0..200] entry. `download_complete` relies
-        // on this: it tests the list length instead of the covered byte count.
+        // must collapse into a single [0..200] entry. `fast-down-api`'s
+        // `Record::is_complete` relies on this: it matches only a single
+        // `0..total` entry.
         let chunks: Vec<ProgressEntry> = (0..50).map(|i| (i * 4)..(i * 4 + 4)).collect();
         let mut order: Vec<usize> = (0..50).collect();
         order.sort_by_key(|&i| (i % 7, i)); // deterministic shuffle
