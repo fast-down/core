@@ -955,10 +955,15 @@ async fn persist_worker(mut rx: mpsc::Receiver<Record>, fd_path: PathBuf, tx: Tx
 }
 
 /// Forward one engine event as the matching public event.
-fn forward<PE, WE>(tx: &Tx, event: fast_down::Event<PE, WE>)
-where
+///
+/// The push-side error is already type-erased as `fast_down`'s `AnyError`, so it
+/// is moved into [`TaskError`] as-is (via [`TaskError::from_boxed`]) instead of
+/// being boxed a second time.
+fn forward<PE>(
+    tx: &Tx,
+    event: fast_down::Event<PE, Box<dyn fast_down::AnyError>>,
+) where
     PE: std::error::Error + Send + Sync + 'static,
-    WE: std::error::Error + Send + Sync + 'static,
 {
     let _ = match event {
         fast_down::Event::Pulling(id) => tx.send(Event::Pulling(id)),
@@ -968,11 +973,11 @@ where
         fast_down::Event::PullProgress(id, range) => tx.send(Event::PullProgress(id, range)),
         fast_down::Event::Pushing(id, range) => tx.send(Event::Pushing(id, range)),
         fast_down::Event::PushError(id, range, e) => {
-            tx.send(Event::PushError(id, range, TaskError::new(e)))
+            tx.send(Event::PushError(id, range, TaskError::from_boxed(e)))
         }
         fast_down::Event::PushProgress(range) => tx.send(Event::PushProgress(range)),
         fast_down::Event::Flushing => tx.send(Event::Flushing),
-        fast_down::Event::FlushError(e) => tx.send(Event::FlushError(TaskError::new(e))),
+        fast_down::Event::FlushError(e) => tx.send(Event::FlushError(TaskError::from_boxed(e))),
         fast_down::Event::Finished(id) => tx.send(Event::Finished(id)),
     };
 }
