@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     Config, Event, PartialConfig, TaskError, TerminationReason, Tx,
-    state::{Record, RecordedName, ResumeOutcome, StateError},
+    state::{PartState, Record, RecordedName, ResumeOutcome, StateError},
 };
 use fast_down::{
     BoxPusher, UrlInfo,
@@ -390,7 +390,7 @@ async fn drive(
     }
 
     // Resolve the fate once: whether to resume, fresh-download, or fail.
-    let resuming = match decide(policy, &outcome) {
+    let mut resuming = match decide(policy, &outcome) {
         Fate::Resume => true,
         Fate::Fresh => false,
         Fate::Fail => {
@@ -398,6 +398,27 @@ async fn drive(
             return TerminationReason::Failed;
         }
     };
+
+    // `State::build` measured the `.part` when it ran, but a `Ready` can be held
+    // for a long time before `start` (a paused task in a UI). Re-measure at the
+    // moment the pair is provisioned: a `.part` removed or truncated in between
+    // must not be resumed over — the sink would extend it with zeros over the
+    // missing span and the run would still report completion. The caller's
+    // policy still decides what a changed verdict means.
+    if resuming
+        && let Some(outcome) = reprobe_part(&record, fd_path.as_deref()).await
+    {
+        match decide(policy, &outcome) {
+            // The re-measurement only reports a verdict that is not `Resumable`,
+            // so this arm is unreachable in practice; keep it total.
+            Fate::Resume => {}
+            Fate::Fresh => resuming = false,
+            Fate::Fail => {
+                report_refusal(outcome, fd_path, &final_path, tx);
+                return TerminationReason::Failed;
+            }
+        }
+    }
 
     // 1. Provision the `.fd`/`.part` pair and persist the starting state.
     // A cancel that arrived while the policy was being resolved must not create
@@ -505,6 +526,28 @@ fn report_refusal(outcome: ResumeOutcome, fd_path: Option<PathBuf>, final_path: 
             let _ = tx.send(Event::ResumeError(StateError::NotFound(probe)));
         }
         ResumeOutcome::Resumable => {}
+    }
+}
+
+/// Re-measure the `.part` right before the pair is provisioned.
+///
+/// Returns the verdict only when it is no longer [`PartState::Ready`] — i.e. the
+/// file changed between [`State::build`](crate::State::build) and
+/// [`Ready::start`](crate::Ready::start). `None` means the recorded state is
+/// still safe to continue and the run keeps its original `resuming` decision.
+async fn reprobe_part(record: &Record, fd_path: Option<&Path>) -> Option<ResumeOutcome> {
+    let fd_path = fd_path?;
+    match record.part_state(&crate::utils::part_path(fd_path)).await {
+        PartState::Ready => None,
+        PartState::Short { actual, recorded } => {
+            Some(ResumeOutcome::Mismatch(StateError::Truncated {
+                actual_size: actual,
+                recorded_size: recorded,
+            }))
+        }
+        // A resumed run has recorded progress, so this is the `.part` removed in
+        // between: there is nothing left to continue.
+        PartState::Missing | PartState::Empty => Some(ResumeOutcome::Fresh),
     }
 }
 
@@ -1006,6 +1049,7 @@ fn fresh_over(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+    #![allow(clippy::single_range_in_vec_init)]
 
     use super::*;
     use crate::create_channel;
@@ -1228,5 +1272,56 @@ mod tests {
             }
         }
         assert_eq!(errors, 1, "one notice per run, not one per tick");
+    }
+
+    /// A `Ready` may be held for a long time before `start`. A `.part` truncated
+    /// in between must be re-measured: the sink would otherwise extend it with
+    /// zeros over the missing span and the run would still report completion.
+    #[tokio::test]
+    async fn reprobe_detects_a_part_that_changed_after_build() {
+        let dir = std::env::temp_dir().join(format!("fd_runner_reprobe_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let fd = dir.join("out.fd");
+        let part = crate::utils::part_path(&fd);
+
+        let mut record = Record::new(download_url(), PartialConfig::default());
+        record.size = 100;
+        record.etag = Some("e".into());
+        record.set_progress(vec![0..64]);
+
+        tokio::fs::write(&part, vec![0u8; 64]).await.unwrap();
+        assert!(
+            reprobe_part(&record, Some(&fd)).await.is_none(),
+            "an unchanged `.part` keeps the original resume decision"
+        );
+
+        tokio::fs::write(&part, vec![0u8; 16]).await.unwrap();
+        assert!(
+            matches!(
+                reprobe_part(&record, Some(&fd)).await,
+                Some(ResumeOutcome::Mismatch(StateError::Truncated {
+                    actual_size: 16,
+                    recorded_size: 64
+                }))
+            ),
+            "a shrunken `.part` must be reported, not resumed over"
+        );
+
+        tokio::fs::remove_file(&part).await.unwrap();
+        assert!(
+            matches!(
+                reprobe_part(&record, Some(&fd)).await,
+                Some(ResumeOutcome::Fresh)
+            ),
+            "a removed `.part` has nothing left to continue"
+        );
+
+        assert!(
+            reprobe_part(&record, None).await.is_none(),
+            "a run with no `.fd` to resume has nothing to re-measure"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }
