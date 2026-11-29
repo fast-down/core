@@ -9,7 +9,7 @@ use crate::{
     RangeProbe, UrlInfo,
     http::{
         ContentDisposition, ContentRange, GetResponse, HttpClient, HttpError, HttpHeaders,
-        HttpRequestBuilder, HttpResponse, content_encoding,
+        HttpRequestBuilder, HttpResponse, content_encoding, declared_body_length,
     },
     url_info::FileId,
 };
@@ -32,15 +32,16 @@ pub type PrefetchResult<Client> = PullResult<(UrlInfo, GetResponse<Client>), Htt
 /// and on how much it cares about the multi-chunk fast path.
 #[derive(Clone, Copy, Debug)]
 pub struct PrefetchOptions {
-    /// Upper bound on one `bytes=0-0` probe request. [`Duration::ZERO`] disables
-    /// the bound.
+    /// Upper bound on the range probe as a whole, retries included.
+    /// [`Duration::ZERO`] disables the bound.
     pub probe_timeout: Duration,
     /// Upper bound on the metadata request and its response head.
     /// [`Duration::ZERO`] disables the bound.
     pub metadata_timeout: Duration,
     /// Number of probe attempts, the first one included. `0` skips the probe,
     /// which keeps the download on the single-stream path without asking the
-    /// server whether it supports ranges.
+    /// server whether it supports ranges. Attempts stop early once
+    /// `probe_timeout` is spent.
     pub probe_attempts: usize,
     /// Wait between probe attempts.
     pub probe_gap: Duration,
@@ -122,41 +123,64 @@ async fn prefetch_within<Client: HttpClient>(
     url: Url,
     options: PrefetchOptions,
 ) -> PrefetchResult<Client> {
-    let (result_no_range, probe) = tokio::join!(
-        prefetch_no_range(client, url.clone(), options.metadata_timeout),
-        is_support_range(client, url, options)
-    );
-    let mut res = result_no_range?;
-    match probe {
+    // The metadata request must be the first request the server sees: its
+    // response is the one the download reuses, and some signed URLs serve a
+    // single request only, so a probe that reached the server first would spend
+    // the download's only chance. That rules out overlapping the two; the probe
+    // starts once the metadata response head is in hand, and its own budget
+    // bounds the wait this adds.
+    let (mut info, resp, declared_size) =
+        prefetch_no_range(client, url.clone(), options.metadata_timeout).await?;
+    let answer = is_support_range(client, url, options).await;
+    match answer {
         ProbeAnswer::Supported(range) => {
-            res.0.range_probe = RangeProbe::Supported;
+            info.range_probe = RangeProbe::Supported;
+            let probed_size = range.complete_length();
+            // Both responses describe the same resource, so a size they disagree
+            // on means one of them belongs to another version. Trusting either
+            // would silently truncate the download (or chase a 416 forever).
+            if let (Some(declared), Some(probed)) = (declared_size, probed_size)
+                && declared != probed
+            {
+                return Err((
+                    HttpError::SizeMismatch {
+                        metadata: declared,
+                        probe: probed,
+                        resp,
+                    },
+                    None,
+                ));
+            }
             // A chunked metadata response declares no length, so the only size on
             // offer is the one the probe's `Content-Range` names. Without it the
             // fast path would stay closed even though the server honours ranges.
-            if res.0.size == 0
-                && let Some(complete) = range.complete_length()
+            if info.size == 0
+                && let Some(complete) = probed_size
             {
-                res.0.size = complete;
+                info.size = complete;
             }
-            if res.0.size != 0 {
-                res.0.fast_download = true;
+            if info.size != 0 {
+                info.fast_download = true;
             }
         }
         // An answered request without a usable `Content-Range` is the server
         // saying "no ranges", which is a valid single-stream outcome.
-        ProbeAnswer::Unsupported => res.0.range_probe = RangeProbe::Unsupported,
+        ProbeAnswer::Unsupported => info.range_probe = RangeProbe::Unsupported,
         // No attempt produced an answer: range support is unknown, and callers
         // must not treat that as the server refusing ranges.
-        ProbeAnswer::Unknown => res.0.range_probe = RangeProbe::Unknown,
+        ProbeAnswer::Unknown => info.range_probe = RangeProbe::Unknown,
     }
-    Ok(res)
+    Ok((info, resp))
 }
 
+/// Run the metadata request, also reporting the size its `Content-Length`
+/// declared (as opposed to the size the assembled [`UrlInfo`] ends up with,
+/// which may come from the probe).
 async fn prefetch_no_range<Client: HttpClient>(
     client: &Client,
     url: Url,
     timeout: Duration,
-) -> PrefetchResult<Client> {
+) -> PullResult<(UrlInfo, GetResponse<Client>, Option<u64>), HttpError<Client>> {
     // The request and the wait for the response head share one budget: a server
     // that accepts the connection and then stays silent has to end the attempt
     // instead of pinning the whole prefetch to it. `ZERO` means the caller wants
@@ -178,27 +202,35 @@ async fn prefetch_no_range<Client: HttpClient>(
         return Err((HttpError::ContentEncoding { encoding, resp }, None));
     }
     let headers = resp.headers();
-    let size = headers
-        .get("content-length")
+    // The metadata request asks for the whole resource, so a response naming a
+    // range answered with a slice anyway. Its `Content-Length` is then the
+    // slice's length, not the resource's size: adopting it would truncate the
+    // download at the slice boundary.
+    let unexpected_range = headers
+        .get("content-range")
         .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+        .map(|raw| raw.trim().to_string())
+        .filter(|raw| !raw.is_empty());
+    // Refuse before assembling the `UrlInfo`: the filename parse and the header
+    // copies would only be thrown away.
+    if let Some(range) = unexpected_range {
+        return Err((HttpError::UnexpectedContentRange { range, resp }, None));
+    }
+    let declared_size = declared_body_length(headers);
     let final_url = resp.url();
-    Ok((
-        UrlInfo {
-            final_url: final_url.clone(),
-            raw_name: get_filename(headers, final_url),
-            size,
-            range_probe: RangeProbe::Unknown,
-            fast_download: false,
-            file_id: FileId::new(
-                headers.get("etag").ok().as_deref(),
-                headers.get("last-modified").ok().as_deref(),
-            ),
-            content_type: headers.get("content-type").ok().map(String::from),
-        },
-        resp,
-    ))
+    let info = UrlInfo {
+        final_url: final_url.clone(),
+        raw_name: get_filename(headers, final_url),
+        size: declared_size.unwrap_or(0),
+        range_probe: RangeProbe::Unknown,
+        fast_download: false,
+        file_id: FileId::new(
+            headers.get("etag").ok().as_deref(),
+            headers.get("last-modified").ok().as_deref(),
+        ),
+        content_type: headers.get("content-type").ok().map(String::from),
+    };
+    Ok((info, resp, declared_size))
 }
 
 /// What the ranged probe found out.
