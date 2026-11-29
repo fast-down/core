@@ -1,11 +1,21 @@
 [advisories]
 version = 2
-# Unmaintained, not vulnerable: both crates work and have no drop-in successor
-# here. `chrono` expands the `%`-strftime filename template, and `humantime`
-# comes in through `humantime-serde` for `Duration` serialisation.
+# Both are `unmaintained` advisories, not vulnerabilities: every version is
+# affected and no patched release exists, so there is nothing to upgrade to.
+#
+# `chrono` expands the `%`-strftime filename template
+# (`fast-down-api`'s `utils::filename_template`), which needs the local time and
+# `chrono`'s `StrftimeItems`; moving to one of the advisory's suggested
+# successors (`jiff`, `time`) rewrites that module instead of bumping a version.
+# `humantime` is unmaintained only because it wraps the same project, and comes
+# in transitively through `humantime-serde`, which serialises `Duration` in the
+# configuration.
+#
+# Revisit when the filename template goes through a maintained crate: that
+# removes `chrono` and `humantime-serde`, and these entries with them.
 ignore = [
-  "RUSTSEC-2026-0542", # humantime
-  "RUSTSEC-2026-0543", # chrono
+  { id = "RUSTSEC-2026-0542", reason = "unmaintained only: humantime-serde materialises it" },
+  { id = "RUSTSEC-2026-0543", reason = "unmaintained only: the %-template needs chrono's strftime" },
 ]
 
 [licenses]
