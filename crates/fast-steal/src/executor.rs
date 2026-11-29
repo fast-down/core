@@ -39,15 +39,19 @@ pub trait Executor {
     ///   queue no longer counts it as a live recipient. An `ArmedTask` cannot be
     ///   cloned, and a `handle` carries no lifetime, so an observer can neither
     ///   keep a worker alive nor substitute for moving the original value in.
-    /// - **Do not panic.** `set_threads` calls this *after* draining tasks out of
-    ///   `waiting` into a local buffer and *while holding the queue lock*; an
-    ///   unwind drops those already-drained tasks on the floor (they are gone from
-    ///   `waiting` and were never registered), so the loss is silent and
-    ///   unrecoverable, and the panic escapes a queue operation whose callers have
-    ///   no reason to expect it to be fallible. A spawn failure must be handled
-    ///   inside the executor — e.g. by returning a handle for a worker that will
-    ///   not run, which keeps the queue's bookkeeping consistent — never by
-    ///   asserting.
+    /// - **Do not panic.** `set_threads` calls this *while holding the queue
+    ///   lock*, once for each range it has just claimed — either taken out of
+    ///   `waiting` or split off the fattest running task. An unwind drops that
+    ///   one range on the floor (it is no longer in `waiting` and was never
+    ///   registered) and leaves a partially grown `running` behind, so the loss
+    ///   is silent and unrecoverable, and the panic escapes a queue operation
+    ///   whose callers have no reason to expect it to be fallible.
+    /// - **A spawn failure must not drop the `ArmedTask`.** Keep it alive in a
+    ///   stand-in worker that exits at once, and never assert. Dropping it marks
+    ///   the worker dead immediately, which the queue only notices on its next
+    ///   sweep: until then the entry still counts toward `set_threads`'s target,
+    ///   so the call can report success with no live worker and the range stays
+    ///   unclaimed until that sweep.
     fn execute(&self, task: ArmedTask, task_queue: TaskQueue<Self::Handle>) -> Self::Handle;
 }
 
