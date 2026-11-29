@@ -67,10 +67,16 @@ pub struct UrlInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum RangeProbe {
-    /// The server answered the ranged request with a `Content-Range`.
+    /// The server answered the ranged request with the `bytes 0-0` value the
+    /// probe asked for; the complete length may be omitted.
     Supported,
-    /// The server answered the ranged request without a usable `Content-Range`:
-    /// it does not serve ranges.
+    /// The server did not answer with a usable ranged body: the answer carried
+    /// no `Content-Range`, its range was not the requested `0-0`, or its body
+    /// was content-coded and could not serve byte offsets.
+    ///
+    /// Also reported when the caller disables the probe
+    /// (`PrefetchOptions::probe_attempts == 0`): range support was then never
+    /// checked, so this is not the server refusing ranges.
     Unsupported,
     /// No attempt produced an answer (transport error, non-success status or
     /// timeout), so range support is unknown.
