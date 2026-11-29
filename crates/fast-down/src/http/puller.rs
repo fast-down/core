@@ -332,7 +332,7 @@ mod tests {
     use std::borrow::Cow;
     use std::future::Future;
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::task::{Context, Poll};
     use std::time::Duration;
 
@@ -697,10 +697,77 @@ mod tests {
         }
     }
 
+    /// A client that counts the requests it is asked to send, so a pull served
+    /// from the prefetched response can be told apart from one that opened a new
+    /// request.
+    #[derive(Clone, Debug)]
+    struct CountingClient {
+        calls: Arc<AtomicUsize>,
+    }
+
+    struct CountingRequestBuilder;
+
+    impl HttpClient for CountingClient {
+        type RequestBuilder = CountingRequestBuilder;
+        fn get(&self, _url: Url, _range: Option<ProgressEntry>) -> Self::RequestBuilder {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            CountingRequestBuilder
+        }
+    }
+
+    impl HttpRequestBuilder for CountingRequestBuilder {
+        type Response = EndingResponse;
+        type RequestError = MockError;
+        fn send(
+            self,
+        ) -> impl Future<Output = PullResult<Self::Response, Self::RequestError>> + Send {
+            std::future::ready(Ok(EndingResponse::new(100, None, None)))
+        }
+    }
+
+    /// A finite slice rooted at 0 is served from the prefetched whole-file
+    /// response, just like a whole-file pull: the response already starts at 0.
+    /// The puller hands the whole body over and the engine caps it to the task's
+    /// end; this pins the reuse (no second request), which is the part of that
+    /// cross-crate contract visible from here.
+    #[tokio::test]
+    async fn a_finite_zero_offset_range_reuses_the_prefetched_response() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resp = Some(Arc::new(parking_lot::Mutex::new(Some(
+            EndingResponse::new(100, None, None),
+        ))));
+        let mut puller = HttpPuller::new(
+            Arc::new(Url::parse("http://localhost").unwrap()),
+            CountingClient {
+                calls: calls.clone(),
+            },
+            resp,
+            FileId::new(None, None),
+        );
+        let range = 0..10;
+        let mut stream = Puller::pull(&mut puller, Some(&range)).await.unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "the prefetched response must be reused instead of requesting the range again"
+        );
+        let mut total = 0;
+        loop {
+            match stream.try_next().await {
+                Ok(Some(chunk)) => total += chunk.len(),
+                Ok(None) => break,
+                Err(e) => panic!("the prefetched body must stream cleanly, got {e:?}"),
+            }
+        }
+        assert_eq!(
+            total, 100,
+            "the puller hands over the whole body; the engine caps it to the task end"
+        );
+    }
+
     // Resume-range test: verifies that after a mid-stream chunk error the retry
     // request starts from the advanced offset, not the original range.start.
     static RESUME_RANGE_START: AtomicU64 = AtomicU64::new(0);
-
     #[derive(Clone, Debug)]
     struct ResumeClient;
     impl HttpClient for ResumeClient {
