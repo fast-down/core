@@ -44,8 +44,7 @@ impl<P: Pusher> BufWriterPusher<P> {
     ///
     /// A zero capacity is accepted but degenerate: every write is at least as
     /// large as the capacity, so it bypasses the buffer and goes straight to the
-    /// inner pusher. [`CacheFilePusher::new`](crate::CacheFilePusher::new)
-    /// rejects it for the file pipeline.
+    /// inner pusher. `CacheFilePusher::new` rejects it for the file pipeline.
     #[must_use]
     pub fn new(inner: P, capacity: usize) -> Self {
         Self {
