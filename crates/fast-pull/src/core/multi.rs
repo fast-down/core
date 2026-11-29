@@ -31,6 +31,10 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
     pub concurrent: usize,
     /// Delay before retrying a failed pull or push.
     ///
+    /// Also paces re-requesting a range whose pull stream ended before it was
+    /// complete ([`download_multi`] only; [`download_single`](crate::single::download_single)
+    /// ends the download instead).
+    ///
     /// [`Duration::ZERO`] disables the backoff: a failed pull or push is retried
     /// immediately, as fast as the loop can spin. Combined with a zero
     /// [`stall_timeout`](Self::stall_timeout), which turns the watchdog off, a
@@ -80,14 +84,15 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
 /// that driver, so draining the receiver is how completion is awaited.
 ///
 /// An ended pull stream (`Ok(None)`) does **not** finish the download — it only
-/// ends that pull attempt. The worker continues its task loop with the cursor
-/// where it stopped (re-reading it, since a speculative twin may have advanced
-/// it) and requests the same range again. If the server keeps answering with an
-/// empty body, that loop has no attempt limit: no chunk is accepted, so the
+/// ends that pull attempt. The worker waits out
+/// [`retry_gap`](DownloadOptions::retry_gap), rebuilds its puller, and re-requests
+/// the same range with the cursor where it stopped (re-reading the cursor, since
+/// a speculative twin may have advanced it). If the server keeps answering with
+/// an empty body, that loop has no attempt limit: no chunk is accepted, so the
 /// progress clock never beats and only
-/// [`stall_timeout`](DownloadOptions::stall_timeout) can end the session. With
-/// [`Duration::ZERO`] there the watchdog is not even spawned, so the worker
-/// re-requests the range forever. This is the opposite of
+/// [`stall_timeout`](DownloadOptions::stall_timeout) can end the session; the
+/// backoff merely paces the requests. With [`Duration::ZERO`] there the watchdog
+/// is not even spawned, so the worker re-requests the range forever. This is the opposite of
 /// [`download_single`](crate::single::download_single), where `Ok(None)` ends the
 /// whole download.
 ///
@@ -356,10 +361,18 @@ where
                     {
                         continue 'task;
                     }
+                    // Only this exit means the worker ran out of work. Every
+                    // other one (abort, a shrink that reclaims the range, a twin
+                    // that drained it) leaves through another `break 'task`
+                    // above or below and must not report a completed range.
+                    let _ = tx.send(Event::Finished(id));
                     break 'task;
                 }
                 let _ = tx.send(Event::Pulling(id));
-                let download_range = start..task.get().end;
+                // Both bounds come from the same snapshot (`start` is
+                // `current.start`), so a steal that moves `end` between two loads
+                // cannot produce a range mixing an older start with a newer end.
+                let download_range = start..current.end;
                 let mut stream = 'attempt: {
                     // The `select!` result may borrow `puller` through the stream it
                     // returns, so it lives in its own scope: that borrow ends here and
@@ -446,7 +459,31 @@ where
                                 continue 'task;
                             }
                         }
-                        Ok(None) => continue 'task,
+                        Ok(None) => {
+                            // The stream ended without finishing the range, so the
+                            // worker re-requests it (unlike `single`, where
+                            // `Ok(None)` ends the download). Back off and rebuild the
+                            // puller first, like the error paths: a server that keeps
+                            // answering with an empty body would otherwise be hit once
+                            // per request round trip. A zero gap still yields, because
+                            // an immediately-ready stream would leave the stall
+                            // watchdog — and cancellation — no chance to run on a
+                            // single-threaded runtime.
+                            drop(stream);
+                            puller = puller.clone();
+                            if cfg_retry_gap.is_zero() {
+                                tokio::select! {
+                                    () = worker_token.cancelled() => break 'task,
+                                    () = tokio::task::yield_now() => {}
+                                }
+                            } else {
+                                tokio::select! {
+                                    () = worker_token.cancelled() => break 'task,
+                                    () = tokio::time::sleep(cfg_retry_gap) => {}
+                                }
+                            }
+                            continue 'task;
+                        }
                         Err((e, retry_gap)) => {
                             let is_irrecoverable = e.is_irrecoverable();
                             let _ = tx.send(Event::PullError(id, e));
@@ -468,7 +505,6 @@ where
                     }
                 }
             }
-            let _ = tx.send(Event::Finished(id));
         });
         TokioHandle { id, token }
     }
@@ -584,6 +620,59 @@ mod tests {
         assert!(
             written <= mock_data.len(),
             "abort must not write beyond the source"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelled_worker_does_not_report_a_finished_range() {
+        // `Finished` means "ran out of work", not "the task ended": a worker
+        // cancelled while parked on a request must not report its range as
+        // completed, or a stats consumer shows a truncated download as finished.
+        // The gate stays closed so the worker parks inside `pull`, where only
+        // the cancellation exit can take it out.
+        let (gate_tx, gate_rx) = watch::channel(false);
+        let data = build_mock_data(128);
+        let puller = GatedPuller {
+            data: Arc::from(data.as_slice()),
+            gate: gate_rx,
+            hold: watch::channel(false).1,
+        };
+        let result = download_multi(
+            puller,
+            MemPusher::with_capacity(data.len()),
+            DownloadOptions {
+                concurrent: 1,
+                retry_gap: Duration::from_secs(1),
+                push_queue_cap: 16,
+                download_chunks: std::iter::once(0..data.len() as u64),
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout: Duration::from_secs(60),
+                min_chunk_size: 1,
+                max_speculative: 1,
+            },
+        );
+
+        let mut puller_started = false;
+        let mut finished = Vec::new();
+        timeout(Duration::from_secs(10), async {
+            while let Ok(event) = result.event_chain().recv().await {
+                match event {
+                    Event::Pulling(_) if !puller_started => {
+                        puller_started = true;
+                        result.abort();
+                    }
+                    Event::Finished(id) => finished.push(id),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the session must end after the abort");
+        drop(gate_tx);
+        assert!(puller_started, "the worker never reached a pull");
+        assert!(
+            finished.is_empty(),
+            "a cancelled worker must not report a finished range: {finished:?}"
         );
     }
 
@@ -812,6 +901,24 @@ mod tests {
         }
     }
 
+    /// A [`Puller`] whose stream ends immediately without yielding a chunk, the
+    /// "server answers every range request with an empty body" shape.
+    #[derive(Debug, Clone)]
+    struct EmptyStreamPuller;
+    impl crate::Puller for EmptyStreamPuller {
+        type Error = std::convert::Infallible;
+        fn pull(
+            &mut self,
+            _range: Option<&crate::ProgressEntry>,
+        ) -> impl Future<
+            Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
+        > + Send {
+            std::future::ready(Ok(stream::empty::<
+                crate::PullResult<Bytes, std::convert::Infallible>,
+            >()))
+        }
+    }
+
     #[derive(Debug, Clone)]
     struct PullErrOncePuller {
         data: Arc<[u8]>,
@@ -1023,6 +1130,50 @@ mod tests {
         );
         drain(&result).await;
         assert_eq!(&**receive.lock(), mock_data);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_multi_empty_stream_backs_off_before_retrying() {
+        // An empty body must not turn into a request loop at round-trip speed:
+        // with a 20 ms gap and a 100 ms stall window the worker gets a handful of
+        // attempts rather than thousands, and the watchdog still ends the
+        // session because no chunk is ever accepted.
+        let pusher = MemPusher::with_capacity(0);
+        #[allow(clippy::single_range_in_vec_init)]
+        let download_chunks = [0..1024u64];
+        let result = download_multi(
+            EmptyStreamPuller,
+            pusher,
+            DownloadOptions {
+                concurrent: 1,
+                retry_gap: Duration::from_millis(20),
+                push_queue_cap: 16,
+                download_chunks: download_chunks.iter().cloned(),
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout: Duration::from_millis(100),
+                min_chunk_size: 1,
+                max_speculative: 1,
+            },
+        );
+        let mut pulls = 0usize;
+        timeout(Duration::from_secs(10), async {
+            while let Ok(event) = result.event_chain().recv().await {
+                if matches!(event, Event::Pulling(_)) {
+                    pulls += 1;
+                }
+            }
+        })
+        .await
+        .expect("the stall watchdog must end a session that never accepts a chunk");
+        assert!(
+            result.is_aborted(),
+            "a session that never made progress must end as aborted"
+        );
+        assert!(
+            (2..=10).contains(&pulls),
+            "an ended stream must be re-requested after the backoff, not at once \
+             ({pulls} attempts in a 100 ms window)"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -9,16 +9,20 @@ use crate::ProgressEntry;
 /// such a short entry is treated as *missing* and included in a gap, so it is
 /// downloaded again in one piece instead of resuming from (and issuing a request
 /// for) every tiny fragment. Entries at or above `window` are kept as downloaded.
-/// Gaps themselves are never filtered by `window`.
+/// An entry that begins exactly at the end of the confirmed prefix is kept whatever
+/// `window` says: the prefix in front of it is already downloaded, so there is no
+/// adjacent gap it could be merged into and treating it as missing would only
+/// re-fetch bytes already on disk. `window` bounds fragmentation *after* a gap, not
+/// the size of the leading run. Gaps themselves are never filtered by `window`.
 ///
 /// # Preconditions
 ///
 /// The input entries must be **sorted by `start` and non-overlapping**, as produced by
 /// [`Merge::merge_progress`](crate::Merge::merge_progress). Unsorted or overlapping input
 /// makes the iterator emit nonsensical reversed gaps; a `debug_assert` catches it in
-/// debug builds. Reversed entries (`start > end`) are tolerated and ignored, and
-/// entries reaching past `total_size` are clamped to it, so the output never
-/// leaves `0..total_size`.
+/// debug builds. Reversed entries (`start > end`) and entries clamped to nothing past
+/// `total_size` cover no bytes and are skipped, so the output never leaves
+/// `0..total_size` and its gaps never overlap.
 ///
 /// The iterator is fused even when `I` is not: once it returns `None` it keeps
 /// returning `None`, so a late item from a non-fused inner iterator cannot
@@ -60,26 +64,33 @@ where
         let mut last_end = gap_start;
         for range in self.iter.by_ref() {
             // Only the ordering precondition is checked here. A reversed range
-            // (`start > end`) is a tolerated no-op -- the `saturating_sub` below
-            // gives it length 0 so it is absorbed into the surrounding gap -- and
-            // must therefore not trip this assertion.
+            // (`start > end`) is a tolerated no-op and must therefore not trip
+            // this assertion.
             debug_assert!(
                 range.start >= last_end,
                 "InvertIter requires sorted, non-overlapping ranges, but got {range:?} \
                  after a range ending at {last_end}; merge the input first"
             );
-            last_end = range.end;
             // A `.fd` written for a larger file (or a hand-built range) may run
             // past the source. Clamping both ends keeps every emitted gap inside
             // `0..total_size`, so a worker never requests a range the server
             // cannot satisfy.
             let start = range.start.min(self.total_size);
             let end = range.end.min(self.total_size);
+            // A reversed entry covers nothing, and neither does one that clamps
+            // to an empty range past `total_size`. Skip both before touching the
+            // cursor: with `window == 0` the zero length used to pass
+            // `len >= window` and move the cursor *backwards*, emitting gaps that
+            // overlap each other and re-download bytes already on disk.
+            if start >= end {
+                continue;
+            }
+            last_end = range.end;
             if start == gap_start {
                 gap_start = end;
                 continue;
             }
-            let len = end.saturating_sub(start);
+            let len = end - start;
             if len >= self.window {
                 self.prev_end = end;
                 if gap_start < start {
@@ -287,6 +298,21 @@ mod tests {
         // Reversed entries are tolerated anywhere in the stream, not just first.
         let reversed = core::ops::Range { start: 30, end: 5 };
         assert_eq!(invert_vec(&[0..10, reversed], 50, 1), [10..50]);
+    }
+
+    #[test]
+    fn invert_reversed_entry_with_zero_window_does_not_move_the_cursor_back() {
+        // `window == 0` makes a zero-length entry pass the `len >= window` gate,
+        // so a reversed entry used to reset the cursor to its `end` and emit
+        // overlapping gaps: [0..10, 30..5] produced [10..30, 5..100] and pulled
+        // already-downloaded bytes again.
+        let reversed = core::ops::Range { start: 30, end: 5 };
+        assert_eq!(invert_vec(&[0..10, reversed], 100, 0), [10..100]);
+        let reversed = core::ops::Range { start: 30, end: 5 };
+        assert_eq!(invert_vec(&[reversed], 100, 0), [0..100]);
+        // The same holds when the reversed entry starts exactly at the cursor.
+        let cursor = core::ops::Range { start: 10, end: 5 };
+        assert_eq!(invert_vec(&[0..10, cursor], 100, 0), [10..100]);
     }
 
     #[test]

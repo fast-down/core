@@ -17,6 +17,10 @@ use super::util::rebuffer_tail;
 /// pass. The continuation position is local to a pass, though: a later pass starts
 /// over from the lowest buffered offset, so a run that survives across passes can
 /// still be split at a pass boundary. `flush` drains the whole buffer.
+///
+/// A failed eviction is retried before the next chunk is accepted: that chunk is
+/// handed back to the caller instead of being buffered, so a sink that keeps
+/// failing cannot grow the cache past the high watermark.
 #[derive(Debug)]
 pub struct CacheSeqPusher<P> {
     inner: P,
@@ -79,6 +83,19 @@ impl<P: Pusher> Pusher for CacheSeqPusher<P> {
             return Ok(());
         }
 
+        // Retry a stuck eviction *before* accepting more data. A failing sink
+        // used to look accepted (the engine counts an empty remainder as
+        // written) while the chunk stayed buffered, so every further push added
+        // another chunk to a cache that could not drain and the high watermark
+        // stopped bounding memory. Returning the caller's chunk instead keeps
+        // the cache where it is and hands the failure back to the engine, which
+        // retries it with its own backoff.
+        if self.cache_size >= self.high_watermark
+            && let Err(e) = self.evict_until(self.low_watermark)
+        {
+            return Err((e, bytes));
+        }
+
         self.cache_size += bytes.len();
         if let Some(old_bytes) = self.cache.insert(range.start, bytes) {
             self.cache_size -= old_bytes.len();
@@ -103,7 +120,7 @@ impl<P: Pusher> Pusher for CacheSeqPusher<P> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use crate::testkit::{PartialSink, RecordingSink, bb};
+    use crate::testkit::{FailingSink, PartialSink, RecordingSink, bb};
     use std::sync::atomic::Ordering;
 
     #[test]
@@ -251,5 +268,28 @@ mod tests {
         let pushes = sink.pushes.lock().unwrap();
         assert_eq!(pushes.len(), 1);
         assert_eq!(pushes[0].0, 0..10);
+    }
+
+    #[test]
+    fn persistent_failure_keeps_the_cache_bounded() {
+        // A sink that fails permanently must not turn every later push into
+        // "accepted but buffered": the first chunk is held internally, the rest
+        // are handed back to the caller, so the buffered size stays at the
+        // watermark instead of growing with the download.
+        let mut p = CacheSeqPusher::new(FailingSink, 10, 0);
+        let (_, held) = p.push(&(0..10), bb(&"A".repeat(10))).unwrap_err();
+        assert!(
+            held.is_empty(),
+            "the chunk that hit the failure is held internally"
+        );
+        assert_eq!(p.cache_size, 10);
+        for i in 0..5 {
+            let start = 10 + i * 10;
+            let (_, ret) = p
+                .push(&(start..start + 10), bb(&"B".repeat(10)))
+                .unwrap_err();
+            assert_eq!(ret.len(), 10, "later chunks go back to the caller");
+            assert_eq!(p.cache_size, 10, "the buffered size must not grow");
+        }
     }
 }

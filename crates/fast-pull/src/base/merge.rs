@@ -25,8 +25,10 @@ pub trait Merge {
 impl Merge for Vec<ProgressEntry> {
     fn merge_progress(&mut self, new: ProgressEntry) {
         debug_assert!(
-            self.windows(2).all(|w| w[0].end <= w[1].start),
-            "merge_progress requires a sorted, non-overlapping list; merge the entries first"
+            self.iter().all(|r| r.start <= r.end)
+                && self.windows(2).all(|w| w[0].end <= w[1].start),
+            "merge_progress requires every entry ordered (start <= end) and the list \
+             sorted and non-overlapping; merge the entries first"
         );
         if new.start >= new.end {
             return;
@@ -181,9 +183,10 @@ mod tests {
 
     /// Simulate concurrent, out-of-order chunk delivery where each chunk is
     /// *adjacent* (touching but not overlapping) the next — the worst case for
-    /// `download_complete`'s `x.len() == 1` check in `overwrite.rs`. This must
-    /// still coalesce into a single `[0..200]` entry, otherwise the download
-    /// would be wrongly reported as incomplete and the `.part` never renamed.
+    /// `fast-down-api`'s `Record::is_complete`, which accepts only a single
+    /// `0..total` entry. This must still coalesce into one `[0..200]` entry,
+    /// otherwise the download would be reported as incomplete and the `.part`
+    /// never renamed.
     #[test]
     fn test_merge_out_of_order_adjacent_coalesces_to_single() {
         let mut v: Vec<ProgressEntry> = vec![];
@@ -252,8 +255,9 @@ mod tests {
     #[test]
     fn merge_full_file_coalesces_to_single_regardless_of_order() {
         // 50 four-byte chunks of a 200-byte file, merged in a shuffled order,
-        // must collapse into a single [0..200] entry. `download_complete` relies
-        // on this: it tests the list length instead of the covered byte count.
+        // must collapse into a single [0..200] entry. `fast-down-api`'s
+        // `Record::is_complete` relies on this: it matches only a single
+        // `0..total` entry.
         let chunks: Vec<ProgressEntry> = (0..50).map(|i| (i * 4)..(i * 4 + 4)).collect();
         let mut order: Vec<usize> = (0..50).collect();
         order.sort_by_key(|&i| (i % 7, i)); // deterministic shuffle
@@ -262,6 +266,18 @@ mod tests {
             v.merge_progress(chunks[i].clone());
         }
         assert_eq!(v, vec![0..200]);
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic)]
+    #[allow(clippy::should_panic_without_expect)]
+    fn merge_reversed_entry_in_a_hand_built_list_fails_fast() {
+        // The doc names `[5..3, 8..10]` as the shape that must be caught: sorted
+        // by `start` alone, with a reversed entry. Checking only adjacent ends
+        // let it through (3 <= 8) straight into `partition_point`, which then
+        // inserts at the wrong index and leaves an overlapping list behind.
+        let mut v = vec![core::ops::Range { start: 5, end: 3 }, 8..10];
+        v.merge_progress(0..1);
     }
 
     #[test]

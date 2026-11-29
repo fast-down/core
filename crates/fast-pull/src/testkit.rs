@@ -55,6 +55,19 @@ impl Pusher for RecordingSink {
     }
 }
 
+/// Sink that fails every `push` and hands the bytes back, modelling a
+/// persistent write failure such as a full disk, `EIO`, or a read-only mount.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FailingSink;
+
+impl Pusher for FailingSink {
+    type Error = std::io::Error;
+
+    fn push(&mut self, _: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
+        Err((std::io::Error::other("persistent"), bytes))
+    }
+}
+
 /// Inner sink that persists only the first 2 bytes of its first chunk, then
 /// fails with the unwritten tail, to exercise partial-write re-buffering.
 #[derive(Clone)]

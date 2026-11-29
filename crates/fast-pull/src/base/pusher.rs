@@ -51,14 +51,32 @@ pub trait Pusher: Send + 'static {
     ///    the engine will never write that prefix again.
     /// 3. An **empty** `bytes` means "the whole chunk was accepted". For a
     ///    decorator that is the promise that its next `flush` writes the data it
-    ///    kept; for the engine it is indistinguishable from success, so the
-    ///    range is recorded as written and the session moves on.
+    ///    kept; the engine records the range as written and moves on.
     ///
-    /// Requirement 3 is the sharp edge behind "never drop them silently": a
-    /// failure reported with empty `bytes` is counted as success even if the
-    /// decorator actually dropped the data. None of the three requirements can
-    /// be checked by the engine — breaking one shows up as missing or duplicated
-    /// bytes in the destination, not as an error.
+    /// None of the three is verified by the engine — only the length relation
+    /// `bytes.len() <= content.len()` is derivable from the numbers it has.
+    /// Breaking one shows up as missing or duplicated bytes in the destination,
+    /// not as an error.
+    ///
+    /// # What the engine does with a failure
+    ///
+    /// Every error is reported as [`Event::PushError`](crate::Event::PushError)
+    /// and then retried after
+    /// [`retry_gap`](crate::multi::DownloadOptions::retry_gap), however many
+    /// times it recurs: this trait has no "permanent failure" signal, so a sink
+    /// that fails forever is ended only by
+    /// [`stall_timeout`](crate::multi::DownloadOptions::stall_timeout), and with
+    /// a zero gap and a zero timeout not at all. The reported range is the one
+    /// handed to the sink for that attempt — already shifted past the bytes an
+    /// earlier attempt wrote — so a chunk can produce several `Pushing` /
+    /// `PushError` events, and with a cache decorator the range that actually
+    /// failed may lie elsewhere.
+    ///
+    /// Requirement 3 is the sharp edge: an empty remainder is *reported as an
+    /// error* first and then counted as written, so that range's `PushProgress`
+    /// arrives later, when the decorator flushes it (possibly merged with
+    /// neighbouring ranges). A decorator that dropped the data would turn the
+    /// failure into silent corruption.
     #[allow(clippy::missing_errors_doc)]
     fn push(&mut self, range: &ProgressEntry, content: Bytes) -> Result<(), (Self::Error, Bytes)>;
     /// Flush any buffered data to the destination.
