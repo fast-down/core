@@ -84,7 +84,13 @@ pub trait Pusher: Send + 'static {
 pub trait AnyError: std::error::Error + Send + Sync + Unpin + 'static {}
 impl<T: std::error::Error + Send + Sync + Unpin + 'static> AnyError for T {}
 
-impl std::error::Error for Box<dyn AnyError> {}
+impl std::error::Error for Box<dyn AnyError> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        // Without this the erased box reports no cause at all, hiding the chain
+        // (`io::Error` -> ...) that `BoxPusher::new` just wrapped.
+        (**self).source()
+    }
+}
 
 /// A type-erased pusher that boxes both the pusher and its error type.
 ///
@@ -172,6 +178,36 @@ mod tests {
         // Exercises `BoxPusher::upcast`.
         let boxed: Box<dyn AnyError> = BoxPusher::upcast(std::io::Error::other("boom"));
         let _ = boxed;
+    }
+
+    #[test]
+    fn boxed_any_error_forwards_its_source_chain() {
+        // A type-erased error must still expose its cause; an empty `Error` impl
+        // reported `source() == None` and hid the chain.
+        use std::error::Error as _;
+        #[derive(Debug)]
+        struct Inner;
+        impl std::fmt::Display for Inner {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("inner")
+            }
+        }
+        impl std::error::Error for Inner {}
+        #[derive(Debug)]
+        struct Outer(Inner);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("outer")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let boxed: Box<dyn AnyError> = BoxPusher::upcast(Outer(Inner));
+        let source = boxed.source().expect("the cause must survive erasure");
+        assert_eq!(source.to_string(), "inner");
     }
 
     /// Records every push and listener install; can be told to fail the next
