@@ -113,6 +113,11 @@ impl<H: Handle> TaskQueueInner<H> {
     /// The queue is the last owner of a registration's task, so dropping the
     /// entry would lose work a surviving worker could still do. Returns whether a
     /// live worker remains; after the retain every entry is live.
+    ///
+    /// A dead speculative twin shares its cursor with a live peer, so `take`
+    /// reclaims the cursor's whole remainder — including the part the peer would
+    /// otherwise have kept. Nothing is lost (the range joins `waiting` and the
+    /// peer re-steals it), but the peer's cursor is emptied underneath it.
     fn sweep_dead(&mut self) -> bool {
         let mut reclaimed = Vec::new();
         self.running.retain(|(task, _)| {
