@@ -94,6 +94,14 @@ impl Pusher for MemPusher {
                 content,
             ));
         }
+        // A zero-length push is a no-op, like it is for every other sink. Without
+        // this it falls into the random-access branch below, where `start` (say
+        // 10) is past the end of a 0-byte buffer, and `resize(end, 0)` would
+        // fabricate a zero-filled prefix while reporting progress for a range
+        // that holds no bytes.
+        if content.is_empty() {
+            return Ok(());
+        }
         let mut guard = self.receive.lock();
         if start == guard.len() {
             guard.extend_from_slice(&content);
@@ -140,6 +148,21 @@ mod tests {
         let mut p = MemPusher::new();
         p.push(&(0..0), Bytes::new()).unwrap();
         assert!(p.receive.lock().is_empty());
+
+        // A zero-length push at a non-zero offset must not resize the shared
+        // buffer into a zero-filled prefix or report progress for it.
+        let seen = Arc::new(Mutex::new(Vec::<ProgressEntry>::new()));
+        let seen2 = seen.clone();
+        p.set_listener(Box::new(move |r| seen2.lock().unwrap().push(r)));
+        p.push(&(10..10), Bytes::new()).unwrap();
+        assert!(
+            p.receive.lock().is_empty(),
+            "a zero-length push must not grow the buffer"
+        );
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "a zero-length push must not report progress"
+        );
     }
 
     #[test]
