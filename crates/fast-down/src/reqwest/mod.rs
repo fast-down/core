@@ -116,7 +116,7 @@ pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
 
 /// A [`reqwest::Client`] wrapper that handles HTTP redirects manually,
 /// respecting the `Referrer-Policy` header and RFC 9110 §15.4 redirect rules.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SmartRedirectClient {
     client: Client,
     initial_referer: Option<HeaderValue>,
@@ -127,6 +127,27 @@ pub struct SmartRedirectClient {
     authorization: Option<HeaderValue>,
     cookie: Option<HeaderValue>,
     max_redirects: usize,
+}
+
+impl std::fmt::Debug for SmartRedirectClient {
+    /// Redacts the per-origin credentials: `authorization` and `cookie` are the
+    /// values a log line must never contain.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmartRedirectClient")
+            // The inner client prints its default headers, which this type
+            // cannot know are free of credentials.
+            .field("client", &"<reqwest::Client>")
+            .field("initial_referer", &self.initial_referer)
+            .field("referrer_policy", &self.referrer_policy)
+            .field("origin", &self.origin)
+            .field(
+                "authorization",
+                &self.authorization.as_ref().map(|_| "<redacted>"),
+            )
+            .field("cookie", &self.cookie.as_ref().map(|_| "<redacted>"))
+            .field("max_redirects", &self.max_redirects)
+            .finish()
+    }
 }
 
 impl SmartRedirectClient {
@@ -1119,6 +1140,28 @@ mod tests {
             "the destination only answers when Authorization arrives, and mockito \
              replies 501 when nothing matches"
         );
+    }
+
+    /// The client holds the credentials it injects on the first hop; `Debug`
+    /// must not turn a log line into a token leak.
+    #[test]
+    fn smart_redirect_client_debug_redacts_credentials() {
+        let client = Client::builder().no_proxy().build().unwrap();
+        let redirect_client = SmartRedirectClient::new(
+            client,
+            None,
+            None,
+            Some(HeaderValue::from_static("https://origin.example")),
+            Some(HeaderValue::from_static("Bearer hunter2")),
+            Some(HeaderValue::from_static("session=hunter2")),
+            10,
+        );
+        let shown = format!("{redirect_client:?}");
+        assert!(
+            !shown.contains("hunter2"),
+            "Debug leaked Authorization/Cookie: {shown}"
+        );
+        assert!(shown.contains("SmartRedirectClient"));
     }
 
     #[tokio::test]

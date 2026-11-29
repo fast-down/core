@@ -36,10 +36,22 @@ use url::Url;
 /// reqwest's `cookies` feature). Without it no client can retain a cookie, and
 /// `enabled` has no effect — the same behaviour the plain `cookie_store` flag
 /// always had.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct CookieStore {
     #[cfg(feature = "cookie-store")]
     jar: Option<Arc<reqwest::cookie::Jar>>,
+}
+
+impl std::fmt::Debug for CookieStore {
+    /// Prints whether a jar is in use, never its contents: the cookies in it are
+    /// session credentials.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        #[cfg(feature = "cookie-store")]
+        let jar = self.jar.as_ref().map(|_| "<cookie jar>");
+        #[cfg(not(feature = "cookie-store"))]
+        let jar: Option<&str> = None;
+        f.debug_struct("CookieStore").field("jar", &jar).finish()
+    }
 }
 
 impl CookieStore {
@@ -168,7 +180,6 @@ pub fn build_client(
 /// rotated local address for multi-interface setups; the cookie jar (with the
 /// `cookie-store` feature) is shared with every client the puller builds, so a
 /// clone keeps the session earlier responses established.
-#[derive(Debug)]
 pub struct FastDownPuller {
     inner: HttpPuller<SmartRedirectClient>,
     headers: Arc<HeaderMap>,
@@ -187,8 +198,30 @@ pub struct FastDownPuller {
 // Field-level docs live on [`FastDownPullerOptions`], the public construction
 // surface; the runtime struct mirrors those fields.
 
+impl std::fmt::Debug for FastDownPuller {
+    /// Redacts the request headers and the prefetched response. `HeaderMap`
+    /// commonly carries `Authorization` / `Cookie` values, and a `Response`
+    /// prints its headers too, so the derive would put credentials in logs.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FastDownPuller")
+            .field("inner", &self.inner)
+            .field("headers", &"<redacted>")
+            .field("proxy", &self.proxy)
+            .field("url", &self.url)
+            .field("accept_invalid_certs", &self.accept_invalid_certs)
+            .field("accept_invalid_hostnames", &self.accept_invalid_hostnames)
+            .field("cookie_store", &self.cookie_store)
+            .field("file_id", &self.file_id)
+            .field("resp", &self.resp.as_ref().map(|_| "<prefetched response>"))
+            .field("available_ips", &self.available_ips)
+            .field("turn", &self.turn)
+            .field("max_redirects", &self.max_redirects)
+            .field("connect_timeout", &self.connect_timeout)
+            .finish()
+    }
+}
+
 /// Options for constructing a [`FastDownPuller`].
-#[derive(Debug)]
 pub struct FastDownPullerOptions<'a> {
     /// The URL to download.
     pub url: Url,
@@ -223,7 +256,28 @@ pub struct FastDownPullerOptions<'a> {
     /// Maximum number of redirects to follow before failing.
     pub max_redirects: usize,
     /// Bounds one TCP connect (DNS + proxy tunnel + TLS handshake).
+    /// [`Duration::ZERO`] leaves the connect unbounded.
     pub connect_timeout: Duration,
+}
+
+impl std::fmt::Debug for FastDownPullerOptions<'_> {
+    /// Redacts the request headers and the prefetched response, which carry
+    /// `Authorization` / `Cookie` values.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FastDownPullerOptions")
+            .field("url", &self.url)
+            .field("headers", &"<redacted>")
+            .field("proxy", &self.proxy)
+            .field("accept_invalid_certs", &self.accept_invalid_certs)
+            .field("accept_invalid_hostnames", &self.accept_invalid_hostnames)
+            .field("cookie_store", &self.cookie_store)
+            .field("file_id", &self.file_id)
+            .field("resp", &self.resp.as_ref().map(|_| "<prefetched response>"))
+            .field("available_ips", &self.available_ips)
+            .field("max_redirects", &self.max_redirects)
+            .field("connect_timeout", &self.connect_timeout)
+            .finish()
+    }
 }
 
 impl FastDownPuller {
