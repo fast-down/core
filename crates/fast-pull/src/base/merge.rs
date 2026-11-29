@@ -25,8 +25,10 @@ pub trait Merge {
 impl Merge for Vec<ProgressEntry> {
     fn merge_progress(&mut self, new: ProgressEntry) {
         debug_assert!(
-            self.windows(2).all(|w| w[0].end <= w[1].start),
-            "merge_progress requires a sorted, non-overlapping list; merge the entries first"
+            self.iter().all(|r| r.start <= r.end)
+                && self.windows(2).all(|w| w[0].end <= w[1].start),
+            "merge_progress requires every entry ordered (start <= end) and the list \
+             sorted and non-overlapping; merge the entries first"
         );
         if new.start >= new.end {
             return;
@@ -262,6 +264,18 @@ mod tests {
             v.merge_progress(chunks[i].clone());
         }
         assert_eq!(v, vec![0..200]);
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic)]
+    #[allow(clippy::should_panic_without_expect)]
+    fn merge_reversed_entry_in_a_hand_built_list_fails_fast() {
+        // The doc names `[5..3, 8..10]` as the shape that must be caught: sorted
+        // by `start` alone, with a reversed entry. Checking only adjacent ends
+        // let it through (3 <= 8) straight into `partition_point`, which then
+        // inserts at the wrong index and leaves an overlapping list behind.
+        let mut v = vec![core::ops::Range { start: 5, end: 3 }, 8..10];
+        v.merge_progress(0..1);
     }
 
     #[test]
