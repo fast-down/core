@@ -399,23 +399,15 @@ async fn drive(
         }
     };
 
-    // `State::build` measured the `.part` when it ran, but a `Ready` can be held
-    // for a long time before `start` (a paused task in a UI). Re-measure at the
-    // moment the pair is provisioned: a `.part` removed or truncated in between
-    // must not be resumed over — the sink would extend it with zeros over the
-    // missing span and the run would still report completion. The caller's
+    // A `Ready` can be held long before `start`; re-measure the pair so a
+    // `.part` removed or truncated in between is not resumed over. The caller's
     // policy still decides what a changed verdict means.
-    if resuming && let Some(outcome) = reprobe_part(&record, fd_path.as_deref()).await {
-        match decide(policy, &outcome) {
-            // The re-measurement only reports a verdict that is not `Resumable`,
-            // so this arm is unreachable in practice; keep it total.
-            Fate::Resume => {}
-            Fate::Fresh => resuming = false,
-            Fate::Fail => {
-                report_refusal(outcome, fd_path, &final_path, tx);
-                return TerminationReason::Failed;
-            }
-        }
+    if resuming {
+        resuming = match redecide_start(policy, &record, fd_path.as_deref(), &final_path, tx).await
+        {
+            Ok(changed) => changed.unwrap_or(true),
+            Err(reason) => return reason,
+        };
     }
 
     // 1. Provision the `.fd`/`.part` pair and persist the starting state.
@@ -447,13 +439,7 @@ async fn drive(
     };
 
     // 2. Announce a resumed run.
-    if resuming {
-        let _ = tx.send(Event::Resumed {
-            fd_path: fd_path.clone(),
-            progress: record.progress().to_vec(),
-            size: info.size,
-        });
-    }
+    announce_resumed(resuming, &fd_path, &record, &info, tx);
 
     // 3. Build the run config and the pull/push pipeline.
     let config = record.config.clone().build();
@@ -485,11 +471,7 @@ async fn drive(
         }
         Some(Ok(built)) => built,
     };
-    let _ = tx.send(Event::Start {
-        tmp_path: tmp_path.clone(),
-        fd_path: fd_path.clone(),
-        parsed_config: Box::new(record.config.clone()),
-    });
+    announce_start(&tmp_path, &fd_path, &record, tx);
 
     // 4. Drive the engine session to completion.
     let session = start_session(&config, &info, puller, pusher);
@@ -557,6 +539,59 @@ async fn reprobe_part(record: &Record, fd_path: Option<&Path>) -> Option<ResumeO
         // between: there is nothing left to continue.
         PartState::Missing | PartState::Empty => Some(ResumeOutcome::Fresh),
     }
+}
+
+/// Announce a resumed run before its pipeline is built.
+fn announce_resumed(resuming: bool, fd_path: &Path, record: &Record, info: &UrlInfo, tx: &Tx) {
+    if !resuming {
+        return;
+    }
+    let _ = tx.send(Event::Resumed {
+        fd_path: fd_path.to_path_buf(),
+        progress: record.progress().to_vec(),
+        size: info.size,
+    });
+}
+
+/// Announce that a run reached the pipeline and is about to write.
+fn announce_start(tmp_path: &Path, fd_path: &Path, record: &Record, tx: &Tx) {
+    let _ = tx.send(Event::Start {
+        tmp_path: tmp_path.to_path_buf(),
+        fd_path: fd_path.to_path_buf(),
+        parsed_config: Box::new(record.config.clone()),
+    });
+}
+
+/// Re-measure the pair and re-apply `policy` to the verdict.
+///
+/// [`State::build`](crate::State::build) measured the `.part` when it ran, but a
+/// [`Ready`](crate::Ready) can be held for a long time before
+/// [`Ready::start`](crate::Ready::start). Resuming a `.part` that was removed or
+/// truncated in between would let the sink extend it with zeros over the missing
+/// span and still report completion, so the pair is checked again here.
+///
+/// `Ok(None)` keeps the fate `decide` produced from `build`'s outcome;
+/// `Ok(Some(resuming))` replaces it; `Err` means the run must stop (the refusal
+/// has been reported the same way `drive` reports the original one).
+async fn redecide_start(
+    policy: StartPolicy,
+    record: &Record,
+    fd_path: Option<&Path>,
+    final_path: &Path,
+    tx: &Tx,
+) -> Result<Option<bool>, TerminationReason> {
+    let Some(outcome) = reprobe_part(record, fd_path).await else {
+        return Ok(None);
+    };
+    let resuming = match decide(policy, &outcome) {
+        Fate::Resume => true,
+        Fate::Fresh => false,
+        Fate::Fail => {
+            report_refusal(outcome, fd_path.map(Path::to_path_buf), final_path, tx);
+            return Err(TerminationReason::Failed);
+        }
+    };
+    Ok(Some(resuming))
 }
 
 /// The `.fd`/`.part` pair a run will use, plus the record to persist.

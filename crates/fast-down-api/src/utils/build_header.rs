@@ -114,7 +114,7 @@ mod tests {
             &url("https://dl.example.com/a.bin"),
             &url("https://dl.example.com/b.bin"),
         );
-        assert!(invalid.is_empty());
+        assert_eq!(invalid.len(), 0);
         assert_eq!(
             same.get("authorization").unwrap(),
             "Bearer token",
@@ -129,7 +129,7 @@ mod tests {
         ] {
             let (stripped, invalid) =
                 build_download_header(&map, &url("https://dl.example.com/a.bin"), &url(final_url));
-            assert!(invalid.is_empty());
+            assert_eq!(invalid.len(), 0);
             assert!(
                 !stripped.contains_key("authorization"),
                 "Authorization must not follow the redirect to {final_url}"

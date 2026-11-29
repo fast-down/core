@@ -35,6 +35,7 @@ use tokio_util::sync::CancellationToken;
 /// With [`Config::pre_alloc`] enabled and a known size, the whole file is
 /// reserved on disk right after it is opened ([`Event::Allocating`]); a failed
 /// reservation is reported as [`Event::AllocError`] and does not abort.
+#[allow(clippy::too_many_arguments)]
 pub async fn build_pipeline(
     config: &Config,
     info: &UrlInfo,

@@ -33,6 +33,7 @@ impl TaskError {
     /// [`new`](Self::new) would put a second box in front of the cause:
     /// `downcast_ref` would find the box rather than the concrete error inside.
     /// Taking the box as-is keeps that error (an `io::Error`, say) reachable.
+    #[must_use]
     pub fn from_boxed(error: Box<dyn fast_down::AnyError>) -> Self {
         Self(error)
     }

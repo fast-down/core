@@ -253,19 +253,12 @@ impl State {
                 .await;
                 (record, outcome, Some(probe_fd_path))
             }
-            // Resume was disabled, so no state was read; the pair the probe found
-            // still names where an interrupted run left its files, and reusing it
-            // keeps the next start from orphaning that `.part` on a later stem.
-            ResumeState::Disabled => (
-                fresh_record(),
-                ResumeOutcome::Fresh,
-                known_pair_location(caller_pinned, pair_found, probe_fd_path),
-            ),
-            // No `.fd` was found. A `.part` on that stem still names the pair an
-            // interrupted run left there; reusing its location keeps the next
-            // start from writing yet another stem. With nothing found, `start`
-            // claims a free pair.
-            ResumeState::Missing => (
+            // Resume was disabled, so no state was read, or no `.fd` was found.
+            // Either way the pair the probe found still names where an
+            // interrupted run left its files, and reusing it keeps the next
+            // start from orphaning that `.part` on a later stem. With neither a
+            // pin nor a found pair, `start` claims a free one.
+            ResumeState::Disabled | ResumeState::Missing => (
                 fresh_record(),
                 ResumeOutcome::Fresh,
                 known_pair_location(caller_pinned, pair_found, probe_fd_path),
