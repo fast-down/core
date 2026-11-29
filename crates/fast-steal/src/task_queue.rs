@@ -2100,6 +2100,37 @@ mod tests {
         );
     }
 
+    /// A hard abort must not lose — or double-execute — a span the worker has
+    /// already claimed: the shrink reclaims what the cursor has not passed only,
+    /// so the claimed prefix stays with the worker and never reappears in
+    /// `waiting`.
+    #[test]
+    fn shrink_reclaims_only_the_unclaimed_part_of_a_worker() {
+        let ex = SyncExecutor::new();
+        let q = TaskQueue::new([0..10, 100..120].into_iter());
+        q.set_threads(2, 1, Some(&ex)).unwrap();
+
+        // Worker 1 has claimed 100..103 and has not published it yet.
+        let t1 = ex.take_value_of(1);
+        assert_eq!(t1.safe_add_start(100, 3).unwrap(), 100..103);
+        assert_eq!(t1.get(), 103..120);
+
+        // Shrinking to one worker aborts worker 1 and reclaims only what its
+        // cursor has not passed.
+        q.set_threads(1, 1, Some(&ex)).unwrap();
+        assert_eq!(ex.aborted(), [1]);
+        let guard = q.inner.lock();
+        assert_eq!(guard.running.len(), 1);
+        assert_eq!(guard.waiting.len(), 1);
+        assert_eq!(
+            guard.waiting[0].get(),
+            103..120,
+            "only the unclaimed tail may be reclaimed"
+        );
+        drop(guard);
+        assert_eq!(t1.get(), 103..120, "the worker keeps its claimed prefix");
+    }
+
     /// A worker that dies with work still unclaimed must not strand it: the next
     /// `steal` reaps the dead registration and hands its range to a survivor.
     ///
