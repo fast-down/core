@@ -237,8 +237,9 @@ async fn prefetch_no_range<Client: HttpClient>(
 enum ProbeAnswer {
     /// The server answered with a usable `Content-Range`.
     Supported(ContentRange),
-    /// The server answered, but without a usable `Content-Range`: it does not
-    /// serve ranges.
+    /// The server answered, but the answer is not a ranged body this layer can
+    /// use: it carried no `Content-Range`, or the body was content-coded. Such
+    /// a server cannot serve the chunk offsets the fast path would ask for.
     Unsupported,
     /// Every attempt failed without an answer, so range support is unknown.
     Unknown,
@@ -298,6 +299,16 @@ async fn is_support_range<Client: HttpClient>(
         };
         match answer {
             Ok(Ok(mut resp)) => {
+                // A coded body is not the resource's bytes at the offsets the
+                // probe asked for, and the downloader refuses one for the same
+                // reason. Reporting range support here would open the fast path
+                // only for every range pull to fail with `ContentEncoding`,
+                // which the engine treats as retryable: the file would stall
+                // until the stall watchdog instead of degrading to one stream.
+                if content_encoding(resp.headers()).is_some() {
+                    discard_body(&mut resp, None, deadline).await;
+                    return ProbeAnswer::Unsupported;
+                }
                 let range = zero_range_answer(resp.headers());
                 if range.is_some() {
                     // Read the one-byte body before dropping the response: an
@@ -306,7 +317,8 @@ async fn is_support_range<Client: HttpClient>(
                     // nothing. Only the ranged answer is drained — a `200` here
                     // is the whole resource, and reading it just to discard it
                     // would download the file twice.
-                    discard_body(&mut resp, deadline).await;
+                    let span = range.and_then(ContentRange::span_len);
+                    discard_body(&mut resp, span, deadline).await;
                 }
                 return range.map_or(ProbeAnswer::Unsupported, ProbeAnswer::Supported);
             }
@@ -332,12 +344,45 @@ async fn is_support_range<Client: HttpClient>(
 
 /// Drain a probe response body so its connection can be reused.
 ///
-/// The probe asks for one byte, so the body is tiny; draining it is the
-/// difference between returning the connection to the pool and opening a new
-/// one for the download. The drain shares the probe's remaining budget, so a
-/// server that answers with an endless body cannot extend the prefetch.
-async fn discard_body<R: HttpResponse>(resp: &mut R, deadline: Option<tokio::time::Instant>) {
-    let drain = async { while let Ok(Some(_)) = resp.chunk().await {} };
+/// The probe asks for one byte, so a well-behaved body is tiny; draining it is
+/// the difference between returning the connection to the pool and opening a new
+/// one for the download. A server may ignore the `Range` end and answer with the
+/// whole resource, so the drain is bounded: `span` is the length the answer
+/// declared, and an unknown one is capped at [`MAX_PROBE_DRAIN`]. Once either
+/// bound is reached the connection is dropped instead of finishing the body.
+///
+/// The drain also shares the probe's remaining budget, so a server that answers
+/// with an endless body cannot extend the prefetch.
+async fn discard_body<R: HttpResponse>(
+    resp: &mut R,
+    span: Option<u64>,
+    deadline: Option<tokio::time::Instant>,
+) {
+    // A body larger than this is not the probe's one byte; reading it only to
+    // throw it away would spend the download's time.
+    const MAX_PROBE_DRAIN: u64 = 64 * 1024;
+    let budget = span.unwrap_or(MAX_PROBE_DRAIN).min(MAX_PROBE_DRAIN);
+    let drain = async {
+        let mut remaining = budget;
+        while remaining > 0 {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    let len = chunk.len() as u64;
+                    if len > remaining {
+                        // Over-delivery: the connection cannot be reused.
+                        return;
+                    }
+                    remaining -= len;
+                }
+                Ok(None) | Err(_) => return,
+            }
+        }
+        // The announced body ended exactly at the budget: one more poll is what
+        // tells the backend the body is complete, which is what returns the
+        // connection to the pool. A further chunk means the server over-delivered,
+        // and the connection is not reusable anyway.
+        let _ = resp.chunk().await;
+    };
     match deadline {
         Some(deadline) => {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -500,6 +545,8 @@ mod tests {
         metadata_length: Option<&'static str>,
         /// The `Content-Encoding` the metadata response carries, if any.
         metadata_encoding: Option<&'static str>,
+        /// The `Content-Encoding` the probe response carries, if any.
+        probe_encoding: Option<&'static str>,
         /// The `Content-Range` the metadata response carries, if any.
         metadata_range: Option<&'static str>,
         /// The complete length the probe's `Content-Range` names.
@@ -516,6 +563,7 @@ mod tests {
                 serves_ranges,
                 metadata_length: Some("1024"),
                 metadata_encoding: None,
+                probe_encoding: None,
                 metadata_range: None,
                 probe_complete: 1024,
                 body_reads: Arc::new(AtomicUsize::new(0)),
@@ -532,6 +580,13 @@ mod tests {
         /// ignored `Accept-Encoding: identity` does.
         fn coded_metadata(mut self, encoding: &'static str) -> Self {
             self.metadata_encoding = Some(encoding);
+            self
+        }
+
+        /// A probe response that declares `encoding`, as a server that codes
+        /// only the ranged answer does.
+        fn coded_probe(mut self, encoding: &'static str) -> Self {
+            self.probe_encoding = Some(encoding);
             self
         }
 
@@ -592,6 +647,9 @@ mod tests {
                         "content-range".to_string(),
                         format!("bytes 0-0/{}", self.fixture.probe_complete),
                     );
+                }
+                if let Some(encoding) = self.fixture.probe_encoding {
+                    headers.insert("content-encoding".to_string(), encoding.to_string());
                 }
             } else {
                 if let Some(length) = self.fixture.metadata_length {
@@ -764,6 +822,29 @@ mod tests {
         }
     }
 
+    /// A coded `206` names a range but its bytes are not the resource's bytes at
+    /// those offsets, so the downloader refuses it and the engine retries that
+    /// failure. Reading it as range support would open the fast path only for
+    /// every range pull to fail, stalling until the watchdog. It must degrade to
+    /// the single stream instead.
+    #[tokio::test]
+    async fn a_coded_probe_answer_does_not_open_the_fast_path() {
+        let client = ProbeFixture::new(0, true).coded_probe("gzip");
+        let url = Url::parse("http://example.com/file.bin").unwrap();
+
+        let (info, _resp) = prefetch_within(&client, url, options()).await.unwrap();
+
+        assert!(
+            !info.fast_download,
+            "a coded 206 cannot serve the ranged offsets the fast path asks for"
+        );
+        assert_eq!(
+            info.range_probe,
+            RangeProbe::Unsupported,
+            "a coded answer is not a usable ranged answer"
+        );
+    }
+
     #[tokio::test]
     async fn chunked_metadata_takes_its_size_from_the_range_probe() {
         // A chunked metadata response carries no `Content-Length`, so the size
@@ -873,6 +954,77 @@ mod tests {
             client.body_reads() >= 2,
             "the probe body must be read to EOF so its connection can be reused, reads={}",
             client.body_reads()
+        );
+    }
+
+    /// A probe answer whose body is many times the byte that was asked for, so
+    /// how much the drain reads is observable.
+    #[derive(Debug)]
+    struct LongProbeBody {
+        chunks_left: usize,
+        reads: Arc<AtomicUsize>,
+        headers: MapHeaders,
+    }
+
+    impl HttpResponse for LongProbeBody {
+        type Headers = MapHeaders;
+        type ChunkError = FixtureError;
+
+        fn headers(&self) -> &Self::Headers {
+            &self.headers
+        }
+
+        fn url(&self) -> &Url {
+            static URL: std::sync::LazyLock<Url> =
+                std::sync::LazyLock::new(|| Url::parse("http://mock-url").unwrap());
+            &URL
+        }
+
+        fn chunk(
+            &mut self,
+        ) -> impl Future<Output = Result<Option<bytes::Bytes>, Self::ChunkError>> + Send {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let next = if self.chunks_left == 0 {
+                None
+            } else {
+                self.chunks_left -= 1;
+                Some(bytes::Bytes::from(vec![b'x'; 1024]))
+            };
+            std::future::ready(Ok(next))
+        }
+    }
+
+    /// The probe asks for exactly one byte. A server that ignores the `Range`
+    /// end and answers with the whole resource must not make the prefetch
+    /// download it while discarding the body.
+    #[tokio::test]
+    async fn the_probe_drain_stops_at_the_announced_span() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut resp = LongProbeBody {
+            chunks_left: usize::MAX,
+            reads: reads.clone(),
+            headers: MapHeaders(HashMap::new()),
+        };
+        discard_body(&mut resp, Some(1), None).await;
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "a `bytes 0-0` answer announces one byte; the drain must stop there"
+        );
+
+        // An answer with no usable span is still bounded instead of reading an
+        // endless body.
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut resp = LongProbeBody {
+            chunks_left: usize::MAX,
+            reads: reads.clone(),
+            headers: MapHeaders(HashMap::new()),
+        };
+        discard_body(&mut resp, None, None).await;
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            65,
+            "64 chunks fill the 64 KiB cap and one more poll shows the body did not end there"
         );
     }
 

@@ -5,6 +5,7 @@
 //! opt in is not tied to the exact client version. [`StatusCodeError::into_response`]
 //! is the deliberate escape hatch for callers that do want the raw response.
 
+use crate::http::redacted_url;
 use reqwest::Response;
 use url::Url;
 
@@ -58,18 +59,50 @@ impl std::ops::Deref for RequestError {
 /// streams it on demand, so constructing the error is pure and does no I/O.
 /// Since the response is consumed to read the body, `body` takes `self`.
 ///
+/// Rendering it is safe to log: the `Display`/`Debug` output names the status,
+/// a URL without its query, and the header *names*. Header values and the URL's
+/// query routinely carry credentials (`Set-Cookie`, a presigned URL), so they
+/// are only reachable through [`header`](Self::header) and
+/// [`into_response`](Self::into_response).
+///
 /// Reading stops at [`MAX_ERROR_BODY`] bytes: an error response belongs to the
 /// server, and a hostile or misconfigured one must not be able to make this
 /// allocate an unbounded buffer.
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "Url: {}, Status Code: {}, Headers: {:?}",
-    .resp.url(),
-    .resp.status().as_u16(),
-    .resp.headers()
-)]
 pub struct StatusCodeError {
     resp: Response,
+}
+
+impl std::fmt::Display for StatusCodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Url: {}, Status Code: {}, Headers: {}",
+            redacted_url(self.resp.url()),
+            self.resp.status().as_u16(),
+            header_names(self.resp.headers())
+        )
+    }
+}
+
+impl std::fmt::Debug for StatusCodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StatusCodeError")
+            .field("status", &self.status())
+            .field("url", &redacted_url(self.resp.url()))
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::error::Error for StatusCodeError {}
+
+/// The names of `headers`, in order, as the only part of a header map that is
+/// safe to put in a log line.
+fn header_names(headers: &reqwest::header::HeaderMap) -> String {
+    headers
+        .keys()
+        .map(reqwest::header::HeaderName::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Most bytes of an error body read by [`StatusCodeError::body`].
@@ -272,6 +305,48 @@ mod tests {
             }
             other => unreachable!("expected a status code error, got {other:?}"),
         }
+    }
+
+    /// A failed response's headers and URL routinely carry credentials: a
+    /// `Set-Cookie` value is a session, and a download URL signs with its query.
+    /// Rendering the error must keep the status and the header names, but never
+    /// a header value or the query.
+    #[tokio::test]
+    async fn status_code_error_renders_no_credentials() {
+        let mut server = mockito::Server::new_async().await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let _mock = server
+            .mock("GET", "/denied?token=hunter2")
+            .with_status(403)
+            .with_header("set-cookie", "session=hunter2")
+            .create_async()
+            .await;
+
+        let url = Url::parse(&format!("{}/denied?token=hunter2", server.url())).unwrap();
+        let (err, _) = client
+            .prefetch(url, options())
+            .await
+            .expect_err("403 must fail");
+
+        let shown = err.to_string();
+        assert!(
+            !shown.contains("hunter2"),
+            "Display leaked a credential: {shown}"
+        );
+        assert!(
+            shown.contains("403"),
+            "the status must stay visible: {shown}"
+        );
+        assert!(
+            shown.contains("set-cookie"),
+            "the header names must stay visible: {shown}"
+        );
+
+        let debug = format!("{err:?}");
+        assert!(
+            !debug.contains("hunter2") && !debug.contains("?token"),
+            "Debug leaked a credential: {debug}"
+        );
     }
 
     #[tokio::test]

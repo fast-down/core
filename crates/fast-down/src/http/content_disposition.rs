@@ -35,14 +35,17 @@ impl ContentDisposition {
             // Read the key
             let key = Self::read_key(&mut chars);
             if key.is_empty() {
-                // Handle consecutive semicolons (e.g. ";;")
+                // Handle consecutive semicolons (e.g. ";;"), and recover from an
+                // empty key before `=` (`attachment;=x; filename=ok.txt`) instead
+                // of abandoning the rest of the header: the `filename` after it is
+                // still valid.
                 match chars.peek() {
                     Some(';') => {
                         chars.next();
-                        continue;
                     }
-                    _ => break,
+                    _ => Self::skip_until(&mut chars, ';'),
                 }
+                continue;
             }
             // Check for the separator after the key
             match chars.peek() {
@@ -252,15 +255,17 @@ mod tests {
     }
 
     #[test]
-    fn test_empty_key_followed_by_equals_breaks() {
+    fn test_empty_key_followed_by_equals_recovers() {
         // `attachment;=x`: after the `;`, `read_key` yields an empty key and the
-        // next character is `=` (neither `;` nor end-of-string), so the parser
-        // breaks out of the loop and extracts no filename.
+        // next character is `=`, which is malformed. The parser skips that
+        // parameter instead of abandoning the header, so a valid `filename`
+        // after it is still extracted.
         assert_eq!(ContentDisposition::parse("attachment;=x").filename, None);
-        // Same path when the empty-key-then-`=` occurs mid-header.
         assert_eq!(
-            ContentDisposition::parse("attachment;=x; filename=ok.txt").filename,
-            None
+            ContentDisposition::parse("attachment;=x; filename=ok.txt")
+                .filename
+                .as_deref(),
+            Some("ok.txt")
         );
     }
 

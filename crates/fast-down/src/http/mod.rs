@@ -39,11 +39,12 @@ use url::Url;
 /// Implementations must return the response body **undecoded**: the downloader
 /// writes body bytes at the absolute offsets it asks for, so a body that went
 /// through a content coding is not the resource's bytes. Every request asks for
-/// `Accept-Encoding: identity`, but a server may ignore that and a backend may
-/// decode anyway, so [`HttpPuller`] and the prefetch check the response's
-/// `Content-Encoding` and report
-/// [`HttpError::ContentEncoding`]
-/// instead of streaming it.
+/// `Accept-Encoding: identity`, but a server may ignore that. A backend that
+/// decodes on its own — as `reqwest` does when its decompression features are
+/// enabled — also removes the `Content-Encoding` header, so this layer cannot
+/// see the decoding; an implementation must not decode. [`HttpPuller`] and the
+/// prefetch still check the header and report [`HttpError::ContentEncoding`]
+/// when the coding is visible.
 pub trait HttpClient: Clone + Send + Sync + Unpin + 'static {
     /// The request builder this client produces.
     type RequestBuilder: HttpRequestBuilder;
@@ -101,8 +102,10 @@ pub type GetHeaderError<Client> = <GetHeader<Client> as HttpHeaders>::GetHeaderE
 /// The downloader and the prefetch probe ask different questions about the same
 /// header, so they share this one parser: the downloader needs the body's first
 /// byte, the probe needs to know whether the answer is the `bytes 0-0/<size>` it
-/// asked for. One parser keeps the two answers consistent, so any value the
-/// downloader reads an offset from also counts as range support.
+/// asked for. One parser keeps both answers consistent with each other, but they
+/// are deliberately not the same answer: the downloader accepts a body starting
+/// at any offset, while the probe recognizes only the one-byte `0-0` shape it
+/// itself asked for.
 ///
 /// The range unit is matched case-insensitively and whitespace is tolerated
 /// around both the unit and the byte offsets, because servers in the wild send
@@ -214,6 +217,19 @@ pub(crate) fn declared_body_length(headers: &impl HttpHeaders) -> Option<u64> {
         .and_then(|raw| raw.trim().parse::<u64>().ok())
 }
 
+/// A URL rendered for logs: scheme, host, port and path only.
+///
+/// Userinfo and the query are credentials in practice: a presigned download URL
+/// signs with its query, and a proxy URL can embed `user:password`.
+pub(crate) fn redacted_url(url: &Url) -> String {
+    let mut cleaned = url.clone();
+    let _ = cleaned.set_username("");
+    let _ = cleaned.set_password(None);
+    cleaned.set_query(None);
+    cleaned.set_fragment(None);
+    cleaned.to_string()
+}
+
 /// Errors that can occur during HTTP download operations.
 ///
 /// Maps to the various stages of an HTTP request: building, streaming chunks,
@@ -238,7 +254,13 @@ pub enum HttpError<Client: HttpClient> {
     /// Reading a response body chunk failed.
     #[error("HTTP chunk read failed: {0}\n  response: {1:?}")]
     Chunk(#[source] GetChunkError<Client>, GetResponse<Client>),
-    /// A pull failure the engine must not retry.
+    /// The current stream is unusable: the engine must drop it and rebuild the
+    /// puller before retrying the same range.
+    ///
+    /// This is not fatal and does not end the session. The engine abandons this
+    /// attempt and requests the same range again after its backoff, exactly as
+    /// it does for a recoverable failure; the difference is that the broken
+    /// stream is discarded instead of being polled again.
     #[error("irrecoverable pull error")]
     Irrecoverable,
     /// The response's file identity did not match the expected one.
@@ -291,7 +313,9 @@ pub enum HttpError<Client: HttpClient> {
     },
     /// The response body is longer than the span its `Content-Range` announced.
     /// The excess belongs to no offset the caller asked for, so the body cannot
-    /// be streamed as the requested range.
+    /// be streamed as the requested range. The bytes the response did deliver
+    /// inside the announced span are handed over first; the response is then
+    /// abandoned.
     #[error(
         "body over-delivery: the response announced {expected} bytes but delivered more\n  response: {resp:?}"
     )]
@@ -307,9 +331,11 @@ pub enum HttpError<Client: HttpClient> {
     /// The downloader writes body bytes at the absolute offsets named by the
     /// range it asked for, so a coded body cannot be used at all — its bytes
     /// are a representation, not the resource's bytes at those offsets.
-    /// `identity` is requested on every request, but a server may ignore it, and
-    /// the `reqwest` backend decodes a coded body regardless of what was asked
-    /// for when its decompression features are enabled.
+    /// `identity` is requested on every request, but a server may ignore it. A
+    /// backend that decodes on its own also removes the header, so this is only
+    /// reported by a backend that leaves the coding visible; the `reqwest`
+    /// client is built without its decompression features for exactly this
+    /// reason.
     #[error(
         "the response body is `{encoding}`-encoded, not the resource's bytes\n  response: {resp:?}"
     )]
@@ -451,35 +477,40 @@ mod tests {
         assert_eq!(ContentRange::parse("bytes 😀"), None);
     }
 
-    /// Both call sites read the same header for the same server, so for every
-    /// value they must agree on whether a `bytes 0-0` probe was answered: the
-    /// probe is true exactly when the downloader sees an offset of 0.
+    /// Both call sites read the same header through the same parser, so they
+    /// must agree about the offset it names. They do **not** agree about range
+    /// support, and that difference is deliberate: the downloader accepts a body
+    /// starting at any offset, while the probe only counts the literal `bytes
+    /// 0-0` answer to the request it sent.
     ///
     /// The bug this guards: the probe used to require the literal prefix
     /// `bytes 0-0/`, so `bytes  0-0/1024` was range-capable for the downloader
     /// and not for the probe, and a large file silently degraded to one stream.
+    /// The `bytes 0-5/100` row pins the opposite direction: the downloader reads
+    /// offset 0 from it, but the probe must not call it range support.
     #[test]
-    fn both_content_range_call_sites_agree() {
-        let cases: &[(&str, Option<u64>)] = &[
-            ("bytes 0-0/1024", Some(0)),
-            ("Bytes 0-0/1024", Some(0)),
-            ("bytes  0-0/1024", Some(0)),
-            ("bytes\t0-0/1024", Some(0)),
-            (" bytes 0-0/1024 ", Some(0)),
-            ("bytes */1024", None),
-            ("bytes 5-9/20", Some(5)),
-            ("items 0-0/1024", None),
-            ("", None),
-            ("字节 0-0/1024", None),
+    fn both_content_range_call_sites_read_the_same_offset() {
+        let cases: &[(&str, Option<u64>, bool)] = &[
+            ("bytes 0-0/1024", Some(0), true),
+            ("Bytes 0-0/1024", Some(0), true),
+            ("bytes  0-0/1024", Some(0), true),
+            ("bytes\t0-0/1024", Some(0), true),
+            (" bytes 0-0/1024 ", Some(0), true),
+            ("bytes */1024", None, false),
+            ("bytes 5-9/20", Some(5), false),
+            ("bytes 0-5/100", Some(0), false),
+            ("items 0-0/1024", None, false),
+            ("", None, false),
+            ("字节 0-0/1024", None, false),
         ];
-        for &(raw, expected_start) in cases {
+        for &(raw, expected_start, probe_accepts) in cases {
             let headers = RangeHeader(raw);
             let start = ContentRange::parse(raw).and_then(ContentRange::first_byte);
             assert_eq!(start, expected_start, "downloader's offset for {raw:?}");
             assert_eq!(
                 zero_range_answer(&headers).is_some(),
-                expected_start == Some(0),
-                "the probe must accept exactly the 0-0 values the downloader accepts, for {raw:?}"
+                probe_accepts,
+                "the probe accepts only the `bytes 0-0` shape it asked for, for {raw:?}"
             );
         }
     }

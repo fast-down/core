@@ -17,6 +17,7 @@
 use crate::http::{
     HttpClient, HttpHeaders, HttpRequestBuilder, HttpResponse,
     manual_redirect::{ReferrerPolicy, compute_referer},
+    redacted_url,
 };
 use fast_pull::{ProgressEntry, PullResult};
 use httpdate::parse_http_date;
@@ -114,6 +115,11 @@ pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     Some(duration)
 }
 
+/// A configured `Referer` rendered for logs, without its query or userinfo.
+fn redacted_referer(value: &str) -> String {
+    Url::parse(value).map_or_else(|_| "<redacted>".to_string(), |url| redacted_url(&url))
+}
+
 /// A [`reqwest::Client`] wrapper that handles HTTP redirects manually,
 /// respecting the `Referrer-Policy` header and RFC 9110 §15.4 redirect rules.
 #[derive(Clone)]
@@ -137,7 +143,15 @@ impl std::fmt::Debug for SmartRedirectClient {
             // The inner client prints its default headers, which this type
             // cannot know are free of credentials.
             .field("client", &"<reqwest::Client>")
-            .field("initial_referer", &self.initial_referer)
+            .field(
+                "initial_referer",
+                &self.initial_referer.as_ref().map(|value| {
+                    value
+                        .to_str()
+                        .ok()
+                        .map_or_else(|| "<redacted>".to_string(), redacted_referer)
+                }),
+            )
             .field("referrer_policy", &self.referrer_policy)
             .field("origin", &self.origin)
             .field(
@@ -190,9 +204,11 @@ impl HttpClient for SmartRedirectClient {
     type RequestBuilder = ManualRedirectRequestBuilder;
 
     fn get(&self, url: Url, range: Option<ProgressEntry>) -> Self::RequestBuilder {
+        let chain_start = url.clone();
         ManualRedirectRequestBuilder {
             client: self.client.clone(),
             url,
+            chain_start,
             range,
             next_referer: self.initial_referer.clone(),
             referrer_policy: self.referrer_policy,
@@ -219,6 +235,10 @@ impl HttpClient for SmartRedirectClient {
 pub struct ManualRedirectRequestBuilder {
     client: Client,
     url: Url,
+    /// The URL the chain started from. Every hop's `Referer` is computed against
+    /// it: the referrer is the document that started the request, not the hop
+    /// before it, so an intermediate (often signed) URL is never forwarded.
+    chain_start: Url,
     range: Option<ProgressEntry>,
     next_referer: Option<HeaderValue>,
     referrer_policy: Option<ReferrerPolicy>,
@@ -317,7 +337,12 @@ impl HttpRequestBuilder for ManualRedirectRequestBuilder {
             {
                 self.referrer_policy = Some(p);
             }
-            self.next_referer = compute_referer(self.referrer_policy, &self.url, &next_url)
+            // The referrer is the document that started the request, so every hop
+            // is computed against the URL the chain started from, not the hop that
+            // redirected here: an intermediate URL is often a signed one, and
+            // forwarding it leaks it while making the same-origin comparison use
+            // the wrong origin.
+            self.next_referer = compute_referer(self.referrer_policy, &self.chain_start, &next_url)
                 .and_then(|s| HeaderValue::from_str(&s).ok());
             // The configured Origin/Authorization/Cookie belong to the origin
             // this request started on, so the first hop to another origin ends
@@ -1021,6 +1046,53 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
+    /// Every hop's `Referer` is the URL the chain started from. Computing it
+    /// from the previous hop forwards an intermediate (often signed) URL and
+    /// makes the same-origin comparison use the wrong origin.
+    #[tokio::test]
+    async fn every_redirect_hop_refers_to_the_chain_start() {
+        let mut server = mockito::Server::new_async().await;
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let start = format!("{}/a", server.url());
+        let _first = server
+            .mock("GET", "/a")
+            .with_status(302)
+            .with_header("Location", "/b")
+            .create_async()
+            .await;
+        // Both hops must name the chain start. The second hop is the one the old
+        // code got wrong: it would have sent `/b` as the referer.
+        let second = server
+            .mock("GET", "/b")
+            .match_header("referer", start.as_str())
+            .with_status(302)
+            .with_header("Location", "/c")
+            .create_async()
+            .await;
+        let third = server
+            .mock("GET", "/c")
+            .match_header("referer", start.as_str())
+            .with_status(200)
+            .with_header("Content-Length", "2")
+            .with_body("ok")
+            .create_async()
+            .await;
+
+        let redirect_client = SmartRedirectClient::new(client, None, None, None, None, None, 10);
+        let resp = redirect_client
+            .get(Url::parse(&start).unwrap(), None)
+            .send()
+            .await
+            .expect("the chain must be followed");
+        assert_eq!(resp.status(), StatusCode::OK);
+        second.assert_async().await;
+        third.assert_async().await;
+    }
+
     #[tokio::test]
     async fn test_smart_redirect_injects_resource_headers() {
         let mut server = mockito::Server::new_async().await;
@@ -1031,12 +1103,17 @@ mod tests {
             .unwrap();
         let _mock = server
             .mock("GET", "/dst")
+            .match_header("origin", "https://origin.example")
+            .match_header("authorization", "secret-token")
+            .match_header("cookie", "cookie-value")
             .with_status(200)
             .with_header("Content-Length", "5")
             .with_body("hello")
             .create_async()
             .await;
-        // Resource headers are attached to the request; this mock matches any.
+        // The delivery of the headers is the assertion: the mock matches only when
+        // all three arrive, so a reply of 200 means they were injected. Without the
+        // match this test passed even when nothing was sent.
         let redirect_client = SmartRedirectClient::new(
             client,
             None,
@@ -1154,14 +1231,17 @@ mod tests {
         );
     }
 
-    /// The client holds the credentials it injects on the first hop; `Debug`
+    /// The client holds the credentials it injects on the first hop, and the
+    /// configured referrer is often a URL with a signature in its query; `Debug`
     /// must not turn a log line into a token leak.
     #[test]
     fn smart_redirect_client_debug_redacts_credentials() {
         let client = Client::builder().no_proxy().build().unwrap();
         let redirect_client = SmartRedirectClient::new(
             client,
-            None,
+            Some(HeaderValue::from_static(
+                "https://origin.example/path?token=hunter2",
+            )),
             None,
             Some(HeaderValue::from_static("https://origin.example")),
             Some(HeaderValue::from_static("Bearer hunter2")),
@@ -1171,9 +1251,13 @@ mod tests {
         let shown = format!("{redirect_client:?}");
         assert!(
             !shown.contains("hunter2"),
-            "Debug leaked Authorization/Cookie: {shown}"
+            "Debug leaked a credential: {shown}"
         );
         assert!(shown.contains("SmartRedirectClient"));
+        assert!(
+            shown.contains("https://origin.example/path"),
+            "the referrer's endpoint must stay readable for diagnostics: {shown}"
+        );
     }
 
     #[tokio::test]

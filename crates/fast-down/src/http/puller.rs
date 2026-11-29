@@ -6,14 +6,14 @@
 //! [`crate::FileId`] so that a changed file is reported as [`crate::http::HttpError::MismatchedBody`]
 //! rather than silently corrupting an incremental download, and it verifies the
 //! `Content-Range` of every response: its first byte must be the offset that was
-//! requested, a range it declares shorter than the request is reported as a
-//! changed resource, and a mid-file request answered without one is refused —
-//! so a server that ignores `Range` cannot have its whole-file body written at
-//! the requested offset.
+//! requested, a `Content-Range` whose complete length is shorter than the
+//! request is reported as a changed resource, and a mid-file request answered
+//! without one is refused — so a server that ignores `Range` cannot have its
+//! whole-file body written at the requested offset.
 
 use crate::http::{
     ContentRange, FileId, GetResponse, HttpClient, HttpError, HttpHeaders, HttpRequestBuilder,
-    HttpResponse, content_encoding, declared_body_length,
+    HttpResponse, content_encoding, declared_body_length, redacted_url,
 };
 use async_stream::stream;
 use fast_pull::{ProgressEntry, PullResult, PullStream, Puller};
@@ -29,10 +29,11 @@ use url::Url;
 ///
 /// Every response must carry the resource's own bytes. `Accept-Encoding:
 /// identity` is requested, but that only negotiates: a server may answer with a
-/// coding anyway, and the backend may decode it. A response whose
-/// `Content-Encoding` is not `identity` is therefore reported as
-/// [`HttpError::ContentEncoding`] instead of being streamed — the engine writes
-/// bytes at the offsets it asked for, which a coded body does not line up with.
+/// coding anyway. A response whose visible `Content-Encoding` is not `identity`
+/// is reported as [`HttpError::ContentEncoding`] instead of being streamed — the
+/// engine writes bytes at the offsets it asked for, which a coded body does not
+/// line up with. A backend that decodes the body also removes the header, so it
+/// cannot be detected here; it must not decode.
 pub struct HttpPuller<Client: HttpClient> {
     client: Client,
     url: Arc<Url>,
@@ -76,7 +77,9 @@ impl<Client: HttpClient> HttpPuller<Client> {
 impl<Client: HttpClient> Debug for HttpPuller<Client> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpPuller")
-            .field("url", &self.url)
+            // The URL is printed without userinfo or query: a presigned one
+            // carries its credential there.
+            .field("url", &redacted_url(&self.url))
             .field("file_id", &self.file_id)
             .field("client", &"...")
             .field("resp", &"...")
@@ -111,6 +114,9 @@ fn reject_wrong_start<Client: HttpClient>(
 
 impl<Client: HttpClient> Puller for HttpPuller<Client> {
     type Error = HttpError<Client>;
+    // The body is one state machine: request, head validation, then a stream whose
+    // every early exit has to report rather than look like a clean EOF.
+    #[allow(clippy::too_many_lines)]
     async fn pull(
         &mut self,
         range: Option<&ProgressEntry>,
@@ -185,12 +191,23 @@ impl<Client: HttpClient> Puller for HttpPuller<Client> {
         // length all come from the same value. Re-reading it per check would cost
         // a second parse and let a hypothetical disagreement between calls pick
         // different answers for one response.
-        let content_range = current
-            .headers()
-            .get("content-range")
-            .ok()
-            .and_then(|raw| ContentRange::parse(&raw));
+        //
+        // A present but unparseable value is not the same as a missing one: it
+        // cannot prove where the body starts, so it is refused. Reading it as
+        // "no header" would let a request rooted at 0 accept a body of unknown
+        // origin and write it at offset 0.
+        let raw_content_range = current.headers().get("content-range").ok();
+        let content_range = raw_content_range.as_deref().and_then(ContentRange::parse);
         let requested_start = range.map_or(0, |r| r.start);
+        if raw_content_range.is_some() && content_range.is_none() {
+            return Err((
+                HttpError::RangeIgnored {
+                    start: requested_start,
+                    resp: current,
+                },
+                None,
+            ));
+        }
         let answered_start = content_range.and_then(ContentRange::first_byte);
         let mut current = reject_wrong_start(current, requested_start, answered_start)?;
 
@@ -253,9 +270,17 @@ impl<Client: HttpClient> Puller for HttpPuller<Client> {
                             && delivered > expected
                         {
                             // The body is longer than the span it announced, so the
-                            // excess belongs to no offset the caller asked for. Report
-                            // it and keep reporting the failure instead of handing a
-                            // body that does not match the requested range out.
+                            // excess belongs to no offset the caller asked for. What
+                            // it did deliver inside the span is still exactly those
+                            // bytes, so hand that prefix over before reporting the
+                            // failure: dropping it too would spend the progress the
+                            // engine has no way to recover from this attempt.
+                            let keep = usize::try_from(expected.saturating_sub(yielded))
+                                .unwrap_or(chunk.len())
+                                .min(chunk.len());
+                            if keep > 0 {
+                                yield Ok(chunk.slice(..keep));
+                            }
                             yield Err((
                                 HttpError::OverDelivery {
                                     expected,
@@ -308,7 +333,7 @@ mod tests {
     use std::borrow::Cow;
     use std::future::Future;
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::task::{Context, Poll};
     use std::time::Duration;
 
@@ -673,10 +698,77 @@ mod tests {
         }
     }
 
+    /// A client that counts the requests it is asked to send, so a pull served
+    /// from the prefetched response can be told apart from one that opened a new
+    /// request.
+    #[derive(Clone, Debug)]
+    struct CountingClient {
+        calls: Arc<AtomicUsize>,
+    }
+
+    struct CountingRequestBuilder;
+
+    impl HttpClient for CountingClient {
+        type RequestBuilder = CountingRequestBuilder;
+        fn get(&self, _url: Url, _range: Option<ProgressEntry>) -> Self::RequestBuilder {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            CountingRequestBuilder
+        }
+    }
+
+    impl HttpRequestBuilder for CountingRequestBuilder {
+        type Response = EndingResponse;
+        type RequestError = MockError;
+        fn send(
+            self,
+        ) -> impl Future<Output = PullResult<Self::Response, Self::RequestError>> + Send {
+            std::future::ready(Ok(EndingResponse::new(100, None, None)))
+        }
+    }
+
+    /// A finite slice rooted at 0 is served from the prefetched whole-file
+    /// response, just like a whole-file pull: the response already starts at 0.
+    /// The puller hands the whole body over and the engine caps it to the task's
+    /// end; this pins the reuse (no second request), which is the part of that
+    /// cross-crate contract visible from here.
+    #[tokio::test]
+    async fn a_finite_zero_offset_range_reuses_the_prefetched_response() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resp = Some(Arc::new(parking_lot::Mutex::new(Some(
+            EndingResponse::new(100, None, None),
+        ))));
+        let mut puller = HttpPuller::new(
+            Arc::new(Url::parse("http://localhost").unwrap()),
+            CountingClient {
+                calls: calls.clone(),
+            },
+            resp,
+            FileId::new(None, None),
+        );
+        let range = 0..10;
+        let mut stream = Puller::pull(&mut puller, Some(&range)).await.unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "the prefetched response must be reused instead of requesting the range again"
+        );
+        let mut total = 0;
+        loop {
+            match stream.try_next().await {
+                Ok(Some(chunk)) => total += chunk.len(),
+                Ok(None) => break,
+                Err(e) => panic!("the prefetched body must stream cleanly, got {e:?}"),
+            }
+        }
+        assert_eq!(
+            total, 100,
+            "the puller hands over the whole body; the engine caps it to the task end"
+        );
+    }
+
     // Resume-range test: verifies that after a mid-stream chunk error the retry
     // request starts from the advanced offset, not the original range.start.
     static RESUME_RANGE_START: AtomicU64 = AtomicU64::new(0);
-
     #[derive(Clone, Debug)]
     struct ResumeClient;
     impl HttpClient for ResumeClient {
@@ -1190,6 +1282,32 @@ mod tests {
         );
     }
 
+    /// A `Content-Range` that is present but unparseable says nothing about
+    /// where the body starts. It must not be read as "no header": a request
+    /// rooted at 0 would accept it as a whole-file answer and write a body of
+    /// unknown origin at offset 0, which is the corruption the range check
+    /// exists to prevent.
+    #[tokio::test]
+    async fn a_malformed_content_range_is_not_read_as_absent() {
+        let url = Url::parse("http://localhost").unwrap();
+        let mut puller = HttpPuller::new(
+            Arc::new(url),
+            EndingClient::new(100, Some("bytes 100..199/200")),
+            None,
+            FileId::new(None, None),
+        );
+        let range = 0..100;
+        let err = Puller::pull(&mut puller, Some(&range))
+            .await
+            .err()
+            .expect("a malformed Content-Range cannot prove the body starts at 0")
+            .0;
+        assert!(
+            matches!(err, HttpError::RangeIgnored { start: 0, .. }),
+            "expected RangeIgnored at 0 for a malformed header, got {err:?}"
+        );
+    }
+
     /// The `Content-Range` can also say the resource is now shorter than the
     /// range being requested. Retrying that range can never fill it, so it is
     /// reported as a changed resource instead of reaching the short-body loop.
@@ -1215,7 +1333,10 @@ mod tests {
     }
 
     /// A body longer than the span its own `Content-Range` announced is not the
-    /// range that was asked for; the excess belongs to no requested offset.
+    /// range that was asked for; the excess belongs to no requested offset. The
+    /// part inside the span is still exactly the requested bytes, so it is
+    /// delivered before the excess is reported: dropping it would make a server
+    /// that always over-delivers by a byte impossible to advance past.
     #[tokio::test]
     async fn a_body_longer_than_the_announced_span_is_rejected() {
         let url = Url::parse("http://localhost").unwrap();
@@ -1227,6 +1348,16 @@ mod tests {
         );
         let range = 0..50;
         let mut stream = Puller::pull(&mut puller, Some(&range)).await.unwrap();
+        let prefix = stream
+            .try_next()
+            .await
+            .expect("the in-span prefix is still the requested range")
+            .expect("the prefix must be delivered, not dropped");
+        assert_eq!(
+            prefix.len(),
+            50,
+            "the whole announced span must be handed over before the excess"
+        );
         assert!(
             matches!(
                 stream.try_next().await,

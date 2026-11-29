@@ -56,7 +56,8 @@ Supporting building blocks (behind feature flags) include the backend-agnostic
   `fast-puller` and `reqwest`'s `cookies`).
 - `serde` — `Serialize` / `Deserialize` for `UrlInfo` and `FileId`.
 - `sanitize-filename` — `UrlInfo::filename()`.
-- `getifaddrs` — multi-interface source address rotation.
+- `getifaddrs` — multi-interface source address rotation. It needs a non-wasm
+  target, where network interfaces exist.
 - `file` — re-exports `fast-pull`'s file pushers such as `StdFilePusher`.
 
 ## Example
@@ -167,30 +168,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The event stream is how a failure surfaces. Draining it without looking,
     // or dropping `result`, silently turns a failed download into a clean exit.
-    let mut failed = false;
+    // A pull, push or flush error is a single failed attempt: the engine retries
+    // it, so seeing one does not mean the download failed. The session reports
+    // failure by being cancelled instead — `is_aborted()` is what turns a
+    // terminal outcome (after `Stalled`, for example) into an error.
     while let Ok(event) = result.recv().await {
         match event {
-            Event::PullError(_, error) => {
-                eprintln!("pull failed: {error}");
-                failed = true;
-            }
-            Event::PushError(_, _, error) => {
-                eprintln!("push failed: {error}");
-                failed = true;
-            }
-            Event::FlushError(error) => {
-                eprintln!("flush failed: {error}");
-                failed = true;
-            }
-            Event::Stalled(timeout) => {
-                eprintln!("no progress for {timeout:?}");
-                failed = true;
-            }
+            Event::PullError(_, error) => eprintln!("pull attempt failed: {error}"),
+            Event::PushError(_, _, error) => eprintln!("push attempt failed: {error}"),
+            Event::FlushError(error) => eprintln!("flush attempt failed: {error}"),
+            Event::Stalled(timeout) => eprintln!("no progress for {timeout:?}"),
             _ => {}
         }
     }
-    if failed {
-        return Err(std::io::Error::other("download failed").into());
+    if result.is_aborted() {
+        return Err(std::io::Error::other("download was aborted").into());
     }
     Ok(())
 }
