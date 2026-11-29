@@ -2189,6 +2189,24 @@ mod tests {
         assert!(text.contains("running: 0"), "pool sizes missing: {text}");
     }
 
+    /// The `try_lock` fallback: formatting the queue while its lock is held
+    /// reports `<locked>` instead of blocking on a non-reentrant mutex. This is
+    /// the path a panic message or a log line takes when it formats the queue
+    /// from inside a queue operation.
+    #[test]
+    fn queue_debug_reports_a_held_lock() {
+        use std::format;
+        let q: TaskQueue<SyncHandle> = TaskQueue::new(core::iter::once(0..5));
+        let guard = q.inner.lock();
+        let text = format!("{q:?}");
+        drop(guard);
+        assert!(text.contains("<locked>"), "held lock not reported: {text}");
+        assert!(
+            !text.contains("waiting: 1"),
+            "a held lock must not print pool sizes: {text}"
+        );
+    }
+
     /// Drives one full refill under whichever lock backend is compiled in. Under
     /// `--no-default-features --features spin` this is the test that pins the
     /// `spin` path, so it cannot be broken while every other test still passes on
