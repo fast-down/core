@@ -191,9 +191,7 @@ impl<Client: HttpClient> Puller for HttpPuller<Client> {
         // "no header" would let a request rooted at 0 accept a body of unknown
         // origin and write it at offset 0.
         let raw_content_range = current.headers().get("content-range").ok();
-        let content_range = raw_content_range
-            .as_deref()
-            .and_then(ContentRange::parse);
+        let content_range = raw_content_range.as_deref().and_then(ContentRange::parse);
         let requested_start = range.map_or(0, |r| r.start);
         if raw_content_range.is_some() && content_range.is_none() {
             return Err((
