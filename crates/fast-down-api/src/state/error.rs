@@ -120,8 +120,19 @@ pub enum PlanError {
     /// `filename` equal to the `.fd`'s name makes the output the state file. The
     /// run would then overwrite its state with the download (or the finished
     /// file with its own `.fd`), so the plan is refused up front.
-    #[error("the .fd path collides with its .part or the output: {0}")]
+    #[error("{}", bad_state_path_message(.0))]
     BadStatePath(PathBuf),
+}
+
+/// The one description of a colliding `.fd`/`.part`/output triple.
+///
+/// Shared by [`PlanError`]'s `Display` and the [`Event::GenPathError`] that
+/// [`PlanError::emit`] sends, so the two can never drift apart.
+fn bad_state_path_message(path: &std::path::Path) -> String {
+    format!(
+        "the .fd path collides with its .part or the output: {}",
+        path.display()
+    )
 }
 
 impl PlanError {
@@ -142,10 +153,7 @@ impl PlanError {
             // `GenPathError` reports.
             Self::BadStatePath(path) => tx.send(Event::GenPathError(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!(
-                    "the .fd path collides with its .part or the output: {}",
-                    path.display()
-                ),
+                bad_state_path_message(&path),
             ))),
         };
     }
@@ -191,5 +199,27 @@ mod tests {
         );
         assert!(!StateError::NotResumable.force_safe());
         assert!(!StateError::NotFound(std::path::PathBuf::from("x.fd")).force_safe());
+    }
+
+    /// `Display` and the event a plan failure emits describe the collision with
+    /// the same words, from one helper.
+    #[tokio::test]
+    async fn bad_state_path_has_one_message() {
+        let path = std::path::PathBuf::from("dir/out.part");
+        let expected = bad_state_path_message(&path);
+        assert_eq!(
+            PlanError::BadStatePath(path.clone()).to_string(),
+            expected,
+            "the error and its event must agree"
+        );
+
+        let (tx, rx) = crate::create_channel();
+        PlanError::BadStatePath(path).emit(&tx);
+        drop(tx);
+        if let Ok(Event::GenPathError(e)) = rx.recv().await {
+            assert_eq!(e.to_string(), expected);
+        } else {
+            panic!("a colliding path must be reported as GenPathError");
+        }
     }
 }
