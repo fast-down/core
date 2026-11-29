@@ -405,9 +405,7 @@ async fn drive(
     // must not be resumed over — the sink would extend it with zeros over the
     // missing span and the run would still report completion. The caller's
     // policy still decides what a changed verdict means.
-    if resuming
-        && let Some(outcome) = reprobe_part(&record, fd_path.as_deref()).await
-    {
+    if resuming && let Some(outcome) = reprobe_part(&record, fd_path.as_deref()).await {
         match decide(policy, &outcome) {
             // The re-measurement only reports a verdict that is not `Resumable`,
             // so this arm is unreachable in practice; keep it total.
@@ -471,22 +469,22 @@ async fn drive(
     )
     .await
     {
-            // `None` means the run was cancelled mid-build; a cancel must report
-            // as such, not as a build failure. The pair this run just created holds
-            // no bytes, so drop it rather than leave a 0% "resumable" task behind.
-            None => {
-                discard_unused_pair(fresh, &record, &fd_path, &tmp_path, tx).await;
-                return TerminationReason::Cancelled;
-            }
-            Some(Err(event)) => {
-                let _ = tx.send(event);
-                // A pair this run just created and never wrote to would otherwise
-                // stay on disk as a permanent 0-byte "resumable" task.
-                discard_unused_pair(fresh, &record, &fd_path, &tmp_path, tx).await;
-                return TerminationReason::Failed;
-            }
-            Some(Ok(built)) => built,
-        };
+        // `None` means the run was cancelled mid-build; a cancel must report
+        // as such, not as a build failure. The pair this run just created holds
+        // no bytes, so drop it rather than leave a 0% "resumable" task behind.
+        None => {
+            discard_unused_pair(fresh, &record, &fd_path, &tmp_path, tx).await;
+            return TerminationReason::Cancelled;
+        }
+        Some(Err(event)) => {
+            let _ = tx.send(event);
+            // A pair this run just created and never wrote to would otherwise
+            // stay on disk as a permanent 0-byte "resumable" task.
+            discard_unused_pair(fresh, &record, &fd_path, &tmp_path, tx).await;
+            return TerminationReason::Failed;
+        }
+        Some(Ok(built)) => built,
+    };
     let _ = tx.send(Event::Start {
         tmp_path: tmp_path.clone(),
         fd_path: fd_path.clone(),
@@ -1012,10 +1010,8 @@ async fn persist_worker(mut rx: mpsc::Receiver<Record>, fd_path: PathBuf, tx: Tx
 /// The push-side error is already type-erased as `fast_down`'s `AnyError`, so it
 /// is moved into [`TaskError`] as-is (via [`TaskError::from_boxed`]) instead of
 /// being boxed a second time.
-fn forward<PE>(
-    tx: &Tx,
-    event: fast_down::Event<PE, Box<dyn fast_down::AnyError>>,
-) where
+fn forward<PE>(tx: &Tx, event: fast_down::Event<PE, Box<dyn fast_down::AnyError>>)
+where
     PE: std::error::Error + Send + Sync + 'static,
 {
     let _ = match event {

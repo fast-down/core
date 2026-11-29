@@ -127,11 +127,8 @@ mod tests {
             "https://dl.example.com:8443/a.bin", // another port
             "http://dl.example.com/a.bin",       // a downgrade
         ] {
-            let (stripped, invalid) = build_download_header(
-                &map,
-                &url("https://dl.example.com/a.bin"),
-                &url(final_url),
-            );
+            let (stripped, invalid) =
+                build_download_header(&map, &url("https://dl.example.com/a.bin"), &url(final_url));
             assert!(invalid.is_empty());
             assert!(
                 !stripped.contains_key("authorization"),
