@@ -16,9 +16,16 @@ use tokio_util::sync::CancellationToken;
 /// Options for a multi-threaded concurrent download.
 ///
 /// Controls chunk splitting, speculation, pull timeouts, and write queue capacity.
+///
+/// Unlike [`single::DownloadOptions`](crate::single::DownloadOptions), this
+/// struct is **not** `#[non_exhaustive]`, so adding a field is a breaking change
+/// for callers that build it literally.
 #[derive(Debug, Clone)]
 pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
     /// Initial byte ranges to download, each an independent unit of work.
+    ///
+    /// Every range must satisfy `start <= end`; an inverted range (`start >
+    /// end`) panics while the session is being built (see [`download_multi`]).
     pub download_chunks: I,
     /// Number of concurrent workers.
     pub concurrent: usize,
@@ -103,6 +110,11 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
 /// driver runs on `spawn_blocking`. All of those panic outside a runtime, as do
 /// the workers a later [`DownloadResult::set_threads`](crate::DownloadResult::set_threads)
 /// spawns.
+///
+/// A reversed range (`start > end`) in
+/// [`download_chunks`](DownloadOptions::download_chunks) panics while the work
+/// queue is built, before any worker starts. Zero-width ranges are accepted and
+/// simply carry no work.
 #[allow(clippy::too_many_lines)]
 pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
     puller: R,
@@ -506,12 +518,14 @@ mod tests {
         );
 
         let mut pull_progress: Vec<ProgressEntry> = Vec::new();
+        let mut pull_spans: Vec<ProgressEntry> = Vec::new();
         let mut push_progress: Vec<ProgressEntry> = Vec::new();
         let mut pull_ids = [false; 32];
         while let Ok(e) = result.event_chain().recv().await {
             match e {
                 Event::PullProgress(id, p) => {
                     pull_ids[id] = true;
+                    pull_spans.push(p.clone());
                     pull_progress.merge_progress(p);
                 }
                 Event::PushProgress(p) => push_progress.merge_progress(p),
@@ -519,6 +533,15 @@ mod tests {
             }
         }
         assert_eq!(pull_progress, download_chunks);
+        // `merge_progress` coalesces overlapping spans, so it cannot show that
+        // two workers claimed the same bytes. Check the raw spans instead.
+        pull_spans.sort_by_key(|r| (r.start, r.end));
+        for pair in pull_spans.windows(2) {
+            assert!(
+                pair[0].end <= pair[1].start,
+                "two workers claimed overlapping spans: {pair:?}"
+            );
+        }
         assert_eq!(push_progress, download_chunks);
         assert!(pull_ids.iter().any(|x| *x));
 
