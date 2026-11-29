@@ -41,6 +41,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ResumeOutcome::Fresh => println!("nothing to continue; will download the whole file"),
         ResumeOutcome::Resumable => println!("will continue a previous run"),
         ResumeOutcome::Mismatch(e) => println!("stale state; cannot resume: {e}"),
+        // `ResumeOutcome` is non-exhaustive, so a wildcard is required.
+        _ => println!("unrecognized outcome"),
     }
 
     // Start with `Auto`: resume when possible, otherwise download fresh.

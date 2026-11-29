@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     Config, Event, PartialConfig, TaskError, TerminationReason, Tx,
-    state::{Record, ResumeOutcome, StateError},
+    state::{Record, RecordedName, ResumeOutcome, StateError},
 };
 use fast_down::{
     BoxPusher, UrlInfo,
@@ -351,6 +351,7 @@ async fn drive(
         info,
         resp,
         outcome,
+        name,
         cookie_store,
     } = prepared;
     let token = ctx.token();
@@ -389,6 +390,7 @@ async fn drive(
         fd_path,
         &final_path,
         &info,
+        name.as_ref(),
         resuming,
         tx,
     )
@@ -494,19 +496,22 @@ struct Target {
 /// Provision the output directory and the `.fd`/`.part` pair and persist the
 /// starting `.fd`. Reports failures as the matching [`Event`] and returns
 /// [`TerminationReason::Failed`].
+#[allow(clippy::too_many_arguments)]
 async fn resolve_target(
     mut record: Record,
     origin_config: &PartialConfig,
     fd_path: Option<PathBuf>,
     final_path: &Path,
     info: &UrlInfo,
+    name: Option<&RecordedName>,
     resuming: bool,
     tx: &Tx,
 ) -> Result<Target, TerminationReason> {
     // The `.fd` must not be its own `.part`, nor the output: `State::build`
-    // refuses that plan, but a hand-assembled `PreparedRun` (its fields are
-    // public) can still reach here. Checked before the output directory or any
-    // pair is touched, so a rejected run leaves nothing behind.
+    // refuses that plan, and this keeps the invariant at the point the pair is
+    // used, so a future change to its derivation cannot quietly collide them.
+    // Checked before the output directory or any pair is touched, so a rejected
+    // run leaves nothing behind.
     if let Some(fd_path) = fd_path.as_deref() {
         ensure_distinct_paths(fd_path, &crate::utils::part_path(fd_path), final_path, tx)?;
     }
@@ -559,7 +564,7 @@ async fn resolve_target(
             }
         };
         let fresh = part_is_new && tokio::fs::metadata(&fd_path).await.is_err();
-        record = fresh_over(&record, origin_config, info);
+        record = fresh_over(&record, origin_config, name, info);
         (claim, fd_path, tmp, fresh)
     } else {
         let (claim, fd_path, tmp_path) = paths::claim_pair(final_path, tx).await?;
@@ -897,8 +902,21 @@ where
 
 /// A clean record at the caller's configuration, carrying `info`'s identity and
 /// no progress.
-fn fresh_over(record: &Record, origin_config: &PartialConfig, info: &UrlInfo) -> Record {
-    let mut fresh = Record::new(record.url.clone(), origin_config.clone());
+///
+/// The name layer is applied on top: it is what resolved `final_path`, so the
+/// `.fd` this run persists must resolve the same output when it is read back,
+/// instead of falling back to the caller's (possibly different, or unset) name.
+fn fresh_over(
+    record: &Record,
+    origin_config: &PartialConfig,
+    name: Option<&RecordedName>,
+    info: &UrlInfo,
+) -> Record {
+    let mut fresh_partial = origin_config.clone();
+    if let Some(name) = name {
+        name.apply(&mut fresh_partial);
+    }
+    let mut fresh = Record::new(record.url.clone(), fresh_partial);
     fresh.refresh_identity(info);
     fresh
 }

@@ -11,8 +11,30 @@ use crate::utils::path_key;
 use crate::{PartialConfig, Tx, engine::prefetch};
 use fast_down::fast_puller::CookieStore;
 use inherit_config::ConfigLayer;
+use path_helper::IterStemExt;
 use std::path::{Path, PathBuf};
 use url::Url;
+
+/// The `filename` / `parse_filename` pair a record contributed to the plan.
+///
+/// A record's name wins over the caller's and the caller's only fills fields the
+/// record left unset; [`State::build`] resolves the output with that precedence,
+/// so the same layer has to reach the persisted record. `build` passes it to
+/// [`Ready`] and `start` hands it to the run, which applies it whenever a
+/// `Fresh` fate rebuilds the record.
+#[derive(Debug, Clone)]
+pub(crate) struct RecordedName {
+    pub(crate) filename: Option<String>,
+    pub(crate) parse_filename: Option<bool>,
+}
+
+impl RecordedName {
+    /// Make `config` resolve the same output as this layer.
+    pub(crate) fn apply(&self, config: &mut PartialConfig) {
+        config.filename.clone_from(&self.filename);
+        config.parse_filename = self.parse_filename;
+    }
+}
 
 /// A download that has not been resolved against the remote yet.
 ///
@@ -57,7 +79,8 @@ impl State {
     /// The pinned path also decides where the finished file lands: the `.part`
     /// lives next to the `.fd` and is renamed from there, so [`build`] resolves
     /// the destination under the `.fd`'s own directory and ignores `save_dir`.
-    /// A `filename` template still applies, resolved relative to that directory.
+    /// A bare relative name (`out.fd`) names the current directory. A `filename`
+    /// template still applies, resolved relative to that directory.
     ///
     /// [`build`]: Self::build
     #[must_use]
@@ -83,13 +106,15 @@ impl State {
     ///   known `.fd` location, or claims a free `.fd`/`.part` pair when there is
     ///   none.
     ///
-    /// A pinned `fd_path` is probed exactly; otherwise the base `<final>.fd` is
-    /// tried. When a `.fd` is found, its recorded `filename` and
-    /// `parse_filename` decide the output name; the caller's values only fill
-    /// fields the record left unset. The directory always comes from the
-    /// `.fd`'s own location, so the pair can never be split. Resume is skipped
-    /// entirely when the server does not support ranged requests or the caller
-    /// disabled it.
+    /// A pinned `fd_path` is probed exactly; otherwise the stems
+    /// `claim_pair` would walk are tried (`<final>.fd`,
+    /// `name (1).fd`, …), so a pair an interrupted run claimed on a later stem is
+    /// found again instead of being left behind. When a `.fd` is found, its
+    /// recorded `filename` and `parse_filename` decide the output name; the
+    /// caller's values only fill fields the record left unset. The directory
+    /// always comes from the `.fd`'s own location, so the pair can never be
+    /// split. Resume is skipped entirely when the server does not support ranged
+    /// requests or the caller disabled it.
     ///
     /// # Errors
     /// Returns [`PlanError`] when the HTTP client cannot be built, the prefetch
@@ -137,13 +162,7 @@ impl State {
         //
         // This and the other local checks run before the probe: a configuration
         // mistake must not cost a network round-trip.
-        match fd_path.as_ref().and_then(|fd| fd.parent()) {
-            Some(dir) => config.save_dir = dir.to_path_buf(),
-            None if config.save_dir.as_os_str().is_empty() => {
-                return Err(PlanError::MissingSaveDir);
-            }
-            None => {}
-        }
+        pin_save_dir(fd_path.as_deref(), &mut config)?;
 
         // The `.fd`, its `.part` and the output must be three different files:
         // `part_path` only swaps the extension, so an `.fd` already ending in
@@ -175,32 +194,38 @@ impl State {
         // keeps its own location even unpinned; otherwise `start` claims a free
         // pair.
         let caller_pinned = fd_path.is_some();
-        // The `.fd` to probe: the pinned one, or the default next to the output
-        // the caller's configuration resolves to. A record found there may still
-        // move the output afterwards, but the state that was read stays this
-        // file.
-        let probe_fd_path = match fd_path {
-            Some(fd) => fd,
-            None => gen_path(url, &info, &config)
-                .map_err(PlanError::GenPath)?
-                .with_added_extension("fd"),
+        // The `.fd` to probe: the pinned one, or the pair on the stems
+        // `claim_pair` would walk next to the output the caller's configuration
+        // resolves to. A record found there may still move the output
+        // afterwards, but the state that was read stays this file.
+        //
+        // `pair_found` also covers a stem with only a `.part`: no state can be
+        // read from it, but its location is still known and reusing it keeps the
+        // next start from orphaning that file on yet another stem.
+        let (probe_fd_path, pair_found) = if let Some(fd) = fd_path {
+            (fd, false)
+        } else {
+            let base = gen_path(url, &info, &config).map_err(PlanError::GenPath)?;
+            probe_pair_fd(&base)
+                .await
+                .map_or_else(|| (base.with_added_extension("fd"), false), |fd| (fd, true))
         };
 
         let (state, plan) = plan_output(url, &info, &config, &partial, &probe_fd_path).await?;
-        let final_path = plan.final_path;
+        let PlannedOutput { final_path, name } = plan;
 
         // A clean, caller-configured record carrying the current identity but no
         // progress: what every `Fresh` path falls back to. Built lazily, so a
         // resume that never falls back pays for no copy of the configuration.
         let fresh_record = || {
             let mut fresh_partial = partial.clone();
-            if let Some((filename, parse_filename)) = &plan.recorded_name {
-                if fresh_partial.filename.is_none() {
-                    fresh_partial.filename.clone_from(filename);
-                }
-                if fresh_partial.parse_filename.is_none() {
-                    fresh_partial.parse_filename = *parse_filename;
-                }
+            // `name` is the layer that resolved `final_path` (the record's name
+            // wins over the caller's), so a fresh start must keep resolving the
+            // same output. It can set the fields back to `None` when neither
+            // side named the file: the auto-derived name then comes from the
+            // same response.
+            if let Some(name) = &name {
+                name.apply(&mut fresh_partial);
             }
             let mut fresh = Record::new(url.clone(), fresh_partial);
             fresh.refresh_identity(&info);
@@ -211,16 +236,33 @@ impl State {
         // while a run that read nothing may still claim a free pair.
         let (record, outcome, fd_path) = match state {
             ResumeState::Loaded(old) => {
-                let (record, outcome) =
-                    classify(*old, url, &info, &partial, &probe_fd_path, &fresh_record).await;
+                let (record, outcome) = classify(
+                    *old,
+                    url,
+                    &info,
+                    &partial,
+                    name.as_ref(),
+                    &probe_fd_path,
+                    &fresh_record,
+                )
+                .await;
                 (record, outcome, Some(probe_fd_path))
             }
-            // Nothing was read and the caller named no path: the location is
-            // undecided, so `start` claims a free pair.
-            ResumeState::Disabled | ResumeState::Missing => (
+            // Resume was disabled, so no location was learned: only a pinned
+            // `.fd` keeps its place.
+            ResumeState::Disabled => (
                 fresh_record(),
                 ResumeOutcome::Fresh,
                 caller_pinned.then_some(probe_fd_path),
+            ),
+            // No `.fd` was found. A `.part` on that stem still names the pair an
+            // interrupted run left there; reusing its location keeps the next
+            // start from writing yet another stem. With nothing found, `start`
+            // claims a free pair.
+            ResumeState::Missing => (
+                fresh_record(),
+                ResumeOutcome::Fresh,
+                (caller_pinned || pair_found).then_some(probe_fd_path),
             ),
             // The `.fd` cannot be used, but it is still there and still names the
             // pair: keep it so the next start finds it again.
@@ -239,9 +281,52 @@ impl State {
             info,
             resp,
             outcome,
+            name,
             cookie_store,
         })
     }
+}
+
+/// Fill in the output directory a pinned `.fd` owns.
+///
+/// The `.part` lives next to the `.fd` and `finalize` renames from there, so a
+/// pinned state file decides the destination directory. A bare relative name
+/// (`out.fd`) has an empty parent, which names the current directory rather than
+/// "no directory"; leaving `save_dir` empty would skip the local
+/// [`PlanError::MissingSaveDir`] check and only fail later, after the prefetch.
+#[allow(clippy::result_large_err)]
+fn pin_save_dir(fd_path: Option<&Path>, config: &mut crate::Config) -> Result<(), PlanError> {
+    match fd_path.and_then(Path::parent) {
+        Some(dir) if dir.as_os_str().is_empty() => config.save_dir = PathBuf::from("."),
+        Some(dir) => config.save_dir = dir.to_path_buf(),
+        None if config.save_dir.as_os_str().is_empty() => return Err(PlanError::MissingSaveDir),
+        None => {}
+    }
+    Ok(())
+}
+
+/// The `.fd` location to probe when the caller pinned none.
+///
+/// `claim_pair` walks the output stems (`name`, `name (1)`, …)
+/// and takes the first one with no `.fd` or `.part`, so a run that started while
+/// a lower stem was occupied leaves its pair on a later one. Probing only the
+/// base path would miss that pair forever and make every next start claim yet
+/// another stem. Occupied stems form a prefix in practice, so this walks that
+/// prefix — stopping at the first stem with neither file — and returns the last
+/// pair it found. `None` means no stem holds either file and the caller should
+/// probe the base.
+async fn probe_pair_fd(base: &Path) -> Option<PathBuf> {
+    let mut found = None;
+    for stem in base.iter_stem() {
+        let fd = stem.with_added_extension("fd");
+        let part = crate::utils::part_path(&fd);
+        if tokio::fs::metadata(&fd).await.is_ok() || tokio::fs::metadata(&part).await.is_ok() {
+            found = Some(fd);
+        } else {
+            break;
+        }
+    }
+    found
 }
 
 /// What the probed `.fd` means for this run.
@@ -263,7 +348,7 @@ struct PlannedOutput {
     final_path: PathBuf,
     /// The record's name fields, when a record was read. A `Fresh` fallback must
     /// keep them so it keeps resolving the same output.
-    recorded_name: Option<(Option<String>, Option<bool>)>,
+    name: Option<RecordedName>,
 }
 
 /// Read any recorded state and resolve the output path against it.
@@ -311,10 +396,18 @@ async fn plan_output(
     path_config.save_dir.clone_from(&config.save_dir);
     let final_path = gen_path(url, info, &path_config).map_err(PlanError::GenPath)?;
 
-    // Only the name is shared with the caller's layer; every other field stays
-    // the caller's, because a fresh start must not inherit the record's tuning.
-    let recorded_name =
-        recorded.map(|old| (old.config.filename.clone(), old.config.parse_filename));
+    // The name layer that just resolved the output: the record's values win and
+    // the caller's fill the fields the record left unset. It is passed on so the
+    // persisted record resolves the same output next time instead of picking the
+    // caller's (possibly different) name.
+    let name = recorded.map(|old| RecordedName {
+        filename: old
+            .config
+            .filename
+            .clone()
+            .or_else(|| partial.filename.clone()),
+        parse_filename: old.config.parse_filename.or(partial.parse_filename),
+    });
 
     // With the name resolved, the last collision is visible: an output named
     // like the `.fd` makes `finalize`'s rename replace the state with the
@@ -326,13 +419,7 @@ async fn plan_output(
     ) {
         return Err(PlanError::BadStatePath(probe_fd_path.to_path_buf()));
     }
-    Ok((
-        state,
-        PlannedOutput {
-            final_path,
-            recorded_name,
-        },
-    ))
+    Ok((state, PlannedOutput { final_path, name }))
 }
 
 /// Decide what a read `.fd` means for this run.
@@ -348,6 +435,7 @@ async fn classify(
     url: &Url,
     info: &fast_down::UrlInfo,
     partial: &PartialConfig,
+    name: Option<&RecordedName>,
     probe_fd_path: &Path,
     fresh_record: impl Fn() -> Record,
 ) -> (Record, ResumeOutcome) {
@@ -363,6 +451,12 @@ async fn classify(
         old.refresh_identity(info);
     }
     old.merge_config(partial);
+    // The plan resolved the output with the record's name winning over the
+    // caller's; keep that choice on the record too, or the next resolve would
+    // read a different name and land on a different file.
+    if let Some(name) = name {
+        name.apply(&mut old.config);
+    }
 
     // The probe never answered, so whether this server can resume is unknown: it
     // may well serve ranges. Report that instead of reading it as "no ranges",
@@ -400,10 +494,229 @@ async fn classify(
             }),
         ),
         (Err(e), _) => (old, ResumeOutcome::Mismatch(e)),
-        // Nothing to continue: the `.part` is gone, or it exists but holds no
-        // bytes with no progress recorded. Start a fresh download over the same
+        // Nothing to continue: the `.part` is gone, or no progress is recorded
+        // (whatever the file holds). Start a fresh download over the same
         // location instead of a 0% resume.
         (Ok(()), PartState::Empty | PartState::Missing) => (fresh_record(), ResumeOutcome::Fresh),
         (Ok(()), PartState::Ready) => (old, ResumeOutcome::Resumable),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::single_range_in_vec_init)]
+
+    use super::*;
+    use fast_down::{FileId, RangeProbe, UrlInfo};
+
+    fn url() -> Url {
+        Url::parse("https://example.com/video.mp4").unwrap()
+    }
+
+    fn info(size: u64) -> UrlInfo {
+        UrlInfo {
+            size,
+            raw_name: "video.mp4".to_string(),
+            range_probe: RangeProbe::Supported,
+            fast_download: true,
+            final_url: url(),
+            file_id: FileId::new(Some("e"), None),
+            content_type: None,
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fd_state_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fresh_record() -> Record {
+        Record::new(url(), PartialConfig::default())
+    }
+
+    /// A bare relative `.fd` has an empty parent. Leaving `save_dir` empty would
+    /// skip the local `MissingSaveDir` check and only fail after the prefetch.
+    #[test]
+    fn a_bare_relative_fd_resolves_against_the_current_directory() {
+        let mut config = PartialConfig {
+            save_dir: Some(PathBuf::from("elsewhere")),
+            ..PartialConfig::default()
+        }
+        .build();
+        pin_save_dir(Some(Path::new("out.fd")), &mut config).unwrap();
+        assert_eq!(
+            config.save_dir,
+            PathBuf::from("."),
+            "the pinned pair owns the directory, and an empty parent is '.'"
+        );
+
+        let mut config = PartialConfig::default().build();
+        let err = pin_save_dir(None, &mut config).expect_err("a new download needs a directory");
+        assert!(matches!(err, PlanError::MissingSaveDir), "got {err:?}");
+    }
+
+    /// Claimed pairs live on the stem `claim_pair` picked,
+    /// which is a later one when the base stem was occupied. Probing only the
+    /// base would never find them again.
+    #[tokio::test]
+    async fn probing_walks_the_claimed_pair_stems() {
+        let dir = temp_dir("probe_stems");
+        let base = dir.join("out.bin");
+        assert_eq!(
+            probe_pair_fd(&base).await,
+            None,
+            "an empty base has no pair to reuse"
+        );
+
+        // A `.part` alone still names an interrupted pair on that stem.
+        std::fs::write(dir.join("out.bin.part"), []).unwrap();
+        assert_eq!(
+            probe_pair_fd(&base).await,
+            Some(dir.join("out.bin.fd")),
+            "a lone .part names the pair's location"
+        );
+
+        // A stem claimed while the first was occupied is found as well.
+        std::fs::write(dir.join("out.bin.fd"), []).unwrap();
+        std::fs::write(dir.join("out (1).bin.fd"), []).unwrap();
+        assert_eq!(
+            probe_pair_fd(&base).await,
+            Some(dir.join("out (1).bin.fd")),
+            "the newest claimed stem is the pair to probe"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The record's name wins over the caller's when resolving the output, and
+    /// the same layer has to reach the stored record or the next resolve reads a
+    /// different name.
+    #[tokio::test]
+    async fn the_record_name_wins_and_is_kept_for_the_next_resolve() {
+        let dir = temp_dir("record_name");
+        let fd = dir.join("video.mp4.fd");
+        let mut on_disk = Record::new(
+            url(),
+            PartialConfig {
+                filename: Some("named.bin".into()),
+                ..PartialConfig::default()
+            },
+        );
+        on_disk.size = 100;
+        on_disk.etag = Some("e".into());
+        on_disk.store(&fd).await.unwrap();
+
+        let caller = PartialConfig {
+            filename: Some("caller.bin".into()),
+            ..PartialConfig::default()
+        };
+        let config = PartialConfig {
+            save_dir: Some(dir.clone()),
+            ..PartialConfig::default()
+        }
+        .build();
+        let (state, plan) = plan_output(&url(), &info(100), &config, &caller, &fd)
+            .await
+            .unwrap();
+        assert!(matches!(state, ResumeState::Loaded(_)));
+        assert!(
+            plan.final_path.ends_with("named.bin"),
+            "the record's name decides the output, got {:?}",
+            plan.final_path
+        );
+        let name = plan.name.expect("a read record contributes its name layer");
+        assert_eq!(name.filename.as_deref(), Some("named.bin"));
+        assert_eq!(
+            name.parse_filename, None,
+            "unset fields come from the caller, which left it unset too"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A resumable record must keep the name that resolved its output instead of
+    /// silently adopting the caller's different one, which would make the next
+    /// resolve look at another file.
+    #[tokio::test]
+    async fn classify_keeps_the_record_name_over_a_caller_rename() {
+        let dir = temp_dir("classify_name");
+        let fd = dir.join("video.mp4.fd");
+        let part = crate::utils::part_path(&fd);
+        std::fs::write(&part, vec![0u8; 64]).unwrap();
+
+        let mut record = Record::new(
+            url(),
+            PartialConfig {
+                filename: Some("named.bin".into()),
+                ..PartialConfig::default()
+            },
+        );
+        record.size = 100;
+        record.etag = Some("e".into());
+        record.set_progress(vec![0..64]);
+
+        let name = RecordedName {
+            filename: Some("named.bin".into()),
+            parse_filename: None,
+        };
+        let caller = PartialConfig {
+            filename: Some("caller.bin".into()),
+            ..PartialConfig::default()
+        };
+        let (record, outcome) = classify(
+            record,
+            &url(),
+            &info(100),
+            &caller,
+            Some(&name),
+            &fd,
+            fresh_record,
+        )
+        .await;
+        assert!(
+            matches!(outcome, ResumeOutcome::Resumable),
+            "got {outcome:?}"
+        );
+        assert_eq!(
+            record.config.filename.as_deref(),
+            Some("named.bin"),
+            "the persisted record must keep resolving the same output"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Bytes in the `.part` are not progress: without a recorded range a resume
+    /// would be a 0% task, so the pair is fresh even when the file is not empty.
+    #[tokio::test]
+    async fn a_non_empty_part_without_recorded_progress_is_fresh() {
+        let dir = temp_dir("zero_progress");
+        let fd = dir.join("video.mp4.fd");
+        std::fs::write(crate::utils::part_path(&fd), vec![0u8; 32]).unwrap();
+
+        let mut record = Record::new(url(), PartialConfig::default());
+        record.size = 100;
+        record.etag = Some("e".into());
+
+        let (record, outcome) = classify(
+            record,
+            &url(),
+            &info(100),
+            &PartialConfig::default(),
+            None,
+            &fd,
+            fresh_record,
+        )
+        .await;
+        assert!(
+            matches!(outcome, ResumeOutcome::Fresh),
+            "unrecorded bytes must not become a 0% resume, got {outcome:?}"
+        );
+        assert_eq!(
+            record.progress().len(),
+            0,
+            "unrecorded bytes must not count as progress"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

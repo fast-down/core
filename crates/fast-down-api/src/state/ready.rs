@@ -8,12 +8,15 @@ use fast_down::{ProgressEntry, UrlInfo};
 use reqwest::Response;
 use std::path::PathBuf;
 
+use super::RecordedName;
+
 /// What a resolved download will do when started, reported by [`crate::State::build`].
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ResumeOutcome {
-    /// Nothing to continue from: `start` downloads the whole file, reusing the
-    /// known `.fd` location when there is one and claiming a free `.fd`/`.part`
-    /// pair otherwise.
+    /// Nothing to continue from: `start` downloads the whole file, reusing a
+    /// known pair location (a `.fd`, or a lone `.part`) when there is one and
+    /// claiming a free `.fd`/`.part` pair otherwise.
     Fresh,
     /// A validated `.fd` with a usable `.part`: `start` continues from the
     /// recorded progress.
@@ -37,9 +40,9 @@ pub struct Ready {
     /// The record to persist: identity refreshed, config merged, progress kept
     /// only when resuming.
     pub record: Record,
-    /// `Some` when a known `.fd`'s location should be reused (resuming, or a
-    /// `.fd` whose `.part` is gone); `None` when `start` must claim a free
-    /// `.fd`/`.part` pair.
+    /// `Some` when a known pair's location should be reused (resuming, a `.fd`
+    /// whose `.part` is gone, or a lone `.part` left by an interrupted run);
+    /// `None` when `start` must claim a free `.fd`/`.part` pair.
     pub fd_path: Option<PathBuf>,
     /// The base output path from `gen_path`, **before** the final-name
     /// uniquification that [`Ready::start`] performs when `overwrite` is off.
@@ -57,6 +60,11 @@ pub struct Ready {
     pub resp: Response,
     /// What `start` would do.
     pub outcome: ResumeOutcome,
+    /// The output-name fields that resolved [`final_path`](Self::final_path),
+    /// when a record was read. Kept apart from `record.config` so a fresh
+    /// fallback can keep resolving the same name after it drops the record's
+    /// configuration.
+    pub(crate) name: Option<RecordedName>,
     /// The cookie store the probe used, handed on to the run so a session the
     /// prefetch established survives into the download.
     pub(crate) cookie_store: CookieStore,
@@ -89,6 +97,7 @@ impl Ready {
                 info: self.info,
                 resp: self.resp,
                 outcome: self.outcome,
+                name: self.name,
                 cookie_store: self.cookie_store,
             },
             policy,
