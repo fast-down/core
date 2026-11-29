@@ -199,8 +199,8 @@ impl<H: Handle> TaskQueue<H> {
     ///   by [`Executor::execute`](crate::Executor::execute) from this queue), and
     ///   that entry must still be registered. `steal` authenticates the caller
     ///   solely through [`Handle::is_self`](crate::Handle::is_self), which it calls
-    ///   under the queue lock for every registered worker; see that method's
-    ///   contract for what such a predicate may do.
+    ///   under the queue lock for the registered entries, stopping at the first
+    ///   match; see that method's contract for what such a predicate may do.
     /// - **`task` must be the value the queue handed that worker.** It is the
     ///   [`ArmedTask`] moved into
     ///   [`Executor::execute`](crate::Executor::execute); the queue keeps a
