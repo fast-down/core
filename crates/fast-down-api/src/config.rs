@@ -18,7 +18,9 @@ pub enum WriteMethod {
 
 /// Configuration for a download task.
 ///
-/// All fields have sensible defaults; see [`Config::default`] for values.
+/// Every field except [`Config::save_dir`] has a sensible default; see
+/// [`Config::default`] for values. `save_dir` is required for a new download;
+/// resuming a pinned `.fd` takes the directory from that file instead.
 #[derive(Debug, Clone, Serialize, Deserialize, InheritConfig)]
 #[config(partial_attr(
     doc = "Layered, optional configuration for a download.\n\nUnset fields fall back to [`Config::default`]."
@@ -26,6 +28,9 @@ pub enum WriteMethod {
 #[allow(clippy::struct_excessive_bools)]
 pub struct Config {
     /// Directory the output file is saved to.
+    ///
+    /// Required for a new download. Resuming a pinned `.fd` ignores it: the pair's
+    /// own directory is the destination (see [`crate::State::at_path`]).
     pub save_dir: PathBuf,
 
     /// Derive the output file name from the response's name and content type.
@@ -86,19 +91,25 @@ pub struct Config {
     /// Set to `true` only if you need to power off immediately after download.
     pub sync_all: bool,
 
-    /// Reserve the whole file size on disk before downloading. Recommended: `false`
+    /// Require the whole file size to be reserved on disk before downloading.
+    /// Recommended: `false`
     ///
-    /// Claiming the space up front keeps the file in fewer fragments and turns
-    /// a full disk into an error before any bytes are fetched instead of
+    /// `true` reserves the space up front: the file stays in fewer fragments,
+    /// and a full disk is reported before any bytes are fetched instead of
     /// halfway through. The cost depends on the platform: `fallocate` on Unix
     /// and `SetFileValidData` on Windows reserve the space instantly, but
     /// without them the fallback writes zeros across the whole file, which
-    /// takes as long as a full-size write pass.
+    /// takes as long as a full-size write pass. A failed reservation is
+    /// reported as [`crate::Event::AllocError`] and does not stop the download.
+    ///
+    /// `false` reserves only through a platform fast path (`fallocate` /
+    /// `SetFileValidData`) when one is available, and reserves nothing at all
+    /// otherwise: the file grows on demand and is never zero-filled. That keeps
+    /// a sparse file sparse, but a full disk then surfaces mid-download.
     ///
     /// `SetFileValidData` needs the `SeManageVolumePrivilege`, which is
     /// enabled automatically when available; without it Windows falls back to
-    /// the zero-fill path. Failure to reserve is reported as
-    /// [`crate::Event::AllocError`] and does not stop the download.
+    /// the zero-fill path described above when `pre_alloc` is `true`.
     pub pre_alloc: bool,
 
     /// Write buffer size in bytes. Recommended: `16 * 1024 * 1024`
@@ -227,13 +238,14 @@ pub struct Config {
 
     /// Minimum interval between [`crate::Event::Progress`] emissions. Recommended: `500ms`
     ///
-    /// The progress reporter runs on its own timer, so this cadence is driven
-    /// purely by `progress_emit_gap` and is never delayed by other download work
-    /// (flushing, state saving, event forwarding) or by a slow consumer — the
-    /// event channel is unbounded, so [`crate::Event::Progress`] is sent without
-    /// blocking. Set it smaller for a smoother progress bar, larger to cut channel
-    /// traffic. `Duration::ZERO` disables periodic `Progress` events entirely;
-    /// the single terminal snapshot emitted when the run ends is still sent.
+    /// The run loop's progress timer ticks on this interval, so the cadence is
+    /// not tied to bytes arriving; the event channel is unbounded, so a slow
+    /// consumer does not hold it up either. Event forwarding and `.fd`
+    /// persistence share the loop, however, so one long iteration can delay a
+    /// snapshot. Set it smaller for a smoother progress bar, larger to cut
+    /// channel traffic. `Duration::ZERO` disables periodic `Progress` events
+    /// entirely; the terminal snapshot of a run that reached the engine session
+    /// is still sent.
     #[config(default = Duration::from_millis(500))]
     #[config(partial_attr(serde(with = "humantime_serde::option")))]
     #[config(partial_attr(serde(default)))]
@@ -294,9 +306,13 @@ pub struct Config {
     /// Number of range-probe attempts, the first one included. Recommended: `3`
     ///
     /// `0` skips the probe, which keeps the download on the single-stream path
-    /// without asking the server whether it supports ranges. Attempts stop early
-    /// once [`Config::probe_timeout`] is spent, so a hanging probe is not retried
-    /// forever within the attempt cap.
+    /// without asking the server whether it supports ranges. The engine reads
+    /// "no probe" as "no range support", so any recorded `.fd` state then counts
+    /// as [`StateError::NotResumable`](crate::StateError::NotResumable): the
+    /// default [`StartMode::Auto`](crate::StartMode::Auto) silently replaces it
+    /// with a whole-file download. Keep at least `1` to preserve resume.
+    /// Attempts stop early once [`Config::probe_timeout`] is spent, so a hanging
+    /// probe is not retried forever within the attempt cap.
     #[config(default = 3)]
     pub probe_attempts: usize,
 

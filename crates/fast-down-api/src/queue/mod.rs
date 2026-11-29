@@ -197,11 +197,14 @@ where
     /// A task still waiting for a slot is removed and reported as
     /// [`QueueEvent::Cancelled`] without ever running; a running task has its
     /// cancellation token triggered, and its own run reports the outcome.
-    /// Returns whether `id` named a queued or running task. A run's terminal
-    /// event and the removal of its key happen under the same lock, so `true`
-    /// always means the cancellation reached a task that had not ended yet. A
-    /// running task keeps its key until that point, so re-pushing the key before
-    /// its terminal event still returns [`QueueError::AlreadyQueued`].
+    /// Returns whether `id` named a task the queue still knew about. A running
+    /// task is only removed when its terminal event is published under the queue
+    /// lock, so `true` also covers the short window after the run itself ended
+    /// but before that release. It therefore does not promise that the outcome
+    /// will be [`TerminationReason::Cancelled`]: a run that has already finished
+    /// still reports its own outcome. A running task keeps its key until that
+    /// point, so re-pushing the key before its terminal event still returns
+    /// [`QueueError::AlreadyQueued`].
     pub fn cancel(&self, id: &K) -> bool {
         let mut guard = self.state.lock();
         if let Some(token) = guard.running.get(id) {

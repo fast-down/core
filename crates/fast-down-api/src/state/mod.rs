@@ -101,7 +101,13 @@ impl State {
     /// * [`ResumeOutcome::Resumable`] — a valid `.fd` with a usable `.part`. A
     ///   pair that holds no bytes and records no progress is *not* resumable:
     ///   there is nothing to continue, so it is reported as fresh.
-    /// * [`ResumeOutcome::Mismatch`] — state exists but cannot be continued.
+    /// * [`ResumeOutcome::Mismatch`] — state exists but cannot be continued. A
+    ///   `.fd` that exists but cannot be read or decoded lands here too
+    ///   ([`StateError::Open`] / [`StateError::Decode`]): it is reported rather
+    ///   than silently replaced, and the start policy decides what happens —
+    ///   the default [`StartMode::Auto`](crate::StartMode::Auto) replaces it
+    ///   with a whole-file download, while
+    ///   [`StartMode::Resume`](crate::StartMode::Resume) refuses.
     /// * [`ResumeOutcome::Fresh`] — nothing to continue from; `start` reuses the
     ///   known `.fd` location, or claims a free `.fd`/`.part` pair when there is
     ///   none.
@@ -120,12 +126,11 @@ impl State {
     /// Returns [`PlanError`] when the HTTP client cannot be built, the prefetch
     /// exhausts its retries, or the output path cannot be computed. An empty
     /// `save_dir` on a new download and a `.fd` that names its own `.part` are
-    /// local mistakes and are reported before any request is sent. A `.fd` that
-    /// exists but cannot be read is reported rather than silently replaced. A
-    /// `.fd` path that collides with its `.part` or with the output — for
-    /// example a pinned `out.part`, or a `filename` equal to the `.fd`'s name —
-    /// is refused as [`PlanError::BadStatePath`]. An unanswered range probe in
-    /// front of an existing `.fd` becomes a [`ResumeOutcome::Mismatch`] carrying
+    /// local mistakes and are reported before any request is sent. A `.fd` path
+    /// that collides with its `.part` or with the output — for example a pinned
+    /// `out.part`, or a `filename` equal to the `.fd`'s name — is refused as
+    /// [`PlanError::BadStatePath`]. An unanswered range probe in front of an
+    /// existing `.fd` becomes a [`ResumeOutcome::Mismatch`] carrying
     /// [`StateError::RangeProbeUnknown`], which the start policy decides on:
     /// nothing is replaced unless the caller asks for it.
     ///
