@@ -388,11 +388,23 @@ mod tests {
             .create_async()
             .await;
 
+        // The probe asks for `bytes=0-0`, so only that request is answered with
+        // a partial response. The metadata request asks for the whole resource
+        // and must get a `200`: a `206` there is refused as a sliced metadata
+        // answer.
+        let _mock_probe = server
+            .mock("GET", "/%e4%bd%a0%e5%a5%bd.txt")
+            .match_header("Range", "bytes=0-0")
+            .with_status(206)
+            .with_header("Content-Length", "1")
+            .with_header("Content-Range", "bytes 0-0/1024")
+            .with_body(vec![0; 1])
+            .create_async()
+            .await;
         let _mock_file = server
             .mock("GET", "/%e4%bd%a0%e5%a5%bd.txt")
-            .with_status(206)
+            .with_status(200)
             .with_header("Content-Length", "1024")
-            .with_header("Content-Range", "bytes 0-0/1024")
             .with_body(vec![0; 1024])
             .create_async()
             .await;
