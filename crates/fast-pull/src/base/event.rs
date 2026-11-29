@@ -8,7 +8,9 @@ pub type WorkerId = usize;
 
 /// Events emitted during a download session, received via [`DownloadResult::event_chain`](crate::DownloadResult::event_chain).
 ///
-/// Each variant records a state change: pulling, pushing, progress, errors, or completion.
+/// Covers state changes (progress, errors, completion) and **attempts**: a retry
+/// reports `Pulling` / `Pushing` again, so counting them counts attempts, not
+/// ranges. A range can produce several of either.
 ///
 /// Deliberately **not** `#[non_exhaustive]`: `fast-down`'s forwarding layer
 /// matches it exhaustively, so a new variant forces that layer to be updated
@@ -16,6 +18,10 @@ pub type WorkerId = usize;
 #[derive(Debug)]
 pub enum Event<PullError, PushError> {
     /// A worker started fetching its assigned range (carries its id).
+    ///
+    /// Sent once per attempt: a retry, a steal, or a re-request after a stream
+    /// ended early reports it again. It does not carry the range, so it cannot
+    /// tell which span was requested.
     Pulling(WorkerId),
     /// A worker failed to fetch its range.
     PullError(WorkerId, PullError),
@@ -24,10 +30,22 @@ pub enum Event<PullError, PushError> {
     /// A worker pulled a range into memory (not yet written).
     PullProgress(WorkerId, ProgressEntry),
     /// A worker is handing a pulled range to the sink.
+    ///
+    /// Sent before every push attempt of that chunk, including retries, so one
+    /// chunk can produce several of these with an advancing start.
     Pushing(WorkerId, ProgressEntry),
     /// A worker failed to write a range to the sink.
+    ///
+    /// The range is the one handed to the sink for this attempt (already shifted
+    /// past the bytes an earlier attempt wrote). With a cache decorator the range
+    /// that actually failed may lie elsewhere, and the reported one is not a
+    /// statement about which bytes are bad.
     PushError(WorkerId, ProgressEntry, PushError),
     /// A range was successfully written to the sink.
+    ///
+    /// A buffering decorator reports the range it flush-wrote, which may be
+    /// merged with neighbouring ranges and later than the push that buffered the
+    /// bytes.
     PushProgress(ProgressEntry),
     /// The sink is being flushed.
     ///
@@ -39,6 +57,11 @@ pub enum Event<PullError, PushError> {
     /// event per retry.
     FlushError(PushError),
     /// A worker completed its assigned range and exited.
+    ///
+    /// Sent only when a worker runs out of work. A cancelled worker (an
+    /// [`abort`](crate::DownloadResult::abort), a [`set_threads`](crate::DownloadResult::set_threads)
+    /// shrink, a stall-timeout cancellation, or a speculative twin that drained
+    /// its range) exits without one.
     Finished(WorkerId),
     /// No progress was made for the session's stall timeout, so the session was
     /// cancelled. Carries the configured timeout.
