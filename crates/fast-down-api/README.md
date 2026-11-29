@@ -56,6 +56,8 @@ match &ready.outcome {
     ResumeOutcome::Resumable => println!("will continue from a previous run"),
     ResumeOutcome::Fresh => println!("will download the whole file"),
     ResumeOutcome::Mismatch(e) => println!("stale state, cannot resume: {e}"),
+    // `ResumeOutcome` is non-exhaustive: a future variant is not a compile error.
+    _ => println!("unrecognized outcome"),
 }
 println!("final path: {:?}", ready.final_path);
 println!("already fetched: {} ranges", ready.progress().len());
@@ -194,10 +196,10 @@ cancelled run resolves to `TerminationReason::Cancelled`.
 
 | `StartMode` | Behavior |
 | ----------- | -------- |
-| `Auto`      | Resume when valid, otherwise download the whole file. |
-| `Resume`    | Resume this specific state; report `Event::ResumeError` when it no longer matches the remote. |
+| `Auto`      | Resume when valid, otherwise download the whole file. An unanswered range probe is the one exception: the state may still be resumable, so the run is refused with `Event::ResumeError` instead of replacing it. |
+| `Resume`    | Resume this specific state; report `Event::ResumeError` when it cannot be trusted — unreadable, the remote's size or identity changed, the server serves no ranges, or the range probe did not answer. A missing or truncated `.part` has nothing safe to continue and is downloaded whole. |
 | `Fresh`     | Ignore any recorded progress and download the whole file. |
-| `Forced`    | Continue from a mismatch when the size still matches (identity headers changed but the byte layout did not). |
+| `Forced`    | Continue a mismatch when the size still matches (identity headers changed but the byte layout did not); refuse a truncated `.part`, an unreadable `.fd` or a server without ranges, and re-download whole when the range probe did not answer. |
 
 Pass a [`StartPolicy`] when you need per-dimension control — each field is the
 action for one independent reason a resume might not be possible:
@@ -223,6 +225,7 @@ let policy = StartPolicy {
 | `unreadable` | `.fd` cannot be read/decoded | `Recovery` |
 | `size_changed` | remote size changed | `Recovery` |
 | `not_resumable` | server does not support ranges | `Recovery` |
+| `probe_unknown` | the range probe did not answer | `Recovery` |
 | `identity_changed` | identity headers changed, size unchanged | `IdentityRecovery` |
 
 `Recovery` is `Fresh` (download the whole file) or `Fail` (emit
@@ -325,13 +328,14 @@ together and no path can be hand-edited to redirect a write.
 Resolving a download against the remote:
 
 1. `State::build` prefetches the remote and computes the output path.
-2. It reads the candidate `.fd` **once** (the pinned one, or the default
-   `<final>.fd`).
+2. It reads the candidate `.fd` **once**: the pinned one, or the pair on the
+   stems `start` would claim (`<final>.fd`, `name (1).fd`, …), so a pair an
+   interrupted run claimed on a later stem is found again.
 3. The record is validated against the freshly fetched identity **before** it is
    refreshed, and the `.part` is measured against the recorded progress:
    - matching identity and a long-enough `.part` → `Resumable`,
    - a changed remote or a truncated `.part` → `Mismatch`,
-   - no `.fd` (or a missing `.part`) → `Fresh`.
+   - no `.fd`, a missing `.part`, or no recorded progress → `Fresh`.
 
 The default `<final>.fd` is derived from the resolved output path, so a
 `filename` template containing `%`-sequences moves it with the date (see
@@ -345,7 +349,9 @@ empty pair it had just created instead.
 Every run — whether it completes, is cancelled, stops incomplete, or fails —
 ends with exactly one `Event::Terminated(TerminationReason)` as the last event
 on the channel, so draining `Rx` until `Terminated` is the reliable way to know
-a run has finished.
+a run has finished. The one exception is a panicking run: the channel closes
+without a `Terminated`, and the `RunHandle` resolves to
+`TerminationReason::Failed`.
 
 ## License
 

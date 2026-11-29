@@ -18,8 +18,10 @@ use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 /// cancel, or surface them in a UI.
 ///
 /// Every run ends with exactly one [`Event::Terminated`], which is always the
-/// last event on the channel. A consumer that only needs the outcome can wait
-/// for it instead of draining until the channel disconnects.
+/// last event on the channel — unless the run's task panics, in which case the
+/// channel closes without one and the [`RunHandle`](crate::RunHandle) resolves to
+/// [`TerminationReason::Failed`]. A consumer that only needs the outcome can
+/// wait for it instead of draining until the channel disconnects.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Event {
@@ -140,9 +142,10 @@ pub enum Event {
     /// Emitted when the start policy refuses to continue a `.fd`/`.part` pair
     /// that exists but can no longer be resumed.
     ///
-    /// [`StartMode::Auto`](crate::StartMode::Auto) never emits it — it falls
-    /// back to a full re-download instead. The modes that refuse a mismatch
-    /// ([`StartMode::Resume`](crate::StartMode::Resume), and
+    /// [`StartMode::Auto`](crate::StartMode::Auto) only emits it for an
+    /// unanswered range probe, whose state may still be resumable; every other
+    /// mismatch falls back to a full re-download. The modes that refuse a
+    /// mismatch ([`StartMode::Resume`](crate::StartMode::Resume), and
     /// [`StartMode::Forced`](crate::StartMode::Forced) when a forced resume
     /// would be unsound) report it here so the caller can decide what to do.
     ResumeError(StateError),
@@ -156,7 +159,9 @@ pub enum Event {
     /// run in this one.
     AlreadyRunning(PathBuf),
     /// The claim's OS lock could not be acquired: its lock file under the system
-    /// temp directory could not be created, opened, or locked.
+    /// temp directory could not be created, opened, or locked, or the per-user
+    /// lock directory is not safe to use (on Unix: not a directory, or owned by
+    /// another user).
     ///
     /// Fatal for this run, because without the lock a second process could
     /// write the same pair. Distinct from [`Event::AlreadyRunning`], which says
@@ -218,7 +223,9 @@ pub enum Event {
     /// The run has ended. Sent exactly once, as the last event on the channel.
     ///
     /// Preceding `*Error` events carry the details of whatever went wrong; this
-    /// one only reports the outcome.
+    /// one only reports the outcome. If the run's task panics, no `Terminated`
+    /// is sent: the channel closes and the [`RunHandle`](crate::RunHandle)
+    /// resolves to [`TerminationReason::Failed`].
     Terminated(TerminationReason),
 }
 
@@ -237,7 +244,8 @@ pub enum TerminationReason {
     /// The run stopped on its own without completing the file — every worker
     /// gave up, for example because the connection kept failing. The `.part` and
     /// `.fd` files are left on disk, so the next resolve resumes from the
-    /// recorded progress.
+    /// recorded progress; a pair this run created and never wrote a byte to is an
+    /// exception and is removed.
     Incomplete,
     /// A fatal error ended the run: metadata could not be fetched, the output
     /// file could not be opened, the rename failed, and so on.

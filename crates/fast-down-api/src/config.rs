@@ -106,6 +106,8 @@ pub struct Config {
     /// - Only effective for [`WriteMethod::Std`]. Reduces the number of `write` syscalls
     ///   by batching small writes into larger ones via `BufWriter`.
     /// - Not used for [`WriteMethod::Mmap`], as the buffer is managed by the OS.
+    /// - Must be at least `1`; an unusable value fails the build with
+    ///   [`crate::Event::BuildPusherError`] instead of silently disabling buffering.
     #[config(default = 16 * 1024 * 1024)]
     pub write_buffer_size: usize,
 
@@ -116,6 +118,8 @@ pub struct Config {
     ///
     /// - Only effective for [`WriteMethod::Std`].
     /// - Not used for [`WriteMethod::Mmap`].
+    /// - Must be at least `1` and no smaller than `cache_low_watermark`; an
+    ///   unusable value fails the build instead of silently disabling eviction.
     #[config(default = 16 * 1024 * 1024)]
     pub cache_high_watermark: usize,
 
@@ -125,6 +129,7 @@ pub struct Config {
     ///
     /// - Only effective for [`WriteMethod::Std`].
     /// - Not used for [`WriteMethod::Mmap`].
+    /// - Must not exceed `cache_high_watermark`.
     #[config(default = 8 * 1024 * 1024)]
     pub cache_low_watermark: usize,
 
@@ -194,9 +199,11 @@ pub struct Config {
     /// byte 0 (a server without range support has no cursor to resume from). A
     /// source that keeps delivering the same prefix and failing would otherwise
     /// restart forever, and every delivered chunk keeps
-    /// [`Config::stall_timeout`] from firing. Once this many consecutive
-    /// restarts do not get past the furthest byte reached, the run is cancelled
-    /// and the download is reported as incomplete.
+    /// [`Config::stall_timeout`] from firing. Every attempt that ends without
+    /// getting past the furthest byte reached so far counts here — a failed
+    /// request, an irrecoverable stream error, or a stream that ends early — and
+    /// once this many pile up the run is cancelled and the download is reported
+    /// as incomplete.
     ///
     /// `0` disables the bound, leaving [`Config::stall_timeout`] as the only
     /// limit.
@@ -211,6 +218,8 @@ pub struct Config {
     /// stall: a distant CDN behind a proxy can need several seconds to hand
     /// shake while still streaming at full speed afterwards. Capping connects
     /// with the much shorter pull timeout would fail those requests outright.
+    ///
+    /// `ZERO` disables the bound.
     #[config(default = Duration::from_secs(10))]
     #[config(partial_attr(serde(with = "humantime_serde::option")))]
     #[config(partial_attr(serde(default)))]
@@ -252,6 +261,9 @@ pub struct Config {
 
     /// Number of metadata prefetch attempts, the first one included.
     /// Recommended: `10`. Not the retry count during the download itself.
+    ///
+    /// A prefetch always asks the server at least once, so `0` behaves like `1`
+    /// rather than skipping the request the download cannot start without.
     #[config(default = 10)]
     pub retry_times: usize,
 
@@ -267,11 +279,13 @@ pub struct Config {
     #[config(partial_attr(serde(default)))]
     pub prefetch_timeout: Duration,
 
-    /// Upper bound on one range-probe attempt. Recommended: `10s`
+    /// Upper bound on the range probe as a whole, retries included.
+    /// Recommended: `10s`
     ///
     /// The probe only decides whether the multi-chunk fast path may be used; it
-    /// is retried a few times and degrades to a single stream when it keeps
-    /// failing. `ZERO` disables the bound.
+    /// is retried a few times while this budget lasts and degrades to a single
+    /// stream when it keeps failing, so a hanging probe cannot multiply the wait
+    /// by [`Config::probe_attempts`]. `ZERO` disables the bound.
     #[config(default = Duration::from_secs(10))]
     #[config(partial_attr(serde(with = "humantime_serde::option")))]
     #[config(partial_attr(serde(default)))]
@@ -280,7 +294,9 @@ pub struct Config {
     /// Number of range-probe attempts, the first one included. Recommended: `3`
     ///
     /// `0` skips the probe, which keeps the download on the single-stream path
-    /// without asking the server whether it supports ranges.
+    /// without asking the server whether it supports ranges. Attempts stop early
+    /// once [`Config::probe_timeout`] is spent, so a hanging probe is not retried
+    /// forever within the attempt cap.
     #[config(default = 3)]
     pub probe_attempts: usize,
 
@@ -314,10 +330,13 @@ pub struct Config {
     #[config(partial_attr(serde(default)))]
     pub downloaded_chunk: Vec<ProgressEntry>,
 
-    /// Smoothing window for downloaded chunks in bytes. Recommended: `8 * 1024`
+    /// Smoothing window for already downloaded ranges in bytes. Recommended: `8 * 1024`
     ///
-    /// Filters out small gaps in `downloaded_chunk` that are smaller than
-    /// `chunk_window` to reduce the number of HTTP requests.
+    /// A recorded range shorter than `chunk_window` is treated as missing and
+    /// folded into the surrounding gap, so a resume re-downloads it in one piece
+    /// instead of trusting (and requesting around) every tiny leftover fragment.
+    /// Ranges at or above the window are kept as downloaded; gaps themselves are
+    /// never filtered by this value.
     #[config(default = 8 * 1024)]
     pub chunk_window: u64,
 
@@ -342,9 +361,13 @@ impl PartialConfig {
     /// Merge a freshly-written byte range into this partial config's progress.
     ///
     /// The range is folded into `downloaded_chunk` (created if absent), keeping
-    /// it normalized and de-duplicated. This is the in-memory counterpart of
-    /// [`Record::merge_config`](crate::Record::merge_config): callers use it to
-    /// record progress on the config they hand to [`State`](crate::State).
+    /// it normalized and de-duplicated.
+    ///
+    /// This only edits the value it is called on: [`State::build`](crate::State)
+    /// strips caller-supplied progress, so it cannot seed a download. Progress is
+    /// adopted from a `.fd` alone; use it to merge ranges into a config you keep
+    /// yourself, or [`Record::merge_progress`](crate::Record::merge_progress) for
+    /// a record.
     pub fn merge_progress(&mut self, progress: ProgressEntry) {
         self.downloaded_chunk
             .get_or_insert_default()

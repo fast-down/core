@@ -18,7 +18,12 @@ pub enum StartMode {
     /// anyway.
     Auto,
     /// Resume only: refuse (via [`Event::ResumeError`](crate::Event::ResumeError))
-    /// when the recorded state exists but no longer describes the remote.
+    /// when the recorded state exists but can no longer be trusted — it cannot
+    /// be read, the remote's size or identity changed, the server serves no
+    /// ranges, or the range probe did not answer.
+    ///
+    /// A missing `.part`, or one shorter than the recorded progress, has nothing
+    /// safe to continue and is downloaded whole instead.
     Resume,
     /// Ignore any recorded progress and download the whole file.
     Fresh,
@@ -138,7 +143,8 @@ impl StartPolicy {
 
     /// Resume this specific state, refusing (via
     /// [`Event::ResumeError`](crate::Event::ResumeError)) when it can no longer
-    /// be continued; only "nothing safe to continue" falls back.
+    /// be continued; only "nothing safe to continue" falls back: a missing
+    /// `.part`, or one shorter than the recorded progress.
     #[must_use]
     pub const fn resume() -> Self {
         Self {
@@ -181,5 +187,40 @@ impl StartPolicy {
             probe_unknown: Recovery::Fresh,
             identity_changed: IdentityRecovery::Force,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The presets are what the docs and README promise, so a change to one has
+    /// to be a change to them too.
+    #[test]
+    fn presets_match_their_documentation() {
+        let auto = StartPolicy::auto();
+        assert_eq!(
+            auto.probe_unknown,
+            Recovery::Fail,
+            "Auto refuses an unanswered probe"
+        );
+        assert_eq!(auto.truncated, Recovery::Fresh);
+
+        let resume = StartPolicy::resume();
+        assert_eq!(
+            resume.truncated,
+            Recovery::Fresh,
+            "nothing safe to continue"
+        );
+        assert_eq!(resume.probe_unknown, Recovery::Fail);
+        assert_eq!(resume.unreadable, Recovery::Fail);
+        assert_eq!(resume.identity_changed, IdentityRecovery::Fail);
+
+        let forced = StartPolicy::forced();
+        assert_eq!(forced.identity_changed, IdentityRecovery::Force);
+        assert_eq!(forced.probe_unknown, Recovery::Fresh);
+        assert_eq!(forced.truncated, Recovery::Fail);
+
+        assert!(!StartPolicy::fresh().use_recorded);
     }
 }
