@@ -40,7 +40,9 @@ pub enum StealOutcome {
     /// [`set_threads`](TaskQueue::set_threads) registers it again.
     NoWork,
     /// The caller was registered but `task` is not its registered task, or `id`
-    /// matches no registered worker. Nothing was changed.
+    /// matches no registered worker. The caller's registration and `*task` are
+    /// untouched and no work is handed out; dead registrations are still swept
+    /// first, because `steal` reaps them before it authenticates the caller.
     Unregistered,
 }
 
@@ -111,6 +113,11 @@ impl<H: Handle> TaskQueueInner<H> {
     /// The queue is the last owner of a registration's task, so dropping the
     /// entry would lose work a surviving worker could still do. Returns whether a
     /// live worker remains; after the retain every entry is live.
+    ///
+    /// A dead speculative twin shares its cursor with a live peer, so `take`
+    /// reclaims the cursor's whole remainder — including the part the peer would
+    /// otherwise have kept. Nothing is lost (the range joins `waiting` and the
+    /// peer re-steals it), but the peer's cursor is emptied underneath it.
     fn sweep_dead(&mut self) -> bool {
         let mut reclaimed = Vec::new();
         self.running.retain(|(task, _)| {
@@ -199,8 +206,8 @@ impl<H: Handle> TaskQueue<H> {
     ///   by [`Executor::execute`](crate::Executor::execute) from this queue), and
     ///   that entry must still be registered. `steal` authenticates the caller
     ///   solely through [`Handle::is_self`](crate::Handle::is_self), which it calls
-    ///   under the queue lock for every registered worker; see that method's
-    ///   contract for what such a predicate may do.
+    ///   under the queue lock for the registered entries, stopping at the first
+    ///   match; see that method's contract for what such a predicate may do.
     /// - **`task` must be the value the queue handed that worker.** It is the
     ///   [`ArmedTask`] moved into
     ///   [`Executor::execute`](crate::Executor::execute); the queue keeps a
@@ -211,14 +218,14 @@ impl<H: Handle> TaskQueue<H> {
     ///   [`Unregistered`](StealOutcome::Unregistered) and changes nothing.
     ///   Identity is what counts (`same_identity`): sharing the progress cursor
     ///   is not enough, because a speculative twin has its own registration.
-    /// - **`task` should be exhausted.** Every path that reports
-    ///   [`Refilled`](StealOutcome::Refilled) **overwrites `*task`**, dropping the
-    ///   `ArmedTask` the caller passed in — and with it the worker's identity
-    ///   (and, for a speculative sharer, its reference to the
-    ///   shared cursor). Whatever is still unclaimed in it is first taken and put
-    ///   back into the queue, so a caller that skips this precondition loses no
-    ///   work; it is still a misuse, because the range is handed out again while
-    ///   the caller may believe it owns it.
+    /// - **`task` should be exhausted.** Once the caller is authenticated,
+    ///   whatever is still unclaimed in its task is first taken and put back
+    ///   into the queue, whatever the outcome, so a caller that skips this
+    ///   precondition loses no work; it is still a misuse, because the range is
+    ///   handed out again while the caller may believe it owns it. A refill then
+    ///   **overwrites `*task`**, dropping the `ArmedTask` the caller passed in —
+    ///   and with it the worker's identity (and, for a speculative sharer, its
+    ///   reference to the shared cursor).
     ///
     /// A dead registration is swept before the caller is authenticated: its
     /// unclaimed range joins `waiting`, exactly as in
@@ -235,15 +242,17 @@ impl<H: Handle> TaskQueue<H> {
     /// - [`NoWork`](StealOutcome::NoWork): the worker was registered, but
     ///   nothing was stealable. It is *deregistered* as a side effect — finding
     ///   no work means it is leaving — and only
-    ///   [`set_threads`](TaskQueue::set_threads) registers it again. `*task` is
-    ///   left as the caller passed it.
+    ///   [`set_threads`](TaskQueue::set_threads) registers it again. `*task`
+    ///   holds whatever the reclaim above left in it: its previous value for an
+    ///   exhausted task, nothing for a caller that skipped the precondition.
     /// - [`Unregistered`](StealOutcome::Unregistered): `id` matches no
     ///   registered worker, or `task` is not that worker's registered task. E.g.
     ///   [`Handle::is_self`](crate::Handle::is_self) misidentifies its worker, a
     ///   previous `NoWork` already deregistered it, or the caller passed a peer's
-    ///   task. Nothing is changed: no queue state is touched, no worker is
-    ///   deregistered, no work is handed out, and `*task` keeps its previous
-    ///   value.
+    ///   task. Nothing about the caller changes: no worker is deregistered, no
+    ///   work is handed out, and `*task` keeps its previous value. The sweep
+    ///   above still ran, so dead registrations may have been dropped and their
+    ///   unclaimed ranges moved to `waiting`.
     pub fn steal(
         &self,
         id: &H::Id,
@@ -304,11 +313,14 @@ impl<H: Handle> TaskQueue<H> {
     /// # What it actually does
     ///
     /// - **`threads` is taken literally, clamped only to at least 1.**
-    ///   `set_threads(0, ..)` keeps one worker rather than pausing the pool.
-    ///   Growth is fed by splitting the fattest range, so the pool stops on its
-    ///   own once no range can be split under `min_chunk_size`; how many workers
-    ///   a machine can actually run is the executor's call, not this queue's.
-    ///   `min_chunk_size` is clamped to at least 1.
+    ///   `set_threads(0, ..)` keeps one worker rather than pausing the pool, and
+    ///   there is no upper bound: growth stops only when `waiting` is empty and
+    ///   the fattest range can no longer be split, so the ceiling is the work
+    ///   available, not a constant. With `min_chunk_size == 1` (or unset) that
+    ///   is one worker per remaining unit. [`Executor::execute`] is called under
+    ///   the queue's lock and has no way to refuse a spawn, so callers that take
+    ///   the count from untrusted input must bound it themselves.
+    ///   `min_chunk_size` is clamped to at least 1 as well.
     /// - It first sweeps dead workers out of `running` (`Task::is_alive`), taking
     ///   any unclaimed range they still held back into `waiting`, then
     ///   grows or shrinks toward the requested count.
@@ -1353,6 +1365,28 @@ mod tests {
         assert_eq!(t.get(), 0..0);
     }
 
+    /// `Unregistered` touches nothing belonging to the caller, but the liveness
+    /// sweep that opens `steal` still runs: a dead registration is reaped and its
+    /// unclaimed range moves to `waiting` before the caller is rejected. A caller
+    /// that reads the outcome as "the queue was not touched" would misjudge the
+    /// pool.
+    #[test]
+    fn steal_unregistered_still_reaps_a_dead_peer() {
+        let ex = SyncExecutor::new();
+        let q = TaskQueue::new([0..10, 100..200].into_iter());
+        q.set_threads(2, 1, Some(&ex)).unwrap();
+        // Worker 1 dies holding all of 100..200; worker 0 is still live.
+        ex.kill(1);
+
+        let mut t = ArmedTask::new(0..0);
+        assert_eq!(q.steal(&999, &mut t, 1, 1), StealOutcome::Unregistered);
+        assert_eq!(t.get(), 0..0, "the rejected caller's task is untouched");
+        let guard = q.inner.lock();
+        assert_eq!(guard.running.len(), 1, "the dead entry was still swept");
+        assert_eq!(guard.waiting.len(), 1, "its range came back");
+        assert_eq!(guard.waiting[0].get(), 100..200);
+    }
+
     #[test]
     fn steal_prefers_waiting_over_robbing_a_peer() {
         let ex = SyncExecutor::new();
@@ -2066,6 +2100,37 @@ mod tests {
         );
     }
 
+    /// A hard abort must not lose — or double-execute — a span the worker has
+    /// already claimed: the shrink reclaims what the cursor has not passed only,
+    /// so the claimed prefix stays with the worker and never reappears in
+    /// `waiting`.
+    #[test]
+    fn shrink_reclaims_only_the_unclaimed_part_of_a_worker() {
+        let ex = SyncExecutor::new();
+        let q = TaskQueue::new([0..10, 100..120].into_iter());
+        q.set_threads(2, 1, Some(&ex)).unwrap();
+
+        // Worker 1 has claimed 100..103 and has not published it yet.
+        let t1 = ex.take_value_of(1);
+        assert_eq!(t1.safe_add_start(100, 3).unwrap(), 100..103);
+        assert_eq!(t1.get(), 103..120);
+
+        // Shrinking to one worker aborts worker 1 and reclaims only what its
+        // cursor has not passed.
+        q.set_threads(1, 1, Some(&ex)).unwrap();
+        assert_eq!(ex.aborted(), [1]);
+        let guard = q.inner.lock();
+        assert_eq!(guard.running.len(), 1);
+        assert_eq!(guard.waiting.len(), 1);
+        assert_eq!(
+            guard.waiting[0].get(),
+            103..120,
+            "only the unclaimed tail may be reclaimed"
+        );
+        drop(guard);
+        assert_eq!(t1.get(), 103..120, "the worker keeps its claimed prefix");
+    }
+
     /// A worker that dies with work still unclaimed must not strand it: the next
     /// `steal` reaps the dead registration and hands its range to a survivor.
     ///
@@ -2153,6 +2218,24 @@ mod tests {
         let text = format!("{q:?}");
         assert!(text.contains("waiting: 1"), "pool sizes missing: {text}");
         assert!(text.contains("running: 0"), "pool sizes missing: {text}");
+    }
+
+    /// The `try_lock` fallback: formatting the queue while its lock is held
+    /// reports `<locked>` instead of blocking on a non-reentrant mutex. This is
+    /// the path a panic message or a log line takes when it formats the queue
+    /// from inside a queue operation.
+    #[test]
+    fn queue_debug_reports_a_held_lock() {
+        use std::format;
+        let q: TaskQueue<SyncHandle> = TaskQueue::new(core::iter::once(0..5));
+        let guard = q.inner.lock();
+        let text = format!("{q:?}");
+        drop(guard);
+        assert!(text.contains("<locked>"), "held lock not reported: {text}");
+        assert!(
+            !text.contains("waiting: 1"),
+            "a held lock must not print pool sizes: {text}"
+        );
     }
 
     /// Drives one full refill under whichever lock backend is compiled in. Under

@@ -37,7 +37,9 @@ use portable_atomic::AtomicU128;
 ///
 /// `Task` deliberately implements neither `PartialEq` nor `Eq`: equality had two
 /// meanings (same progress cursor, same worker identity) that callers kept
-/// confusing. Ask for one explicitly with `same_cursor` or `same_identity`.
+/// confusing. Neither question has a public predicate; compare [`get`](Task::get)
+/// snapshots if you need one, keeping in mind that another worker may advance
+/// the cursor between the two loads.
 #[derive(Clone)]
 pub struct Task {
     inner: Arc<TaskInner>,
@@ -112,6 +114,11 @@ impl ArmedTask {
     /// lifetime, so it can neither keep the worker alive nor stand in for the
     /// value the worker owns. This is what the queue registers for a running
     /// worker.
+    ///
+    /// It is a snapshot of the cursor at the moment it is taken: a
+    /// [`steal`](crate::TaskQueue::steal) refill replaces the worker's task, and
+    /// a handle taken before the refill keeps the old, usually exhausted, cursor.
+    /// Take a fresh one whenever you need to observe across a refill.
     #[must_use]
     pub fn handle(&self) -> Task {
         self.task.clone()
@@ -121,11 +128,13 @@ impl ArmedTask {
         &self.task
     }
     /// Rebinds this worker to `peer`'s progress cursor while keeping its own
-    /// identity and lifetime.
+    /// lifetime and a task identity of its own.
     ///
     /// Used by speculative sharing in `steal`: this worker's task aliases the
     /// victim's cursor without copying it, yet stays a *separate* registration
-    /// that the liveness sweep tracks on its own.
+    /// that the liveness sweep tracks on its own. The identity is rebuilt around
+    /// the peer's cursor, so a [`Task`] handle taken before the share keeps the
+    /// old cursor; the queue re-takes [`handle`](ArmedTask::handle) after it.
     pub(crate) fn share_state(&mut self, peer: &Task) {
         self.task = Task::with_alive(peer.inner.state.clone(), self.task.inner.alive.clone());
     }
