@@ -11,9 +11,14 @@ pub trait Merge {
     ///
     /// # Preconditions
     ///
-    /// The list must already be **sorted by `start` and non-overlapping**. This
-    /// holds automatically for lists built exclusively through this method; it is
-    /// checked by a `debug_assert` for hand-built lists.
+    /// Every entry must satisfy `start <= end`, the list must be **sorted by
+    /// `start`**, and no two entries may overlap: `w[0].end <= w[1].start` for
+    /// every adjacent pair. A list that is only sorted by `start` (say
+    /// `[5..3, 8..10]` or overlapping entries) satisfies a weaker reading of
+    /// "sorted and non-overlapping" but breaks `partition_point` below, which
+    /// then inserts at the wrong index and leaves overlapping entries behind.
+    /// This holds automatically for lists built exclusively through this method;
+    /// it is checked by a `debug_assert` for hand-built lists.
     fn merge_progress(&mut self, new: ProgressEntry);
 }
 
@@ -267,6 +272,37 @@ mod tests {
         let mut v = vec![0..10, 30..40];
         v.merge_progress(10..30);
         assert_eq!(v, vec![0..40]);
+    }
+
+    #[test]
+    fn merge_handles_u64_max_endpoint() {
+        #![allow(clippy::single_range_in_vec_init)]
+        // The top of the range must not overflow when ranges touch or absorb.
+        let mut v = vec![0..10];
+        v.merge_progress(10..u64::MAX);
+        assert_eq!(v, vec![0..u64::MAX]);
+        v.merge_progress(u64::MAX - 5..u64::MAX);
+        assert_eq!(v, vec![0..u64::MAX]);
+
+        let mut w = vec![u64::MAX - 10..u64::MAX];
+        w.merge_progress(u64::MAX - 20..u64::MAX - 10);
+        assert_eq!(w, vec![u64::MAX - 20..u64::MAX]);
+    }
+
+    #[test]
+    fn merge_nested_ranges_are_absorbed() {
+        #![allow(clippy::single_range_in_vec_init)]
+        // A range nested inside an existing entry is a no-op, a range spanning
+        // several entries absorbs them, and a range strictly inside a gap is
+        // inserted without splitting its neighbours.
+        let mut v = vec![0..100, 200..300];
+        v.merge_progress(10..20);
+        assert_eq!(v, vec![0..100, 200..300]);
+        v.merge_progress(90..210);
+        assert_eq!(v, vec![0..300]);
+        let mut w = vec![0..10, 20..30];
+        w.merge_progress(12..18);
+        assert_eq!(w, vec![0..10, 12..18, 20..30]);
     }
 
     #[test]
