@@ -29,10 +29,11 @@ use url::Url;
 ///
 /// Every response must carry the resource's own bytes. `Accept-Encoding:
 /// identity` is requested, but that only negotiates: a server may answer with a
-/// coding anyway, and the backend may decode it. A response whose
-/// `Content-Encoding` is not `identity` is therefore reported as
-/// [`HttpError::ContentEncoding`] instead of being streamed — the engine writes
-/// bytes at the offsets it asked for, which a coded body does not line up with.
+/// coding anyway. A response whose visible `Content-Encoding` is not `identity`
+/// is reported as [`HttpError::ContentEncoding`] instead of being streamed — the
+/// engine writes bytes at the offsets it asked for, which a coded body does not
+/// line up with. A backend that decodes the body also removes the header, so it
+/// cannot be detected here; it must not decode.
 pub struct HttpPuller<Client: HttpClient> {
     client: Client,
     url: Arc<Url>,

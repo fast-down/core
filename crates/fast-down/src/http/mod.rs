@@ -39,11 +39,12 @@ use url::Url;
 /// Implementations must return the response body **undecoded**: the downloader
 /// writes body bytes at the absolute offsets it asks for, so a body that went
 /// through a content coding is not the resource's bytes. Every request asks for
-/// `Accept-Encoding: identity`, but a server may ignore that and a backend may
-/// decode anyway, so [`HttpPuller`] and the prefetch check the response's
-/// `Content-Encoding` and report
-/// [`HttpError::ContentEncoding`]
-/// instead of streaming it.
+/// `Accept-Encoding: identity`, but a server may ignore that. A backend that
+/// decodes on its own — as `reqwest` does when its decompression features are
+/// enabled — also removes the `Content-Encoding` header, so this layer cannot
+/// see the decoding; an implementation must not decode. [`HttpPuller`] and the
+/// prefetch still check the header and report [`HttpError::ContentEncoding`]
+/// when the coding is visible.
 pub trait HttpClient: Clone + Send + Sync + Unpin + 'static {
     /// The request builder this client produces.
     type RequestBuilder: HttpRequestBuilder;
@@ -330,9 +331,11 @@ pub enum HttpError<Client: HttpClient> {
     /// The downloader writes body bytes at the absolute offsets named by the
     /// range it asked for, so a coded body cannot be used at all — its bytes
     /// are a representation, not the resource's bytes at those offsets.
-    /// `identity` is requested on every request, but a server may ignore it, and
-    /// the `reqwest` backend decodes a coded body regardless of what was asked
-    /// for when its decompression features are enabled.
+    /// `identity` is requested on every request, but a server may ignore it. A
+    /// backend that decodes on its own also removes the header, so this is only
+    /// reported by a backend that leaves the coding visible; the `reqwest`
+    /// client is built without its decompression features for exactly this
+    /// reason.
     #[error(
         "the response body is `{encoding}`-encoded, not the resource's bytes\n  response: {resp:?}"
     )]

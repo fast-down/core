@@ -140,11 +140,13 @@ pub fn build_client(
     // bytes at the offsets `Content-Range` names, and the engine writes those
     // offsets verbatim. This is an invariant rather than a default: a
     // caller-supplied `Accept-Encoding` is overwritten instead of honoured.
-    // `reqwest`'s decompression features are unified across the dependency
-    // graph, so another crate can switch them on and have the client negotiate
-    // a coding even when this one did not ask for it. That case is caught by the
-    // response checks in `HttpPuller` and the prefetch, which refuse a body whose
-    // `Content-Encoding` is not `identity`.
+    //
+    // The client is built without `reqwest`'s decompression features, and they
+    // must stay off. With one enabled, `reqwest` decodes a coded response and
+    // removes `Content-Encoding` (and `Content-Length`) from the headers, so the
+    // response checks below cannot see that the bytes were decoded. There is no
+    // per-client switch to refuse them, because those builder methods only exist
+    // when the feature is on.
     headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     let mut client = ClientBuilder::new()
         .default_headers(headers)
