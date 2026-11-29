@@ -94,6 +94,9 @@ impl CookieStore {
     }
 }
 
+/// `connect_timeout` bounds one TCP connect; [`Duration::ZERO`] leaves it
+/// unbounded.
+///
 /// # Errors
 /// Returns [`BuildClientError`] if the HTTP client cannot be built (invalid
 /// proxy URL, TLS backend failure, or other `reqwest::ClientBuilder` errors), or
@@ -142,8 +145,12 @@ pub fn build_client(
     let mut client = ClientBuilder::new()
         .default_headers(headers)
         .local_address(local_addr)
-        .connect_timeout(connect_timeout)
         .redirect(Policy::none());
+    // `ZERO` means "no bound", the same convention as `PrefetchOptions`.
+    // Passing it to reqwest would make every connect time out at once.
+    if !connect_timeout.is_zero() {
+        client = client.connect_timeout(connect_timeout);
+    }
     client = match proxy {
         Proxy::No => client.no_proxy(),
         Proxy::System => client,
@@ -399,6 +406,7 @@ impl Puller for FastDownPuller {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+    use crate::http::{HttpClient, HttpRequestBuilder};
 
     fn make_options(url: Url) -> FastDownPullerOptions<'static> {
         FastDownPullerOptions {
@@ -518,6 +526,65 @@ mod tests {
 
         needs_cookie.assert_async().await;
         sets_cookie.assert_async().await;
+    }
+
+    /// `ZERO` is the documented "no bound". Handing it to reqwest makes every
+    /// connect time out before it starts, so a client built that way must still
+    /// reach a local server.
+    #[tokio::test]
+    #[allow(clippy::significant_drop_tightening)]
+    async fn a_zero_connect_timeout_means_no_bound() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/zero")
+            .with_status(200)
+            .with_header("content-length", "1")
+            .with_body("x")
+            .create_async()
+            .await;
+        let client = build_client(
+            HeaderMap::new(),
+            Proxy::No,
+            false,
+            false,
+            &CookieStore::new(false),
+            None,
+            10,
+            Duration::ZERO,
+        )
+        .expect("ZERO is a valid timeout");
+        let resp = client
+            .get(Url::parse(&format!("{}/zero", server.url())).unwrap(), None)
+            .send()
+            .await
+            .expect("ZERO must not make the connect time out at once");
+        assert!(resp.status().is_success());
+        mock.assert_async().await;
+    }
+
+    /// The headers commonly carry `Authorization` / `Cookie`; both the options
+    /// and the built puller must keep them out of `Debug`.
+    #[test]
+    fn debug_output_redacts_request_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", HeaderValue::from_static("Bearer hunter2"));
+        let mut opts = make_options(Url::parse("http://example.com/a.bin").unwrap());
+        opts.headers = Arc::new(headers);
+
+        let options = format!("{opts:?}");
+        assert!(
+            !options.contains("hunter2"),
+            "options Debug leaked the header: {options}"
+        );
+        assert!(options.contains("<redacted>"));
+
+        let puller = FastDownPuller::new(opts).expect("new must succeed");
+        let puller = format!("{puller:?}");
+        assert!(
+            !puller.contains("hunter2"),
+            "puller Debug leaked the header: {puller}"
+        );
+        assert!(puller.contains("<redacted>"));
     }
 
     #[test]
