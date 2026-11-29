@@ -239,8 +239,41 @@ pub enum HttpError<Client: HttpClient> {
     #[error("irrecoverable pull error")]
     Irrecoverable,
     /// The response's file identity did not match the expected one.
-    #[error("body mismatch: expected file {0:?}, got different content\n  response: {1:?}")]
+    ///
+    /// The field is the identity the server just reported, which is *not* the
+    /// expected one: the download started from a different version.
+    #[error(
+        "body mismatch: the server answered with {0:?}, not the identity the download started from\n  response: {1:?}"
+    )]
     MismatchedBody(FileId, GetResponse<Client>),
+    /// The metadata response carried a `Content-Range`, so it described a slice
+    /// of the resource rather than the whole one.
+    ///
+    /// A metadata request asks for the whole resource. A response that names a
+    /// range anyway makes its `Content-Length` the length of that slice, which
+    /// would become the download's size and truncate it.
+    #[error(
+        "the metadata response carried a Content-Range ({range}) instead of the whole resource\n  response: {resp:?}"
+    )]
+    UnexpectedContentRange {
+        /// The `Content-Range` value the metadata response declared.
+        range: String,
+        /// The response that carried it.
+        resp: GetResponse<Client>,
+    },
+    /// The metadata response and the range probe disagree about the resource's
+    /// size, so one of them describes another version (or another resource).
+    #[error(
+        "the metadata response declares {metadata} bytes but the range probe reports {probe}\n  response: {resp:?}"
+    )]
+    SizeMismatch {
+        /// The size the metadata response's `Content-Length` declared.
+        metadata: u64,
+        /// The complete length the probe's `Content-Range` named.
+        probe: u64,
+        /// The metadata response.
+        resp: GetResponse<Client>,
+    },
     /// The server answered a ranged request with a body that does not start at
     /// the requested offset — typically a whole-file `200` reply to a `Range`
     /// request. Writing it where the caller asked for would corrupt the output.
@@ -295,6 +328,21 @@ impl<Client: HttpClient> std::fmt::Debug for HttpError<Client> {
             Self::MismatchedBody(id, r) => {
                 f.debug_tuple("MismatchedBody").field(id).field(r).finish()
             }
+            Self::UnexpectedContentRange { range, resp } => f
+                .debug_struct("UnexpectedContentRange")
+                .field("range", range)
+                .field("resp", resp)
+                .finish(),
+            Self::SizeMismatch {
+                metadata,
+                probe,
+                resp,
+            } => f
+                .debug_struct("SizeMismatch")
+                .field("metadata", metadata)
+                .field("probe", probe)
+                .field("resp", resp)
+                .finish(),
             Self::RangeIgnored { start, resp } => f
                 .debug_struct("RangeIgnored")
                 .field("start", start)
@@ -520,6 +568,45 @@ mod tests {
             resp: MockResponse::new(),
         };
         assert!(format!("{over_delivery:?}").contains("OverDelivery"));
+
+        let content_encoding = HttpError::<MockClient>::ContentEncoding {
+            encoding: "gzip".to_string(),
+            resp: MockResponse::new(),
+        };
+        assert!(format!("{content_encoding:?}").contains("ContentEncoding"));
+
+        let unexpected_range = HttpError::<MockClient>::UnexpectedContentRange {
+            range: "bytes 0-9/10".to_string(),
+            resp: MockResponse::new(),
+        };
+        assert!(format!("{unexpected_range:?}").contains("UnexpectedContentRange"));
+
+        let size_mismatch = HttpError::<MockClient>::SizeMismatch {
+            metadata: 10,
+            probe: 20,
+            resp: MockResponse::new(),
+        };
+        assert!(format!("{size_mismatch:?}").contains("SizeMismatch"));
+    }
+
+    /// The `MismatchedBody` field is the identity the server just reported, so
+    /// Display must not call it the expected file — that is what made a changed
+    /// resource read as if the download itself had asked for the new identity.
+    #[test]
+    fn mismatched_body_display_names_the_received_identity() {
+        let error = HttpError::<MockClient>::MismatchedBody(
+            FileId::new(Some("server-etag"), None),
+            MockResponse::new(),
+        );
+        let shown = error.to_string();
+        assert!(
+            shown.contains("server answered with"),
+            "Display must label the carried identity as the received one: {shown}"
+        );
+        assert!(
+            !shown.contains("expected file"),
+            "the received identity is not the expected one: {shown}"
+        );
     }
 
     #[test]
@@ -566,6 +653,23 @@ mod tests {
             }
             .is_irrecoverable(),
             "an over-delivering server may answer the retry with the right span"
+        );
+        assert!(
+            !HttpError::<MockClient>::UnexpectedContentRange {
+                range: "bytes 0-9/10".to_string(),
+                resp: MockResponse::new()
+            }
+            .is_irrecoverable(),
+            "the metadata request may get a whole-resource answer on the retry"
+        );
+        assert!(
+            !HttpError::<MockClient>::SizeMismatch {
+                metadata: 10,
+                probe: 20,
+                resp: MockResponse::new()
+            }
+            .is_irrecoverable(),
+            "the two responses may agree once the resource settles"
         );
     }
 }
