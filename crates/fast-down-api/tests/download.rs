@@ -473,6 +473,47 @@ async fn fresh_start_reuses_the_fd_whose_part_is_missing() {
     assert_eq!(std::fs::read(&final_path).unwrap(), payload);
 }
 
+/// A lone `.part` (a run interrupted before its first `.fd` write) still names
+/// the pair it was writing. The next resolve must find that stem and reuse it:
+/// no progress is recorded, so the run starts over there instead of claiming yet
+/// another stem and orphaning the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lone_part_is_found_and_reused_as_a_fresh_start() {
+    let payload: Vec<u8> = (0..FILE_SIZE).map(|i| (i % 219) as u8).collect();
+    let (_server, url) = start_server(payload.clone(), "v1", true).await;
+    let dir = temp_dir("lone_part");
+    let (final_path, _info) = probe(&url, &dir).await;
+    let fd = final_path.with_added_extension("fd");
+    let part = fd.with_extension("part");
+    tokio::fs::write(&part, b"unrecorded bytes").await.unwrap();
+
+    let (tx, rx) = create_channel();
+    let ctx = Ctx::new();
+    let ready = State::new(Url::parse(&url).unwrap(), make_config(&dir))
+        .build(&tx)
+        .await
+        .expect("build");
+    assert!(
+        matches!(&ready.outcome, ResumeOutcome::Fresh),
+        "bytes without recorded progress are not resumable, got {:?}",
+        ready.outcome
+    );
+    assert_eq!(
+        ready.fd_path.as_deref(),
+        Some(fd.as_path()),
+        "the lone `.part` names the pair to reuse"
+    );
+
+    let drain = tokio::spawn(run_to_end(rx));
+    let _handle = ready.start(StartMode::Auto, tx, &ctx);
+    assert_eq!(drain.await.unwrap(), TerminationReason::Completed);
+    assert_eq!(std::fs::read(&final_path).unwrap(), payload);
+    assert!(
+        !fd.exists() && !part.exists(),
+        "the reused pair is consumed, not left behind"
+    );
+}
+
 /// A source that sends headers and then never delivers a body must end the run
 /// with [`Event::Stalled`] instead of retrying forever. Since it never records a
 /// byte, it must not leave a 0% "resumable" pair behind either.

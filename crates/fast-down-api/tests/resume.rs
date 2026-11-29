@@ -2050,12 +2050,13 @@ async fn test_resume_disabled_ignores_valid_state() {
     assert_eq!(got, original_bytes(), "content mismatch");
 }
 
-/// In the non-overwrite branch, a stray `.part` without a matching `.fd` makes
-/// `open_create_new` fail with `AlreadyExists`, so `iter_stem` advances to the
-/// next stem variant and the download completes there — the stray file is left
-/// untouched and the final content is still correct.
+/// A stray `.part` without a matching `.fd` names the scratch pair an
+/// interrupted run left behind. `build` finds that stem and reuses it: the file
+/// holds no recorded progress, so the run starts over there instead of advancing
+/// `iter_stem` and orphaning the stray (which would accumulate `out (1)`, `out
+/// (2)`, … on every later run).
 #[tokio::test]
-async fn test_non_overwrite_stray_part_advances_iter_stem() {
+async fn test_non_overwrite_stray_part_is_reused_not_orphaned() {
     let dir = temp_dir("stray_part");
     let (_server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
 
@@ -2077,22 +2078,25 @@ async fn test_non_overwrite_stray_part_advances_iter_stem() {
         !events
             .iter()
             .any(|e| matches!(e, Event::BuildPusherError(_))),
-        "AlreadyExists must advance iter_stem, not error out"
+        "the stray .part must be reused, not treated as a build failure"
     );
     assert!(
         !events.iter().any(|e| matches!(e, Event::Resumed { .. })),
-        "a stray .part without .fd cannot be resumed"
+        "a stray .part without .fd has no progress to resume"
     );
     assert!(
         events.iter().any(|e| matches!(e, Event::Renamed(_))),
-        "download() must complete on the next stem variant"
+        "download() must complete on the reused stem"
     );
     let got = tokio::fs::read(&final_path).await.expect("read final file");
     assert_eq!(got, original_bytes(), "content mismatch");
-    let stray_bytes = tokio::fs::read(&stray).await.expect("read stray .part");
-    assert_eq!(
-        stray_bytes, b"stray",
-        "the stray .part must be left untouched"
+    assert!(
+        !stray.exists(),
+        "the reused .part is renamed into place, not left behind"
+    );
+    assert!(
+        !dir.join("out (1).bin.part").exists(),
+        "the run must not advance to another stem"
     );
 }
 
