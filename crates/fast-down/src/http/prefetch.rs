@@ -252,11 +252,10 @@ enum ProbeAnswer {
 /// single stream stays a valid outcome. A probe that *fails* — an error, or a
 /// request that outlives the caller's `probe_timeout` — is not that answer, so the
 /// failure is never folded into the "no ranges" result: the cheap probe is
-/// retried up to `options.probe_attempts` times, mirroring the retries the whole
-/// prefetch already gets a layer up, and only a probe that keeps failing for
-/// every attempt reports [`ProbeAnswer::Unknown`] instead: the caller learns the
-/// probe never answered, so it can refuse to replace state that may still be
-/// resumable.
+/// retried up to `options.probe_attempts` times as long as the probe's single
+/// time budget allows, and only a probe that never answers reports
+/// [`ProbeAnswer::Unknown`] instead: the caller learns the probe never answered,
+/// so it can refuse to replace state that may still be resumable.
 ///
 /// The parsed value is returned rather than a bare `true` because the probe's
 /// `Content-Range` is also where a chunked metadata response's size comes from.
@@ -271,23 +270,45 @@ async fn is_support_range<Client: HttpClient>(
     url: Url,
     options: PrefetchOptions,
 ) -> ProbeAnswer {
+    // `probe_attempts == 0`: the caller opted out of the probe entirely. That is
+    // a configuration choice, not an unanswered probe, so it must not become
+    // `Unknown` (which would stop every plan that has state to protect).
+    if options.probe_attempts == 0 {
+        return ProbeAnswer::Unsupported;
+    }
+    // One budget for every attempt, not one per attempt: retries exist to
+    // recover from a fast failure (a reset, a momentary 5xx), while a probe that
+    // hangs has already spent the time a retry could have saved. `ZERO` disables
+    // the bound entirely.
+    let deadline = (!options.probe_timeout.is_zero())
+        .then(|| tokio::time::Instant::now() + options.probe_timeout);
     let mut attempt = 0;
-    while attempt < options.probe_attempts {
+    loop {
         attempt += 1;
-        // The request and the wait for an answer share one budget: a server that
-        // accepts the connection and then stays silent has to end the attempt
-        // rather than pin the whole `prefetch` to a dead socket. `ZERO` disables
-        // the bound.
         let request = client.get(url.clone(), Some(0..1)).send();
-        let probe = if options.probe_timeout.is_zero() {
-            Ok(request.await)
-        } else {
-            tokio::time::timeout(options.probe_timeout, request).await
+        let answer = match deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return ProbeAnswer::Unknown;
+                }
+                tokio::time::timeout(remaining, request).await
+            }
+            None => Ok(request.await),
         };
-        match probe {
-            Ok(Ok(resp)) => {
-                return zero_range_answer(resp.headers())
-                    .map_or(ProbeAnswer::Unsupported, ProbeAnswer::Supported);
+        match answer {
+            Ok(Ok(mut resp)) => {
+                let range = zero_range_answer(resp.headers());
+                if range.is_some() {
+                    // Read the one-byte body before dropping the response: an
+                    // unread body keeps its connection out of the client's pool,
+                    // so the probe would cost the download a fresh connection for
+                    // nothing. Only the ranged answer is drained — a `200` here
+                    // is the whole resource, and reading it just to discard it
+                    // would download the file twice.
+                    discard_body(&mut resp, deadline).await;
+                }
+                return range.map_or(ProbeAnswer::Unsupported, ProbeAnswer::Supported);
             }
             // Retries exhausted: the caller keeps the download alive as a
             // single stream instead of failing on an advisory probe, but the plan
@@ -295,13 +316,35 @@ async fn is_support_range<Client: HttpClient>(
             Ok(Err(_)) | Err(_) if attempt >= options.probe_attempts => {
                 return ProbeAnswer::Unknown;
             }
-            Ok(Err(_)) | Err(_) => tokio::time::sleep(options.probe_gap).await,
+            Ok(Err(_)) | Err(_) => match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        return ProbeAnswer::Unknown;
+                    }
+                    tokio::time::sleep(options.probe_gap.min(remaining)).await;
+                }
+                None => tokio::time::sleep(options.probe_gap).await,
+            },
         }
     }
-    // `probe_attempts == 0`: the caller opted out of the probe entirely. That is
-    // a configuration choice, not an unanswered probe, so it must not become
-    // `Unknown` (which would stop every plan that has state to protect).
-    ProbeAnswer::Unsupported
+}
+
+/// Drain a probe response body so its connection can be reused.
+///
+/// The probe asks for one byte, so the body is tiny; draining it is the
+/// difference between returning the connection to the pool and opening a new
+/// one for the download. The drain shares the probe's remaining budget, so a
+/// server that answers with an endless body cannot extend the prefetch.
+async fn discard_body<R: HttpResponse>(resp: &mut R, deadline: Option<tokio::time::Instant>) {
+    let drain = async { while let Ok(Some(_)) = resp.chunk().await {} };
+    match deadline {
+        Some(deadline) => {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let _ = tokio::time::timeout(remaining, drain).await;
+        }
+        None => drain.await,
+    }
 }
 
 /// The `bytes 0-0/<size>` value a probe response carries, if any.
