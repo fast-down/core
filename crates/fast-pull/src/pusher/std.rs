@@ -21,7 +21,14 @@ use tokio::io::SeekFrom;
 /// `flush` itself performs no copying — it only issues `fsync` when requested.
 pub struct StdFilePusher {
     file: File,
-    p: u64,
+    /// Current OS file cursor, or `None` when it is unknown and the next write
+    /// must seek. This is deliberately not a `u64::MAX` sentinel: on a 32-bit
+    /// target the offset arithmetic below would truncate it.
+    p: Option<u64>,
+    /// Size the file was set to at construction (`0` means "not pre-sized").
+    /// A push past a non-zero size is refused instead of silently growing the
+    /// file.
+    size: u64,
     sync_all: bool,
     listener: Option<ProgressListener>,
 }
@@ -30,19 +37,40 @@ impl std::fmt::Debug for StdFilePusher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StdFilePusher")
             .field("p", &self.p)
+            .field("size", &self.size)
             .field("sync_all", &self.sync_all)
             .finish_non_exhaustive()
     }
 }
 
 impl StdFilePusher {
+    /// Create a pusher over `file`, sizing it to exactly `size` bytes.
+    ///
+    /// The file is **truncated or extended** to `size` (`fs::set_len`), so an
+    /// existing file keeps its first `size` bytes and loses everything past it;
+    /// `size == 0` empties the file.
+    ///
+    /// `size == 0` also means "not pre-sized": the file then grows as chunks
+    /// land and [`push`](Pusher::push) does not bound the range. With a non-zero
+    /// `size`, that size is a hard bound and a push past it is refused (as
+    /// [`MmapFilePusher`](crate::MmapFilePusher) refuses one), instead of
+    /// silently growing the file.
+    ///
+    /// Pre-allocating the file (zero-filling it, as the fallback of a fast
+    /// allocator does) leaves the OS file cursor at the end of the file, and so
+    /// does `SetEndOfFile` on Windows. The cursor is therefore not trusted: `p`
+    /// starts unknown, so the first write seeks to its own offset instead of
+    /// appending after a pre-allocated size.
+    ///
     /// # Errors
     /// Returns an error if `fs::set_len` fails.
     pub async fn new(file: tokio::fs::File, size: u64, sync_all: bool) -> std::io::Result<Self> {
         file.set_len(size).await?;
+        let file = file.into_std().await;
         Ok(Self {
-            file: file.into_std().await,
-            p: 0,
+            file,
+            p: None,
+            size,
             sync_all,
             listener: None,
         })
@@ -51,13 +79,14 @@ impl StdFilePusher {
     /// # Errors
     /// Returns an error if `Seek`, `Write`, or `WriteZero` occurs.
     fn write_at(&mut self, start: u64, mut bytes: &[u8]) -> std::io::Result<()> {
-        if self.p != start {
+        if self.p != Some(start) {
             if let Err(e) = self.file.seek(SeekFrom::Start(start)) {
-                self.p = u64::MAX;
+                self.p = None;
                 return Err(e);
             }
-            self.p = start;
+            self.p = Some(start);
         }
+        let mut pos = start;
         while !bytes.is_empty() {
             match self.file.write(bytes) {
                 Ok(0) => {
@@ -67,10 +96,13 @@ impl StdFilePusher {
                     ));
                 }
                 Ok(n) => {
-                    let old = self.p;
-                    self.p += n as u64;
+                    let old = pos;
+                    pos += n as u64;
+                    // Track every partial write so `push` can derive how much
+                    // of the caller's chunk reached the file.
+                    self.p = Some(pos);
                     if let Some(l) = &mut self.listener {
-                        l(old..self.p);
+                        l(old..pos);
                     }
                     bytes = &bytes[n..];
                 }
@@ -94,17 +126,39 @@ impl Pusher for StdFilePusher {
             return Ok(());
         }
         let start = range.start;
+        // Mirror `MmapFilePusher`: a range past a known size or whose length
+        // disagrees with the payload is a caller contract violation. The engine
+        // retries a returned error, so this branch must stay unreachable for
+        // ranges derived from the file size. A size of 0 means "not pre-sized",
+        // in which case the file grows as chunks land and is not bounded here.
+        let len = range.end.saturating_sub(start);
+        // One predicate, one failure: the range must be ordered, inside the
+        // declared size, and exactly as long as the payload. `usize -> u64`
+        // cannot fail, so `is_ok_and` only asks whether the payload covers the
+        // claimed range.
+        let valid = range.end >= start
+            && (self.size == 0 || range.end <= self.size)
+            && u64::try_from(bytes.len()).is_ok_and(|n| n == len);
+        if !valid {
+            return Err((
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "push range does not fit the file",
+                ),
+                bytes,
+            ));
+        }
         if let Err(e) = self.write_at(start, &bytes) {
-            #[allow(clippy::cast_possible_truncation)]
-            let written_len = if self.p >= start
-                && let offset = (self.p - start) as usize
-                && offset <= bytes.len()
-            {
-                offset
-            } else {
-                0
+            let written_len = match self.p {
+                // Compare in `u64` and only then narrow: `(p - start) as usize`
+                // would truncate on a 32-bit target before the bounds check.
+                Some(p) if p >= start => usize::try_from(p - start)
+                    .ok()
+                    .filter(|&offset| offset <= bytes.len())
+                    .unwrap_or(0),
+                _ => 0,
             };
-            self.p = u64::MAX;
+            self.p = None;
             let remaining_bytes = if written_len < bytes.len() {
                 bytes.slice(written_len..)
             } else {
@@ -129,7 +183,10 @@ mod tests {
     use super::*;
     use crate::ProgressEntry;
     use std::sync::{Arc, Mutex};
-    use std::{io::Read, vec::Vec};
+    use std::{
+        io::{Read, Seek},
+        vec::Vec,
+    };
     use tempfile::NamedTempFile;
 
     #[tokio::test]
@@ -205,5 +262,75 @@ mod tests {
             .unwrap();
         pusher.push(&(2..5), b"234"[..].into()).unwrap();
         pusher.flush().unwrap();
+    }
+
+    /// The regression the `seek(0)` in `new` exists for: a pre-allocated file
+    /// (zero-filled by the allocator's fallback, which uses the same handle)
+    /// leaves the OS cursor at `size`. Without the reset, the first chunk, whose
+    /// range starts at 0, would be appended and the file would become `2 * size`
+    /// bytes with a zero prefix.
+    #[tokio::test]
+    async fn test_new_resets_cursor_left_at_end_by_preallocation() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let path = temp_file.path().to_path_buf();
+        let data: Vec<u8> = (0..16).collect();
+        let mut std_file = temp_file.reopen().unwrap();
+        // Model the zero-fill fallback: size the file and leave the cursor there.
+        std_file.set_len(16).unwrap();
+        std_file.seek(SeekFrom::End(0)).unwrap();
+
+        let mut pusher = StdFilePusher::new(tokio::fs::File::from(std_file), 16, false)
+            .await
+            .unwrap();
+        // A single chunk for the whole file: `p == 0` and `start == 0`, so
+        // without the seek in `new` no seek happens before this write.
+        pusher.push(&(0..16), Bytes::from(data.clone())).unwrap();
+        pusher.flush().unwrap();
+
+        let mut content = Vec::new();
+        File::open(&path)
+            .unwrap()
+            .read_to_end(&mut content)
+            .unwrap();
+        assert_eq!(content.len(), 16, "the file must not have been appended to");
+        assert_eq!(content, data, "the chunk must land at offset 0");
+    }
+
+    #[tokio::test]
+    async fn test_zero_size_lets_the_file_grow() {
+        // `size == 0` is the documented "not pre-sized" mode: the file grows as
+        // chunks land, so a range is not a bound there.
+        let temp_file = NamedTempFile::new().unwrap();
+        let path = temp_file.path().to_path_buf();
+        let mut pusher = StdFilePusher::new(temp_file.reopen().unwrap().into(), 0, false)
+            .await
+            .unwrap();
+        pusher.push(&(0..3), Bytes::from_static(b"abc")).unwrap();
+        pusher.push(&(10..13), Bytes::from_static(b"xyz")).unwrap();
+        pusher.flush().unwrap();
+        let content = std::fs::read(&path).unwrap();
+        assert_eq!(content.len(), 13, "the file must grow to the written end");
+        assert_eq!(&content[..3], b"abc");
+        assert_eq!(&content[10..], b"xyz");
+    }
+
+    #[tokio::test]
+    async fn test_push_rejects_a_range_outside_the_file() {
+        // The std pusher must not silently grow the file when a range does not
+        // fit a known size, matching `MmapFilePusher`'s refusal instead of
+        // writing past the configured size.
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut pusher = StdFilePusher::new(temp_file.reopen().unwrap().into(), 10, false)
+            .await
+            .unwrap();
+        let (err, unwritten) = pusher
+            .push(&(8..13), Bytes::from_static(b"abcde"))
+            .expect_err("a range past the file size must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(&unwritten[..], b"abcde");
+        // A range whose length disagrees with the payload is refused too.
+        assert!(pusher.push(&(0..2), Bytes::from_static(b"abc")).is_err());
+        // The rejected writes did not touch the file.
+        assert_eq!(temp_file.as_file().metadata().unwrap().len(), 10);
     }
 }

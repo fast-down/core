@@ -7,9 +7,10 @@ use memmap2::MmapMut;
 /// File pusher using memory-mapped I/O for zero-copy writes.
 ///
 /// Delegates writes to the OS via `MmapMut`. The file size is fixed at
-/// construction time via `file.set_len(size)`. On [`flush`](Pusher::flush),
-/// if `sync_all` is true an `fsync` is performed; otherwise an async flush
-/// is issued.
+/// construction time via `file.set_len(size)`, which also **truncates or
+/// extends** an existing file, so stale bytes past `size` do not survive.
+/// On [`flush`](Pusher::flush), if `sync_all` is true an `fsync` is performed;
+/// otherwise the flush is a no-op and writeback is left to the OS.
 pub struct MmapFilePusher {
     mmap: MmapMut,
     sync_all: bool,
@@ -61,17 +62,18 @@ impl Pusher for MmapFilePusher {
         if bytes.is_empty() {
             return Ok(());
         }
-        let in_bounds = usize::try_from(range.start)
+        // Convert once, then let `get_mut` answer the bounds question: a range
+        // past `usize` (a 32-bit target), reversed, or past the mapping is all
+        // `None`. The payload length is the one check left.
+        let slice = usize::try_from(range.start)
             .ok()
             .zip(usize::try_from(range.end).ok())
-            .is_some_and(|(start, end)| {
-                start <= end && end <= self.mmap.len() && end - start == bytes.len()
-            });
-        if !in_bounds {
-            // Indexing the mapping would panic. A caller-supplied range is a
-            // contract violation, not a transient write failure: the engine
-            // retries a returned error, so this branch must stay unreachable for
-            // ranges derived from the mapped size.
+            .and_then(|(start, end)| self.mmap.get_mut(start..end))
+            .filter(|slice| slice.len() == bytes.len());
+        let Some(slice) = slice else {
+            // A caller-supplied range is a contract violation, not a transient
+            // write failure: the engine retries a returned error, so this branch
+            // must stay unreachable for ranges derived from the mapped size.
             return Err((
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -79,10 +81,8 @@ impl Pusher for MmapFilePusher {
                 ),
                 bytes,
             ));
-        }
-        #[allow(clippy::cast_possible_truncation)]
-        let (start, end) = (range.start as usize, range.end as usize);
-        self.mmap[start..end].copy_from_slice(&bytes);
+        };
+        slice.copy_from_slice(&bytes);
         if let Some(l) = &mut self.listener {
             l(range.clone());
         }
