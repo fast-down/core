@@ -47,8 +47,26 @@ impl Puller for MockPuller {
         range: Option<&ProgressEntry>,
     ) -> impl Future<Output = PullResult<impl PullStream<Self::Error>, Self::Error>> {
         let data = match range {
-            #[allow(clippy::cast_possible_truncation)]
-            Some(r) => &self.0[r.start as usize..r.end as usize],
+            Some(r) => {
+                // A `PanicGuard` would turn a bare slice panic into a session
+                // abort, hiding which range was wrong. Report it with the range
+                // and the source length instead.
+                let start = usize::try_from(r.start)
+                    .unwrap_or_else(|_| panic!("MockPuller range {r:?} does not fit in usize"));
+                let end = usize::try_from(r.end)
+                    .unwrap_or_else(|_| panic!("MockPuller range {r:?} does not fit in usize"));
+                assert!(
+                    start <= end,
+                    "MockPuller range {r:?} is reversed (source is {} bytes)",
+                    self.0.len()
+                );
+                self.0.get(start..end).unwrap_or_else(|| {
+                    panic!(
+                        "MockPuller range {r:?} is out of bounds for a {} byte source",
+                        self.0.len()
+                    )
+                })
+            }
             None => &self.0,
         };
         std::future::ready(Ok(stream::iter(
@@ -115,5 +133,24 @@ mod tests {
         for window in data.windows(8) {
             assert!(seen.insert(window), "window {window:?} occurs twice");
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds for a 10 byte source")]
+    fn mock_puller_out_of_bounds_range_names_the_range_and_source() {
+        // A bare slice panic is swallowed and re-reported as an aborted session
+        // by `PanicGuard`, so the message must say what went wrong.
+        let data = build_mock_data(10);
+        let mut puller = MockPuller::new(&data);
+        drop(puller.pull(Some(&(5..20))));
+    }
+
+    #[test]
+    #[should_panic(expected = "is reversed")]
+    fn mock_puller_reversed_range_panics_with_a_message() {
+        let data = build_mock_data(10);
+        let mut puller = MockPuller::new(&data);
+        let range = ProgressEntry { start: 8, end: 3 };
+        drop(puller.pull(Some(&range)));
     }
 }
