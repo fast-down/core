@@ -9,7 +9,6 @@ use std::net::IpAddr;
 
 /// # Errors
 /// Returns an error when network interface information cannot be read
-#[cfg(not(target_family = "wasm"))]
 pub fn get_available_local_ips() -> std::io::Result<Vec<InterfaceInfo>> {
     use getifaddrs::{InterfaceFlags, getifaddrs};
 
@@ -32,20 +31,10 @@ pub fn get_available_local_ips() -> std::io::Result<Vec<InterfaceInfo>> {
     Ok(ips)
 }
 
-/// Network interface info is unavailable on wasm, so this always returns `Ok(Vec::new())`
-///
-/// # Errors
-/// Never returns Err
-#[cfg(target_family = "wasm")]
-pub const fn get_available_local_ips() -> std::io::Result<Vec<InterfaceInfo>> {
-    Ok(Vec::new())
-}
-
 /// Whether `name` looks like a virtual interface rather than a physical one.
 ///
 /// `lo` is matched exactly: as a substring it would also hide real adapters
 /// such as Linux `wlo1` or Windows `Local Area Connection`.
-#[cfg(not(target_family = "wasm"))]
 fn is_virtual_name(name: &str) -> bool {
     const VIRTUAL_KEYWORDS: &[&str] = &[
         // Docker and its bridges
@@ -72,7 +61,6 @@ fn is_virtual_name(name: &str) -> bool {
     name == "lo" || VIRTUAL_KEYWORDS.iter().any(|k| name.contains(k))
 }
 
-#[cfg(not(target_family = "wasm"))]
 const fn is_link_local(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_link_local(),

@@ -10,4 +10,5 @@
 #[cfg(not(target_family = "wasm"))]
 pub mod fast_puller;
 #[cfg(feature = "getifaddrs")]
+#[cfg(not(target_family = "wasm"))]
 pub mod getifaddrs;
