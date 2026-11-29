@@ -32,9 +32,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (tx, rx) = create_channel();
     let ctx = Ctx::new();
     let ready = State::new(url.clone(), config.clone()).build(&tx).await?;
-    // A fresh, unpinned build never decides the `.fd` location: `fd_path` is only
-    // set when the caller pins one. The default is `<final>.fd`, which is
-    // predictable here because `save_dir` and `filename` are fixed above.
+    // A fresh download into an emptied directory finds no pair, so `build` leaves
+    // `fd_path` unset and the default `<final>.fd` is predictable here (`save_dir`
+    // and `filename` are fixed above). A build that does find a `.fd` or a lone
+    // `.part` returns that location, which is always the one to use.
     let mut fd_name = ready.final_path.clone().into_os_string();
     fd_name.push(".fd");
     let fd_path = std::path::PathBuf::from(fd_name);
@@ -44,17 +45,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Drain events; cancel once enough has landed. `start` already runs the
     // download in the background, so this is the foreground work.
     while let Ok(ev) = rx.recv().await {
-        if let Event::Progress(pr) = ev
-            && pr.push.percent > 30.0
-        {
-            handle.abort();
-            cancelled = true;
-            break;
+        match ev {
+            Event::Progress(pr) if pr.push.percent > 30.0 => {
+                handle.abort();
+                cancelled = true;
+                break;
+            }
+            // A fast link can finish before the first progress frame crosses 30%:
+            // the `.fd` is gone and the `.part` has been renamed, so there is
+            // nothing left to resume. Say so instead of downloading the file
+            // again in the "resume" step below.
+            Event::Terminated(_) => break,
+            _ => {}
         }
     }
     // Let the run finish unwinding after cancellation.
-    handle.await;
+    let reason = handle.await;
     println!("interrupted at 30%: {cancelled}");
+    if !cancelled {
+        println!("the download already ended ({reason:?}); nothing was left to resume");
+        return Ok(());
+    }
 
     // 2. Inspect the persisted state without touching the network. `Record::load`
     //    decodes the `.fd`; `Record` is the file's in-memory form.
