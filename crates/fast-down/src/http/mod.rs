@@ -101,8 +101,10 @@ pub type GetHeaderError<Client> = <GetHeader<Client> as HttpHeaders>::GetHeaderE
 /// The downloader and the prefetch probe ask different questions about the same
 /// header, so they share this one parser: the downloader needs the body's first
 /// byte, the probe needs to know whether the answer is the `bytes 0-0/<size>` it
-/// asked for. One parser keeps the two answers consistent, so any value the
-/// downloader reads an offset from also counts as range support.
+/// asked for. One parser keeps both answers consistent with each other, but they
+/// are deliberately not the same answer: the downloader accepts a body starting
+/// at any offset, while the probe recognizes only the one-byte `0-0` shape it
+/// itself asked for.
 ///
 /// The range unit is matched case-insensitively and whitespace is tolerated
 /// around both the unit and the byte offsets, because servers in the wild send
@@ -459,35 +461,40 @@ mod tests {
         assert_eq!(ContentRange::parse("bytes 😀"), None);
     }
 
-    /// Both call sites read the same header for the same server, so for every
-    /// value they must agree on whether a `bytes 0-0` probe was answered: the
-    /// probe is true exactly when the downloader sees an offset of 0.
+    /// Both call sites read the same header through the same parser, so they
+    /// must agree about the offset it names. They do **not** agree about range
+    /// support, and that difference is deliberate: the downloader accepts a body
+    /// starting at any offset, while the probe only counts the literal `bytes
+    /// 0-0` answer to the request it sent.
     ///
     /// The bug this guards: the probe used to require the literal prefix
     /// `bytes 0-0/`, so `bytes  0-0/1024` was range-capable for the downloader
     /// and not for the probe, and a large file silently degraded to one stream.
+    /// The `bytes 0-5/100` row pins the opposite direction: the downloader reads
+    /// offset 0 from it, but the probe must not call it range support.
     #[test]
-    fn both_content_range_call_sites_agree() {
-        let cases: &[(&str, Option<u64>)] = &[
-            ("bytes 0-0/1024", Some(0)),
-            ("Bytes 0-0/1024", Some(0)),
-            ("bytes  0-0/1024", Some(0)),
-            ("bytes\t0-0/1024", Some(0)),
-            (" bytes 0-0/1024 ", Some(0)),
-            ("bytes */1024", None),
-            ("bytes 5-9/20", Some(5)),
-            ("items 0-0/1024", None),
-            ("", None),
-            ("字节 0-0/1024", None),
+    fn both_content_range_call_sites_read_the_same_offset() {
+        let cases: &[(&str, Option<u64>, bool)] = &[
+            ("bytes 0-0/1024", Some(0), true),
+            ("Bytes 0-0/1024", Some(0), true),
+            ("bytes  0-0/1024", Some(0), true),
+            ("bytes\t0-0/1024", Some(0), true),
+            (" bytes 0-0/1024 ", Some(0), true),
+            ("bytes */1024", None, false),
+            ("bytes 5-9/20", Some(5), false),
+            ("bytes 0-5/100", Some(0), false),
+            ("items 0-0/1024", None, false),
+            ("", None, false),
+            ("字节 0-0/1024", None, false),
         ];
-        for &(raw, expected_start) in cases {
+        for &(raw, expected_start, probe_accepts) in cases {
             let headers = RangeHeader(raw);
             let start = ContentRange::parse(raw).and_then(ContentRange::first_byte);
             assert_eq!(start, expected_start, "downloader's offset for {raw:?}");
             assert_eq!(
                 zero_range_answer(&headers).is_some(),
-                expected_start == Some(0),
-                "the probe must accept exactly the 0-0 values the downloader accepts, for {raw:?}"
+                probe_accepts,
+                "the probe accepts only the `bytes 0-0` shape it asked for, for {raw:?}"
             );
         }
     }
