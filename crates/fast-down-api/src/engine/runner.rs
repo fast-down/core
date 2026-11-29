@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     Config, Event, PartialConfig, TaskError, TerminationReason, Tx,
-    state::{Record, RecordedName, ResumeOutcome, StateError},
+    state::{PartState, Record, RecordedName, ResumeOutcome, StateError},
 };
 use fast_down::{
     BoxPusher, UrlInfo,
@@ -390,7 +390,7 @@ async fn drive(
     }
 
     // Resolve the fate once: whether to resume, fresh-download, or fail.
-    let resuming = match decide(policy, &outcome) {
+    let mut resuming = match decide(policy, &outcome) {
         Fate::Resume => true,
         Fate::Fresh => false,
         Fate::Fail => {
@@ -398,6 +398,17 @@ async fn drive(
             return TerminationReason::Failed;
         }
     };
+
+    // A `Ready` can be held long before `start`; re-measure the pair so a
+    // `.part` removed or truncated in between is not resumed over. The caller's
+    // policy still decides what a changed verdict means.
+    if resuming {
+        resuming = match redecide_start(policy, &record, fd_path.as_deref(), &final_path, tx).await
+        {
+            Ok(changed) => changed.unwrap_or(true),
+            Err(reason) => return reason,
+        };
+    }
 
     // 1. Provision the `.fd`/`.part` pair and persist the starting state.
     // A cancel that arrived while the policy was being resolved must not create
@@ -428,39 +439,39 @@ async fn drive(
     };
 
     // 2. Announce a resumed run.
-    if resuming {
-        let _ = tx.send(Event::Resumed {
-            fd_path: fd_path.clone(),
-            progress: record.progress().to_vec(),
-            size: info.size,
-        });
-    }
+    announce_resumed(resuming, &fd_path, &record, &info, tx);
 
     // 3. Build the run config and the pull/push pipeline.
     let config = record.config.clone().build();
-    let (puller, pusher) =
-        match build_pipeline(&config, &info, resp, &tmp_path, tx, token, cookie_store).await {
-            // `None` means the run was cancelled mid-build; a cancel must report
-            // as such, not as a build failure. The pair this run just created holds
-            // no bytes, so drop it rather than leave a 0% "resumable" task behind.
-            None => {
-                discard_unused_pair(fresh, &record, &fd_path, &tmp_path, tx).await;
-                return TerminationReason::Cancelled;
-            }
-            Some(Err(event)) => {
-                let _ = tx.send(event);
-                // A pair this run just created and never wrote to would otherwise
-                // stay on disk as a permanent 0-byte "resumable" task.
-                discard_unused_pair(fresh, &record, &fd_path, &tmp_path, tx).await;
-                return TerminationReason::Failed;
-            }
-            Some(Ok(built)) => built,
-        };
-    let _ = tx.send(Event::Start {
-        tmp_path: tmp_path.clone(),
-        fd_path: fd_path.clone(),
-        parsed_config: Box::new(record.config.clone()),
-    });
+    let (puller, pusher) = match build_pipeline(
+        &config,
+        &info,
+        &record.url,
+        resp,
+        &tmp_path,
+        tx,
+        token,
+        cookie_store,
+    )
+    .await
+    {
+        // `None` means the run was cancelled mid-build; a cancel must report
+        // as such, not as a build failure. The pair this run just created holds
+        // no bytes, so drop it rather than leave a 0% "resumable" task behind.
+        None => {
+            discard_unused_pair(fresh, &record, &fd_path, &tmp_path, tx).await;
+            return TerminationReason::Cancelled;
+        }
+        Some(Err(event)) => {
+            let _ = tx.send(event);
+            // A pair this run just created and never wrote to would otherwise
+            // stay on disk as a permanent 0-byte "resumable" task.
+            discard_unused_pair(fresh, &record, &fd_path, &tmp_path, tx).await;
+            return TerminationReason::Failed;
+        }
+        Some(Ok(built)) => built,
+    };
+    announce_start(&tmp_path, &fd_path, &record, tx);
 
     // 4. Drive the engine session to completion.
     let session = start_session(&config, &info, puller, pusher);
@@ -506,6 +517,81 @@ fn report_refusal(outcome: ResumeOutcome, fd_path: Option<PathBuf>, final_path: 
         }
         ResumeOutcome::Resumable => {}
     }
+}
+
+/// Re-measure the `.part` right before the pair is provisioned.
+///
+/// Returns the verdict only when it is no longer [`PartState::Ready`] — i.e. the
+/// file changed between [`State::build`](crate::State::build) and
+/// [`Ready::start`](crate::Ready::start). `None` means the recorded state is
+/// still safe to continue and the run keeps its original `resuming` decision.
+async fn reprobe_part(record: &Record, fd_path: Option<&Path>) -> Option<ResumeOutcome> {
+    let fd_path = fd_path?;
+    match record.part_state(&crate::utils::part_path(fd_path)).await {
+        PartState::Ready => None,
+        PartState::Short { actual, recorded } => {
+            Some(ResumeOutcome::Mismatch(StateError::Truncated {
+                actual_size: actual,
+                recorded_size: recorded,
+            }))
+        }
+        // A resumed run has recorded progress, so this is the `.part` removed in
+        // between: there is nothing left to continue.
+        PartState::Missing | PartState::Empty => Some(ResumeOutcome::Fresh),
+    }
+}
+
+/// Announce a resumed run before its pipeline is built.
+fn announce_resumed(resuming: bool, fd_path: &Path, record: &Record, info: &UrlInfo, tx: &Tx) {
+    if !resuming {
+        return;
+    }
+    let _ = tx.send(Event::Resumed {
+        fd_path: fd_path.to_path_buf(),
+        progress: record.progress().to_vec(),
+        size: info.size,
+    });
+}
+
+/// Announce that a run reached the pipeline and is about to write.
+fn announce_start(tmp_path: &Path, fd_path: &Path, record: &Record, tx: &Tx) {
+    let _ = tx.send(Event::Start {
+        tmp_path: tmp_path.to_path_buf(),
+        fd_path: fd_path.to_path_buf(),
+        parsed_config: Box::new(record.config.clone()),
+    });
+}
+
+/// Re-measure the pair and re-apply `policy` to the verdict.
+///
+/// [`State::build`](crate::State::build) measured the `.part` when it ran, but a
+/// [`Ready`](crate::Ready) can be held for a long time before
+/// [`Ready::start`](crate::Ready::start). Resuming a `.part` that was removed or
+/// truncated in between would let the sink extend it with zeros over the missing
+/// span and still report completion, so the pair is checked again here.
+///
+/// `Ok(None)` keeps the fate `decide` produced from `build`'s outcome;
+/// `Ok(Some(resuming))` replaces it; `Err` means the run must stop (the refusal
+/// has been reported the same way `drive` reports the original one).
+async fn redecide_start(
+    policy: StartPolicy,
+    record: &Record,
+    fd_path: Option<&Path>,
+    final_path: &Path,
+    tx: &Tx,
+) -> Result<Option<bool>, TerminationReason> {
+    let Some(outcome) = reprobe_part(record, fd_path).await else {
+        return Ok(None);
+    };
+    let resuming = match decide(policy, &outcome) {
+        Fate::Resume => true,
+        Fate::Fresh => false,
+        Fate::Fail => {
+            report_refusal(outcome, fd_path.map(Path::to_path_buf), final_path, tx);
+            return Err(TerminationReason::Failed);
+        }
+    };
+    Ok(Some(resuming))
 }
 
 /// The `.fd`/`.part` pair a run will use, plus the record to persist.
@@ -955,10 +1041,13 @@ async fn persist_worker(mut rx: mpsc::Receiver<Record>, fd_path: PathBuf, tx: Tx
 }
 
 /// Forward one engine event as the matching public event.
-fn forward<PE, WE>(tx: &Tx, event: fast_down::Event<PE, WE>)
+///
+/// The push-side error is already type-erased as `fast_down`'s `AnyError`, so it
+/// is moved into [`TaskError`] as-is (via [`TaskError::from_boxed`]) instead of
+/// being boxed a second time.
+fn forward<PE>(tx: &Tx, event: fast_down::Event<PE, Box<dyn fast_down::AnyError>>)
 where
     PE: std::error::Error + Send + Sync + 'static,
-    WE: std::error::Error + Send + Sync + 'static,
 {
     let _ = match event {
         fast_down::Event::Pulling(id) => tx.send(Event::Pulling(id)),
@@ -968,11 +1057,11 @@ where
         fast_down::Event::PullProgress(id, range) => tx.send(Event::PullProgress(id, range)),
         fast_down::Event::Pushing(id, range) => tx.send(Event::Pushing(id, range)),
         fast_down::Event::PushError(id, range, e) => {
-            tx.send(Event::PushError(id, range, TaskError::new(e)))
+            tx.send(Event::PushError(id, range, TaskError::from_boxed(e)))
         }
         fast_down::Event::PushProgress(range) => tx.send(Event::PushProgress(range)),
         fast_down::Event::Flushing => tx.send(Event::Flushing),
-        fast_down::Event::FlushError(e) => tx.send(Event::FlushError(TaskError::new(e))),
+        fast_down::Event::FlushError(e) => tx.send(Event::FlushError(TaskError::from_boxed(e))),
         fast_down::Event::Finished(id) => tx.send(Event::Finished(id)),
     };
 }
@@ -1001,6 +1090,7 @@ fn fresh_over(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+    #![allow(clippy::single_range_in_vec_init)]
 
     use super::*;
     use crate::create_channel;
@@ -1223,5 +1313,56 @@ mod tests {
             }
         }
         assert_eq!(errors, 1, "one notice per run, not one per tick");
+    }
+
+    /// A `Ready` may be held for a long time before `start`. A `.part` truncated
+    /// in between must be re-measured: the sink would otherwise extend it with
+    /// zeros over the missing span and the run would still report completion.
+    #[tokio::test]
+    async fn reprobe_detects_a_part_that_changed_after_build() {
+        let dir = std::env::temp_dir().join(format!("fd_runner_reprobe_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let fd = dir.join("out.fd");
+        let part = crate::utils::part_path(&fd);
+
+        let mut record = Record::new(download_url(), PartialConfig::default());
+        record.size = 100;
+        record.etag = Some("e".into());
+        record.set_progress(vec![0..64]);
+
+        tokio::fs::write(&part, vec![0u8; 64]).await.unwrap();
+        assert!(
+            reprobe_part(&record, Some(&fd)).await.is_none(),
+            "an unchanged `.part` keeps the original resume decision"
+        );
+
+        tokio::fs::write(&part, vec![0u8; 16]).await.unwrap();
+        assert!(
+            matches!(
+                reprobe_part(&record, Some(&fd)).await,
+                Some(ResumeOutcome::Mismatch(StateError::Truncated {
+                    actual_size: 16,
+                    recorded_size: 64
+                }))
+            ),
+            "a shrunken `.part` must be reported, not resumed over"
+        );
+
+        tokio::fs::remove_file(&part).await.unwrap();
+        assert!(
+            matches!(
+                reprobe_part(&record, Some(&fd)).await,
+                Some(ResumeOutcome::Fresh)
+            ),
+            "a removed `.part` has nothing left to continue"
+        );
+
+        assert!(
+            reprobe_part(&record, None).await.is_none(),
+            "a run with no `.fd` to resume has nothing to re-measure"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

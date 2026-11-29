@@ -34,7 +34,12 @@ pub enum Event {
     /// request that outlived its time budget, a response that cannot be used as
     /// the resource's bytes, etc.).
     ///
-    /// Fatal for the download: without [`UrlInfo`] the engine cannot plan ranges.
+    /// Emitted once per attempt that still has one left: the engine retries up
+    /// to [`crate::Config::retry_times`], so this event does not mean the
+    /// download has failed. The attempt that exhausts the budget is returned
+    /// from [`State::build`](crate::State::build) as
+    /// [`PlanError::Prefetch`](crate::PlanError::Prefetch) instead; that one is
+    /// fatal.
     PrefetchError(HttpError<SmartRedirectClient>),
     /// Failed to compute the output / `.part` / `.fd` paths.
     ///
@@ -154,14 +159,19 @@ pub enum Event {
     ///
     /// Only one run may write a given state file: a second run would interleave
     /// writes to the `.part` and overwrite the `.fd` progress. The claim is one
-    /// advisory OS lock per normalized `.fd` path (a file under the system temp
-    /// directory), so a run in another process is refused exactly like a second
-    /// run in this one.
+    /// advisory OS lock per normalized `.fd` path (a file in this process's temp
+    /// directory), so another process using the same temp directory is refused
+    /// exactly like a second run in this one.
+    ///
+    /// Only a pair the run has to look up is refused: a pinned `.fd`, or one
+    /// [`State::build`](crate::State::build) found on disk. Two *unpinned* new
+    /// downloads that race before either has written its files each claim a
+    /// different stem, so they do not see this event.
     AlreadyRunning(PathBuf),
-    /// The claim's OS lock could not be acquired: its lock file under the system
-    /// temp directory could not be created, opened, or locked, or the per-user
-    /// lock directory is not safe to use (on Unix: not a directory, or owned by
-    /// another user).
+    /// The claim's OS lock could not be acquired: its lock file under this
+    /// process's temp directory could not be created, opened, or locked, or the
+    /// per-user lock directory is not safe to use (on Unix: not a directory, or
+    /// owned by another user).
     ///
     /// Fatal for this run, because without the lock a second process could
     /// write the same pair. Distinct from [`Event::AlreadyRunning`], which says
@@ -201,17 +211,21 @@ pub enum Event {
     PushProgress(ProgressEntry),
 
     /// Aggregated download progress, emitted on a fixed cadence
-    /// ([`crate::Config::progress_emit_gap`]) by a dedicated reporter task.
+    /// ([`crate::Config::progress_emit_gap`]) by the run loop's own timer arm.
     ///
     /// Unlike [`Event::PushProgress`], which fires once per written byte range,
     /// this carries a full [`DownloadStats`] — the current snapshot plus
     /// per-direction transfer rates and per-worker stats — so a consumer can
     /// render a progress bar directly without re-accumulating individual ranges.
     ///
-    /// The reporter runs on its own timer, so the cadence is driven purely by
-    /// `progress_emit_gap` and is never delayed by flushing, state saving, event
-    /// forwarding, or a slow consumer (the channel is unbounded). One final
-    /// `Progress` is sent when the run ends (success, cancellation, or error).
+    /// The tick is polled before event forwarding, so a busy transfer cannot
+    /// starve it, but it is still one arm of the run loop: an iteration that
+    /// takes long delays the next snapshot, and the channel being unbounded only
+    /// keeps a slow consumer from blocking the run. One final `Progress` is sent
+    /// when a run that reached the engine session ends (success, cancellation,
+    /// or error). A run refused earlier — a failing start policy, a failed
+    /// `.fd`/pair setup, or a failed pipeline build — emits its own error event
+    /// and [`Event::Terminated`] but no `Progress`.
     Progress(DownloadStats),
     /// The sink is being flushed and synced to the `.part` file.
     Flushing,
@@ -298,7 +312,7 @@ pub struct TransferStats {
     /// *current* speed, so the estimate stays honest after a resume at a
     /// different speed), falling back to `avg_bps` while `bps` is still zero.
     /// `None` until a rate can be measured and `Some(Duration::ZERO)` once
-    /// `downloaded == total`.
+    /// `downloaded == total`; a zero-size file reports `None`.
     pub eta: Option<Duration>,
 }
 
@@ -344,7 +358,17 @@ impl TransferStats {
 
     /// Remaining time at the recent rate, falling back to the average rate.
     fn eta(total: u64, downloaded: u64, bps: u64, avg_bps: u64) -> Option<Duration> {
+        // A finished transfer has no time left even when the session was too
+        // short to measure a rate (a small file, or a local server): reporting
+        // `None` next to 100% reads as "unknown" to a UI. A zero-size file has
+        // nothing to estimate either.
+        if total == 0 {
+            return None;
+        }
         let remaining = total.saturating_sub(downloaded);
+        if remaining == 0 {
+            return Some(Duration::ZERO);
+        }
         let rate = if bps > 0 { bps } else { avg_bps };
         if rate == 0 {
             None
@@ -384,4 +408,34 @@ pub enum WorkerState {
     Finished,
     /// Its fetch exceeded the time budget; the range will be re-pulled.
     TimedOut,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A finished transfer has no time left, even when the whole session was
+    /// shorter than a millisecond and no rate could be measured. Reporting
+    /// `None` next to 100% would contradict the documented contract.
+    #[test]
+    fn a_finished_transfer_reports_a_zero_eta() {
+        let stats = TransferStats::new(100, 0, 100, Duration::ZERO);
+        assert_eq!(stats.eta, Some(Duration::ZERO));
+        assert!((stats.percent - 100.0).abs() < f64::EPSILON);
+    }
+
+    /// A zero-size file has nothing to estimate, and its percentage is `0`
+    /// rather than a division by zero.
+    #[test]
+    fn a_zero_size_file_has_no_eta() {
+        let stats = TransferStats::new(0, 0, 0, Duration::ZERO);
+        assert!(stats.eta.is_none());
+        assert!(stats.percent.abs() < f64::EPSILON);
+    }
+
+    /// While bytes remain and no rate is known yet, the estimate stays absent.
+    #[test]
+    fn an_unmeasured_incomplete_transfer_has_no_eta() {
+        assert!(TransferStats::new(50, 0, 100, Duration::ZERO).eta.is_none());
+    }
 }

@@ -1,5 +1,6 @@
-use reqwest::header::{HeaderMap, HeaderName};
+use reqwest::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderName};
 use std::{collections::HashMap, str::FromStr};
+use url::Url;
 
 /// Build a header map from the configured headers.
 ///
@@ -17,6 +18,39 @@ pub fn build_header(headers: &HashMap<String, String>) -> (HeaderMap, Vec<String
         }
     }
     (result, invalid)
+}
+
+/// Headers for the download request, without credentials that belong to another
+/// origin.
+///
+/// Prefetch follows redirects through a client that strips `Authorization` and
+/// `Cookie` as soon as a hop leaves the caller's origin. The download then talks
+/// to the redirect target directly (`final_url`), so rebuilding its client on
+/// that URL would make the target look like the first hop and hand it the
+/// credentials the prefetch had just dropped. Passing the URL the caller resolved
+/// keeps the same origin rule for the run.
+pub fn build_download_header(
+    headers: &HashMap<String, String>,
+    requested_url: &Url,
+    final_url: &Url,
+) -> (HeaderMap, Vec<String>) {
+    let (mut built, invalid) = build_header(headers);
+    if !same_origin(requested_url, final_url) {
+        built.remove(AUTHORIZATION);
+        built.remove(COOKIE);
+    }
+    (built, invalid)
+}
+
+/// Whether both URLs share a scheme, host, and port.
+///
+/// Compared field by field rather than through [`Url::origin`]: an opaque origin
+/// (a non-special scheme) is never equal to another opaque origin, even the same
+/// URL's, so a caller using one would lose its credentials on every request.
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
 }
 
 #[cfg(test)]
@@ -60,5 +94,55 @@ mod tests {
         let (h, invalid) = build_header(&map);
         assert!(h.is_empty());
         assert_eq!(invalid.len(), 0);
+    }
+
+    fn url(text: &str) -> Url {
+        Url::parse(text).unwrap()
+    }
+
+    /// Credentials follow the origin they were configured for, not whichever
+    /// URL the download happens to be rebuilt on after a redirect.
+    #[test]
+    fn download_headers_drop_credentials_on_another_origin() {
+        let mut map = HashMap::new();
+        map.insert("Authorization".to_string(), "Bearer token".to_string());
+        map.insert("Cookie".to_string(), "session=1".to_string());
+        map.insert("Accept".to_string(), "*/*".to_string());
+
+        let (same, invalid) = build_download_header(
+            &map,
+            &url("https://dl.example.com/a.bin"),
+            &url("https://dl.example.com/b.bin"),
+        );
+        assert_eq!(invalid.len(), 0);
+        assert_eq!(
+            same.get("authorization").unwrap(),
+            "Bearer token",
+            "a same-origin redirect keeps its credentials"
+        );
+        assert_eq!(same.get("cookie").unwrap(), "session=1");
+
+        for final_url in [
+            "https://cdn.example.net/a.bin",     // another host
+            "https://dl.example.com:8443/a.bin", // another port
+            "http://dl.example.com/a.bin",       // a downgrade
+        ] {
+            let (stripped, invalid) =
+                build_download_header(&map, &url("https://dl.example.com/a.bin"), &url(final_url));
+            assert_eq!(invalid.len(), 0);
+            assert!(
+                !stripped.contains_key("authorization"),
+                "Authorization must not follow the redirect to {final_url}"
+            );
+            assert!(
+                !stripped.contains_key("cookie"),
+                "Cookie must not follow the redirect to {final_url}"
+            );
+            assert_eq!(
+                stripped.get("accept").unwrap(),
+                "*/*",
+                "non-credential headers still apply"
+            );
+        }
     }
 }

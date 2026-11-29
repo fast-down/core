@@ -101,7 +101,13 @@ impl State {
     /// * [`ResumeOutcome::Resumable`] — a valid `.fd` with a usable `.part`. A
     ///   pair that holds no bytes and records no progress is *not* resumable:
     ///   there is nothing to continue, so it is reported as fresh.
-    /// * [`ResumeOutcome::Mismatch`] — state exists but cannot be continued.
+    /// * [`ResumeOutcome::Mismatch`] — state exists but cannot be continued. A
+    ///   `.fd` that exists but cannot be read or decoded lands here too
+    ///   ([`StateError::Open`] / [`StateError::Decode`]): it is reported rather
+    ///   than silently replaced, and the start policy decides what happens —
+    ///   the default [`StartMode::Auto`](crate::StartMode::Auto) replaces it
+    ///   with a whole-file download, while
+    ///   [`StartMode::Resume`](crate::StartMode::Resume) refuses.
     /// * [`ResumeOutcome::Fresh`] — nothing to continue from; `start` reuses the
     ///   known `.fd` location, or claims a free `.fd`/`.part` pair when there is
     ///   none.
@@ -120,12 +126,11 @@ impl State {
     /// Returns [`PlanError`] when the HTTP client cannot be built, the prefetch
     /// exhausts its retries, or the output path cannot be computed. An empty
     /// `save_dir` on a new download and a `.fd` that names its own `.part` are
-    /// local mistakes and are reported before any request is sent. A `.fd` that
-    /// exists but cannot be read is reported rather than silently replaced. A
-    /// `.fd` path that collides with its `.part` or with the output — for
-    /// example a pinned `out.part`, or a `filename` equal to the `.fd`'s name —
-    /// is refused as [`PlanError::BadStatePath`]. An unanswered range probe in
-    /// front of an existing `.fd` becomes a [`ResumeOutcome::Mismatch`] carrying
+    /// local mistakes and are reported before any request is sent. A `.fd` path
+    /// that collides with its `.part` or with the output — for example a pinned
+    /// `out.part`, or a `filename` equal to the `.fd`'s name — is refused as
+    /// [`PlanError::BadStatePath`]. An unanswered range probe in front of an
+    /// existing `.fd` becomes a [`ResumeOutcome::Mismatch`] carrying
     /// [`StateError::RangeProbeUnknown`], which the start policy decides on:
     /// nothing is replaced unless the caller asks for it.
     ///
@@ -248,21 +253,15 @@ impl State {
                 .await;
                 (record, outcome, Some(probe_fd_path))
             }
-            // Resume was disabled, so no location was learned: only a pinned
-            // `.fd` keeps its place.
-            ResumeState::Disabled => (
+            // Resume was disabled, so no state was read, or no `.fd` was found.
+            // Either way the pair the probe found still names where an
+            // interrupted run left its files, and reusing it keeps the next
+            // start from orphaning that `.part` on a later stem. With neither a
+            // pin nor a found pair, `start` claims a free one.
+            ResumeState::Disabled | ResumeState::Missing => (
                 fresh_record(),
                 ResumeOutcome::Fresh,
-                caller_pinned.then_some(probe_fd_path),
-            ),
-            // No `.fd` was found. A `.part` on that stem still names the pair an
-            // interrupted run left there; reusing its location keeps the next
-            // start from writing yet another stem. With nothing found, `start`
-            // claims a free pair.
-            ResumeState::Missing => (
-                fresh_record(),
-                ResumeOutcome::Fresh,
-                (caller_pinned || pair_found).then_some(probe_fd_path),
+                known_pair_location(caller_pinned, pair_found, probe_fd_path),
             ),
             // The `.fd` cannot be used, but it is still there and still names the
             // pair: keep it so the next start finds it again.
@@ -287,6 +286,22 @@ impl State {
     }
 }
 
+/// The `.fd` location a fresh start reuses.
+///
+/// A caller pin always decides it; otherwise a pair the probe found does. With
+/// neither there is nothing to reuse, and `start` claims a free pair.
+fn known_pair_location(
+    caller_pinned: bool,
+    pair_found: bool,
+    probe_fd_path: PathBuf,
+) -> Option<PathBuf> {
+    if caller_pinned || pair_found {
+        Some(probe_fd_path)
+    } else {
+        None
+    }
+}
+
 /// Fill in the output directory a pinned `.fd` owns.
 ///
 /// The `.part` lives next to the `.fd` and `finalize` renames from there, so a
@@ -305,6 +320,14 @@ fn pin_save_dir(fd_path: Option<&Path>, config: &mut crate::Config) -> Result<()
     Ok(())
 }
 
+/// How many empty stems the probe looks past before it stops walking.
+///
+/// Occupied stems form a prefix in practice, but a user (or a cleanup tool) can
+/// remove the first pair while a later stem still holds a resumable `.part`.
+/// Stopping at the first gap would report "nothing to reuse" and let the next
+/// start claim the empty stem, orphaning the later pair forever.
+const PROBE_GAP_STEMS: usize = 3;
+
 /// The `.fd` location to probe when the caller pinned none.
 ///
 /// `claim_pair` walks the output stems (`name`, `name (1)`, …)
@@ -312,18 +335,23 @@ fn pin_save_dir(fd_path: Option<&Path>, config: &mut crate::Config) -> Result<()
 /// a lower stem was occupied leaves its pair on a later one. Probing only the
 /// base path would miss that pair forever and make every next start claim yet
 /// another stem. Occupied stems form a prefix in practice, so this walks that
-/// prefix — stopping at the first stem with neither file — and returns the last
-/// pair it found. `None` means no stem holds either file and the caller should
-/// probe the base.
+/// prefix — looking a few stems past a gap so a removed earlier pair cannot hide
+/// a later one — and returns the last pair it found. `None` means no stem holds
+/// either file and the caller should probe the base.
 async fn probe_pair_fd(base: &Path) -> Option<PathBuf> {
     let mut found = None;
+    let mut gaps = 0usize;
     for stem in base.iter_stem() {
         let fd = stem.with_added_extension("fd");
         let part = crate::utils::part_path(&fd);
         if tokio::fs::metadata(&fd).await.is_ok() || tokio::fs::metadata(&part).await.is_ok() {
             found = Some(fd);
+            gaps = 0;
         } else {
-            break;
+            gaps += 1;
+            if gaps > PROBE_GAP_STEMS {
+                break;
+            }
         }
     }
     found
@@ -443,6 +471,35 @@ async fn classify(
     let validation = old.validate(info);
     let part = old.part_state(&tmp).await;
 
+    match part {
+        // A `.part` shorter than the recorded progress is unsafe to continue
+        // whatever the identity verdict says: the sink would extend it with
+        // zeros over the missing span and the run would still report completion.
+        // Report the truncation (over a possible identity change) so a `Forced`
+        // policy, which accepts a same-size identity change, cannot force a
+        // resume over the missing bytes.
+        PartState::Short { actual, recorded } => {
+            return (
+                old,
+                ResumeOutcome::Mismatch(StateError::Truncated {
+                    actual_size: actual,
+                    recorded_size: recorded,
+                }),
+            );
+        }
+        // Nothing to continue: the `.part` is gone, or no progress is recorded
+        // (whatever the file holds). There is no byte to splice, so downloading
+        // the whole file over the same location is safe whatever the identity or
+        // the range probe says. Answered before both verdicts: an identity
+        // change or an unanswered probe must not turn "nothing to resume" into a
+        // refusal, and a `Forced` resume of a missing `.part` would otherwise
+        // reach a sink that never creates the file.
+        PartState::Missing | PartState::Empty => {
+            return (fresh_record(), ResumeOutcome::Fresh);
+        }
+        PartState::Ready => {}
+    }
+
     // The caller's URL always wins; the identity is only refreshed when the
     // state still describes this file, so a `Mismatch` keeps its self-consistent
     // old identity.
@@ -479,26 +536,10 @@ async fn classify(
         );
     }
 
-    match (validation, part) {
-        // A `.part` shorter than the recorded progress is unsafe to continue
-        // whatever the identity verdict says: the sink would extend it with
-        // zeros over the missing span and the run would still report completion.
-        // Report the truncation (over a possible identity change) so a `Forced`
-        // policy, which accepts a same-size identity change, cannot force a
-        // resume over the missing bytes.
-        (_, PartState::Short { actual, recorded }) => (
-            old,
-            ResumeOutcome::Mismatch(StateError::Truncated {
-                actual_size: actual,
-                recorded_size: recorded,
-            }),
-        ),
-        (Err(e), _) => (old, ResumeOutcome::Mismatch(e)),
-        // Nothing to continue: the `.part` is gone, or no progress is recorded
-        // (whatever the file holds). Start a fresh download over the same
-        // location instead of a 0% resume.
-        (Ok(()), PartState::Empty | PartState::Missing) => (fresh_record(), ResumeOutcome::Fresh),
-        (Ok(()), PartState::Ready) => (old, ResumeOutcome::Resumable),
+    match validation {
+        Err(e) => (old, ResumeOutcome::Mismatch(e)),
+        // The `.part` is ready and the identity still matches: continue from it.
+        Ok(()) => (old, ResumeOutcome::Resumable),
     }
 }
 
@@ -587,6 +628,23 @@ mod tests {
             Some(dir.join("out (1).bin.fd")),
             "the newest claimed stem is the pair to probe"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Removing the first pair must not hide a later stem that still holds a
+    /// resumable `.part`: the probe is allowed to look past a gap.
+    #[tokio::test]
+    async fn probing_finds_a_pair_past_a_removed_stem() {
+        let dir = temp_dir("probe_gap");
+        let base = dir.join("out.bin");
+
+        std::fs::write(dir.join("out (1).bin.part"), []).unwrap();
+        assert_eq!(
+            probe_pair_fd(&base).await,
+            Some(dir.join("out (1).bin.fd")),
+            "a pair behind an empty stem must still be found"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -717,6 +775,126 @@ mod tests {
             0,
             "unrecorded bytes must not count as progress"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `.fd` whose `.part` is missing still names the pair, and a caller pin
+    /// names it too; `resume = false` must keep reusing that location instead of
+    /// orphaning the files on a later stem. With neither there is nothing to
+    /// reuse and `start` claims a fresh pair.
+    #[test]
+    fn a_known_pair_location_survives_a_disabled_resume() {
+        let fd = PathBuf::from("out.bin.fd");
+        assert_eq!(
+            known_pair_location(false, true, fd.clone()),
+            Some(fd.clone()),
+            "a pair the probe found is reused"
+        );
+        assert_eq!(
+            known_pair_location(true, false, fd.clone()),
+            Some(fd.clone()),
+            "a caller pin is reused"
+        );
+        assert_eq!(
+            known_pair_location(false, false, fd),
+            None,
+            "with nothing found, `start` claims a free pair"
+        );
+    }
+
+    /// A `.fd` whose `.part` is gone has nothing to splice: the identity change
+    /// and an unanswered probe are both irrelevant, and refusing on them used to
+    /// send a `Forced` resume at a sink that never creates the `.part`.
+    #[tokio::test]
+    async fn a_missing_part_is_fresh_whatever_the_identity_and_probe_say() {
+        let dir = temp_dir("missing_part_verdicts");
+        let fd = dir.join("video.mp4.fd");
+
+        let mut record = Record::new(url(), PartialConfig::default());
+        record.size = 100;
+        record.etag = Some("old".into());
+        record.set_progress(vec![0..64]);
+
+        // Same size, different ETag: a `Forced` resume would accept this.
+        let mut changed = info(100);
+        changed.file_id = FileId::new(Some("new"), None);
+        let (fresh, outcome) = classify(
+            record.clone(),
+            &url(),
+            &changed,
+            &PartialConfig::default(),
+            None,
+            &fd,
+            fresh_record,
+        )
+        .await;
+        assert!(
+            matches!(outcome, ResumeOutcome::Fresh),
+            "a `.part` that does not exist has nothing to resume, got {outcome:?}"
+        );
+        assert_eq!(
+            fresh.progress().len(),
+            0,
+            "a fresh plan must not keep the old progress"
+        );
+
+        // An unanswered probe is the other verdict that used to win.
+        let mut unknown = info(100);
+        unknown.range_probe = RangeProbe::Unknown;
+        let (_, outcome) = classify(
+            record,
+            &url(),
+            &unknown,
+            &PartialConfig::default(),
+            None,
+            &fd,
+            fresh_record,
+        )
+        .await;
+        assert!(
+            matches!(outcome, ResumeOutcome::Fresh),
+            "an unanswered probe must not block a pair with no `.part`, got {outcome:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Truncation stays a mismatch even when the identity changed: the sink
+    /// would zero-fill the missing span and the run would still report success.
+    #[tokio::test]
+    async fn a_short_part_is_truncated_over_an_identity_change() {
+        let dir = temp_dir("short_part_identity");
+        let fd = dir.join("video.mp4.fd");
+        std::fs::write(crate::utils::part_path(&fd), vec![0u8; 16]).unwrap();
+
+        let mut record = Record::new(url(), PartialConfig::default());
+        record.size = 100;
+        record.etag = Some("old".into());
+        record.set_progress(vec![0..64]);
+
+        let mut changed = info(100);
+        changed.file_id = FileId::new(Some("new"), None);
+        let (_, outcome) = classify(
+            record,
+            &url(),
+            &changed,
+            &PartialConfig::default(),
+            None,
+            &fd,
+            fresh_record,
+        )
+        .await;
+        assert!(
+            matches!(
+                outcome,
+                ResumeOutcome::Mismatch(StateError::Truncated {
+                    actual_size: 16,
+                    recorded_size: 64
+                })
+            ),
+            "got {outcome:?}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

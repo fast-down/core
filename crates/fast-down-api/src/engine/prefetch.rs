@@ -15,8 +15,8 @@ use url::Url;
 /// only ever stopped by dropping its future, and the queue holds the slot for
 /// the whole build. A server answering `503 + Retry-After: 3600` would park the
 /// build — and that slot — for an hour. The header is therefore honoured up to
-/// this ceiling and no further. There is deliberately no give-up path: the
-/// download must eventually finish, and retrying is how it gets there; the cap
+/// this ceiling and no further; the retry budget is
+/// [`Config::retry_times`](crate::Config::retry_times), so a cap on the wait
 /// only makes the next attempt come sooner.
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 

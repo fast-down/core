@@ -27,6 +27,17 @@ impl TaskError {
         Self(Box::new(error))
     }
 
+    /// Wrap a worker error that is already boxed as `fast_down`'s `AnyError`.
+    ///
+    /// `Box<dyn AnyError>` implements [`Error`] itself, so handing one to
+    /// [`new`](Self::new) would put a second box in front of the cause:
+    /// `downcast_ref` would find the box rather than the concrete error inside.
+    /// Taking the box as-is keeps that error (an `io::Error`, say) reachable.
+    #[must_use]
+    pub fn from_boxed(error: Box<dyn fast_down::AnyError>) -> Self {
+        Self(error)
+    }
+
     /// Attempt to recover the concrete error this wraps.
     #[must_use]
     pub fn downcast_ref<T: Error + 'static>(&self) -> Option<&T> {
@@ -62,5 +73,18 @@ mod tests {
         let err = TaskError::new(Boom);
         // `Boom` has no source of its own.
         assert!(Error::source(&err).is_none());
+    }
+
+    /// The pusher's own error type is already a box, and the box implements
+    /// `Error`: wrapping it with `new` hid the concrete `io::Error` from
+    /// `downcast_ref` (callers could not tell a full disk from a permission
+    /// failure). `from_boxed` keeps that cause reachable.
+    #[test]
+    fn a_boxed_worker_error_keeps_its_concrete_type() {
+        let boxed: Box<dyn fast_down::AnyError> =
+            fast_down::BoxPusher::upcast(std::io::Error::other("disk full"));
+        let err = TaskError::from_boxed(boxed);
+        assert!(err.downcast_ref::<std::io::Error>().is_some());
+        assert!(err.downcast_ref::<Boom>().is_none());
     }
 }

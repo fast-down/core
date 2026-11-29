@@ -21,6 +21,10 @@
 //! because deleting it would race a process that already opened it; the lock
 //! itself disappears with the last handle. Because that file is in `temp_dir()`,
 //! the lock's semantics do not depend on the filesystem the download writes to.
+//!
+//! That also means two processes only share these claims when they resolve the
+//! same temp directory: a run with a different `TMPDIR` (Unix) or `TMP`/`TEMP`
+//! (Windows) locks a different file, so neither sees the other.
 
 use crate::utils::path_key;
 use fs4::TryLockError;
