@@ -88,7 +88,16 @@ const fn decide(policy: StartPolicy, outcome: &ResumeOutcome) -> Fate {
                 Recovery::Fresh => Fate::Fresh,
                 Recovery::Fail => Fate::Fail,
             },
-            _ => match policy.unreadable {
+            // The `.fd` could not be read or decoded. The write-side variants
+            // cannot reach a probe outcome today, but the match stays exhaustive
+            // so a new `StateError` is a compile error instead of silently
+            // becoming "unreadable".
+            StateError::NotFound(_)
+            | StateError::Open(_)
+            | StateError::Save(_)
+            | StateError::Remove(_)
+            | StateError::Decode(_)
+            | StateError::Encode(_) => match policy.unreadable {
                 Recovery::Fresh => Fate::Fresh,
                 Recovery::Fail => Fate::Fail,
             },
@@ -102,6 +111,11 @@ const fn decide(policy: StartPolicy, outcome: &ResumeOutcome) -> Fate {
 /// One `Ctx` controls one run at a time: starting a second run with the same
 /// handle replaces the first run's session for the control methods, and the
 /// first run clears only the session it attached.
+///
+/// The cancellation token is permanent: once [`cancel`](Self::cancel) fires, the
+/// handle stays cancelled for every later run built on it. Start each run from a
+/// fresh [`Ctx::new`] (or a fresh token via [`Ctx::with_token`]) instead of
+/// reusing a cancelled handle.
 ///
 /// The engine session does not exist until the pipeline is built, so a
 /// [`set_threads`](Self::set_threads) or [`set_min_chunk_size`](Self::set_min_chunk_size)
@@ -155,7 +169,8 @@ impl Ctx {
 
     /// Cancel the run. A run that has not recorded any byte yet drops the empty
     /// `.part`/`.fd` pair it created; otherwise both files stay on disk for a
-    /// later resume.
+    /// later resume. The token is cancelled permanently: this handle cannot
+    /// start a later run, only observe the cancellation.
     pub fn cancel(&self) {
         self.token.cancel();
     }
@@ -251,7 +266,12 @@ impl Default for Ctx {
 /// [`set_threads`](Self::set_threads) and [`abort`](Self::abort) delegate to it.
 /// Await it (it is a [`Future`](std::future::Future)) to get the
 /// [`TerminationReason`]; the run also reports on the event channel and ends with
-/// exactly one [`Event::Terminated`].
+/// exactly one [`Event::Terminated`] (unless the run panics, in which case the
+/// channel closes without one and this handle resolves to `Failed`).
+///
+/// Dropping the handle **detaches** the run: it keeps downloading until it
+/// finishes or is cancelled, and its events keep flowing while `tx` is alive.
+/// Call [`abort`](Self::abort) (or cancel the `Ctx`) to stop it.
 #[derive(Debug)]
 pub struct RunHandle {
     join: JoinHandle<TerminationReason>,
@@ -325,14 +345,21 @@ pub fn run(prepared: PreparedRun, policy: impl Into<StartPolicy>, tx: Tx, ctx: &
 /// Everything a resolved run needs before it starts. Currently assembled field
 /// by field in [`Ready::start`](crate::Ready::start); named here so the run entry
 /// points take one argument instead of ten.
+///
+/// The fields are crate-private: [`Ready`](crate::Ready) is the only place that
+/// builds one, so the record, its configuration and the name layer that resolved
+/// the output always come from the same plan.
 pub struct PreparedRun {
-    pub record: Record,
-    pub origin_config: PartialConfig,
-    pub fd_path: Option<PathBuf>,
-    pub final_path: PathBuf,
-    pub info: UrlInfo,
-    pub resp: Response,
-    pub outcome: ResumeOutcome,
+    pub(crate) record: Record,
+    pub(crate) origin_config: PartialConfig,
+    pub(crate) fd_path: Option<PathBuf>,
+    pub(crate) final_path: PathBuf,
+    pub(crate) info: UrlInfo,
+    pub(crate) resp: Response,
+    pub(crate) outcome: ResumeOutcome,
+    /// The name layer that resolved `final_path`, kept so a fresh fallback still
+    /// writes the same output name into the `.fd`.
+    pub(crate) name: Option<RecordedName>,
     /// The store the probe used, shared with every client the run builds.
     pub(crate) cookie_store: CookieStore,
 }
@@ -626,12 +653,13 @@ fn claim_or_report(fd_path: &Path, tx: &Tx) -> Result<Claim, TerminationReason> 
 
 /// Refuse a `.fd`/`.part`/output triple that is not three distinct paths.
 ///
-/// [`crate::State::build`] already rejects such a plan; this catches a
-/// hand-assembled [`PreparedRun`], whose fields are public. An `.fd` that is
-/// also its own `.part` would let the sink overwrite the state, and an output
-/// equal to the `.fd` would make `finalize`'s rename replace the state with the
-/// finished file. The invariant is a debug assertion; a release build reports
-/// [`Event::BuildPusherError`] and fails instead of corrupting either file.
+/// [`crate::State::build`] already rejects such a plan; this repeats the check
+/// where the pair is actually provisioned, so a future change to the derivation
+/// cannot quietly collide them. An `.fd` that is also its own `.part` would let
+/// the sink overwrite the state, and an output equal to the `.fd` would make
+/// `finalize`'s rename replace the state with the finished file. The invariant is
+/// a debug assertion; a release build reports [`Event::BuildPusherError`] and
+/// fails instead of corrupting either file.
 fn ensure_distinct_paths(
     fd_path: &Path,
     tmp_path: &Path,
