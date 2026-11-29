@@ -41,8 +41,8 @@ pub enum StealOutcome {
     NoWork,
     /// The caller was registered but `task` is not its registered task, or `id`
     /// matches no registered worker. The caller's registration and `*task` are
-    /// untouched and no work is handed out; dead registrations are still swept,
-    /// as at the start of every queue operation.
+    /// untouched and no work is handed out; dead registrations are still swept
+    /// first, because `steal` reaps them before it authenticates the caller.
     Unregistered,
 }
 
@@ -1366,10 +1366,10 @@ mod tests {
     }
 
     /// `Unregistered` touches nothing belonging to the caller, but the liveness
-    /// sweep that opens every queue operation still runs: a dead registration is
-    /// reaped and its unclaimed range moves to `waiting` before the caller is
-    /// rejected. A caller that reads the outcome as "the queue was not touched"
-    /// would misjudge the pool.
+    /// sweep that opens `steal` still runs: a dead registration is reaped and its
+    /// unclaimed range moves to `waiting` before the caller is rejected. A caller
+    /// that reads the outcome as "the queue was not touched" would misjudge the
+    /// pool.
     #[test]
     fn steal_unregistered_still_reaps_a_dead_peer() {
         let ex = SyncExecutor::new();
