@@ -1,7 +1,7 @@
 //! Builds the pull/push pipeline for a `.part` file.
 
 use super::open_existing;
-use crate::{Config, Event, Tx, WriteMethod, utils::build_header};
+use crate::{Config, Event, Tx, WriteMethod, utils::build_download_header};
 use fast_down::{
     BoxPusher, CacheFilePusher, MmapFilePusher, UrlInfo,
     fast_puller::{CookieStore, FastDownPuller, FastDownPullerOptions},
@@ -24,6 +24,11 @@ use tokio_util::sync::CancellationToken;
 ///   the writer: on 64-bit targets a resumable `info.fast_download` download
 ///   with [`WriteMethod::Mmap`] uses [`MmapFilePusher`]; otherwise
 ///   [`CacheFilePusher`] (buffered + out-of-order reordering).
+/// * `requested_url` is the URL the caller resolved. The request itself goes to
+///   `info.final_url` (the redirect target), so credentials in `config.headers`
+///   (`Authorization`, `Cookie`) are dropped when the two are on different
+///   origins — the prefetch already strips them across an origin boundary, and
+///   rebuilding the client on the target must not put them back.
 /// * `resp` is the prefetch response, reused to seed the first range request.
 /// * `path` is the `.part` file to write; `tx` receives error events.
 ///
@@ -33,6 +38,7 @@ use tokio_util::sync::CancellationToken;
 pub async fn build_pipeline(
     config: &Config,
     info: &UrlInfo,
+    requested_url: &url::Url,
     resp: Response,
     path: &Path,
     tx: &Tx,
@@ -45,7 +51,8 @@ pub async fn build_pipeline(
             // Report rejected headers here: this map is built from the run's
             // merged config, so it covers every header the download request
             // would carry (the prefetch probe only sees the caller's layer).
-            let (headers, invalid) = build_header(&config.headers);
+            let (headers, invalid) =
+                build_download_header(&config.headers, requested_url, &info.final_url);
             for name in invalid {
                 let _ = tx.send(Event::InvalidHeader(name));
             }

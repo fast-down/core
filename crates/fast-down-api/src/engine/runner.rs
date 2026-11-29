@@ -459,8 +459,18 @@ async fn drive(
 
     // 3. Build the run config and the pull/push pipeline.
     let config = record.config.clone().build();
-    let (puller, pusher) =
-        match build_pipeline(&config, &info, resp, &tmp_path, tx, token, cookie_store).await {
+    let (puller, pusher) = match build_pipeline(
+        &config,
+        &info,
+        &record.url,
+        resp,
+        &tmp_path,
+        tx,
+        token,
+        cookie_store,
+    )
+    .await
+    {
             // `None` means the run was cancelled mid-build; a cancel must report
             // as such, not as a build failure. The pair this run just created holds
             // no bytes, so drop it rather than leave a 0% "resumable" task behind.
