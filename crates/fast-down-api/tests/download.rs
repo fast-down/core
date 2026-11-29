@@ -418,6 +418,50 @@ async fn fresh_download_completes_and_renames() {
     );
 }
 
+/// Progress belongs to the `.fd`, never to the caller: `build` reports a fresh
+/// plan with an empty record, and a caller that edits the public `record`
+/// before starting must not seed the download with ranges nothing on disk holds.
+/// The engine would skip those bytes, the sink would leave zeros there, and the
+/// run would still report completion.
+#[tokio::test(flavor = "multi_thread")]
+async fn progress_added_to_the_plan_cannot_seed_a_fresh_run() {
+    let payload: Vec<u8> = (0..FILE_SIZE).map(|i| (i * 5 % 251) as u8).collect();
+    let (_server, url) = start_server(payload.clone(), "v1", true).await;
+    let dir = temp_dir("injected_progress");
+
+    let (tx, rx) = create_channel();
+    let ctx = Ctx::new();
+    let mut ready = State::new(Url::parse(&url).unwrap(), make_config(&dir))
+        .build(&tx)
+        .await
+        .expect("build");
+    assert!(matches!(&ready.outcome, ResumeOutcome::Fresh));
+    assert!(
+        ready.fd_path.is_none(),
+        "a new download has no pair picked yet"
+    );
+    ready.record.set_progress(vec![0..PARTIAL]);
+    assert_eq!(
+        ready.progress(),
+        vec![0..PARTIAL],
+        "precondition: the plan now claims progress"
+    );
+
+    let out_path = ready.final_path.clone();
+    let drain = tokio::spawn(run_to_end(rx));
+    let _handle = ready.start(StartMode::Auto, tx, &ctx);
+    assert_eq!(drain.await.unwrap(), TerminationReason::Completed);
+    let got = tokio::fs::read(&out_path).await.expect("read final file");
+    assert!(
+        got[..PARTIAL as usize] == payload[..PARTIAL as usize],
+        "the bytes the plan claimed must be fetched from the remote, not left as zeros"
+    );
+    assert!(
+        got == payload,
+        "the whole file must match the served bytes, not a claimed prefix plus the rest"
+    );
+}
+
 /// A `.fd` left behind without its `.part` has nothing safe to continue, but it
 /// still names the pair. A fresh start must reuse that `.fd` instead of leaving
 /// it orphaned under a new `name (1)` stem.
