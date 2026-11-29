@@ -5,14 +5,20 @@ use crate::ProgressEntry;
 
 /// Iterator that yields the *gaps* (non-downloaded ranges) from a list of [`ProgressEntry`]s.
 ///
-/// Entries shorter than `window` are merged into adjacent gaps to reduce fragmentation.
+/// Entries shorter than `window` are merged into adjacent gaps to reduce fragmentation:
+/// such a short entry is treated as *missing* and included in a gap, so it is
+/// downloaded again in one piece instead of resuming from (and issuing a request
+/// for) every tiny fragment. Entries at or above `window` are kept as downloaded.
+/// Gaps themselves are never filtered by `window`.
 ///
 /// # Preconditions
 ///
 /// The input entries must be **sorted by `start` and non-overlapping**, as produced by
 /// [`Merge::merge_progress`](crate::Merge::merge_progress). Unsorted or overlapping input
 /// makes the iterator emit nonsensical reversed gaps; a `debug_assert` catches it in
-/// debug builds. Reversed entries (`start > end`) are tolerated and ignored.
+/// debug builds. Reversed entries (`start > end`) are tolerated and ignored, and
+/// entries reaching past `total_size` are clamped to it, so the output never
+/// leaves `0..total_size`.
 ///
 /// The iterator is fused even when `I` is not: once it returns `None` it keeps
 /// returning `None`, so a late item from a non-fused inner iterator cannot
@@ -63,14 +69,25 @@ where
                  after a range ending at {last_end}; merge the input first"
             );
             last_end = range.end;
-            if range.start == gap_start {
-                gap_start = range.end;
+            // A `.fd` written for a larger file (or a hand-built range) may run
+            // past the source. Clamping both ends keeps every emitted gap inside
+            // `0..total_size`, so a worker never requests a range the server
+            // cannot satisfy.
+            let start = range.start.min(self.total_size);
+            let end = range.end.min(self.total_size);
+            if start == gap_start {
+                gap_start = end;
                 continue;
             }
-            let len = range.end.saturating_sub(range.start);
+            let len = end.saturating_sub(start);
             if len >= self.window {
-                self.prev_end = range.end;
-                return Some(gap_start..range.start);
+                self.prev_end = end;
+                if gap_start < start {
+                    return Some(gap_start..start);
+                }
+                // The range contributed nothing new (it was entirely beyond the
+                // file), so there is no gap to hand out.
+                gap_start = end;
             }
         }
         // Every path ends the iteration here, so the cursor always reaches the
@@ -287,5 +304,38 @@ mod tests {
     fn invert_unsorted_input_fails_fast() {
         // Same for unsorted input.
         let _ = invert_vec(&[10..20, 0..5], 20, 1);
+    }
+
+    #[test]
+    fn invert_clamps_entries_past_total_size() {
+        // A `.fd` recorded against a larger file: the trailing range runs past
+        // the end. The gap before it must still be emitted, and no gap past
+        // `total_size` may be produced.
+        assert_eq!(invert_vec(&[0..10, 40..50], 30, 1), [10..30]);
+        // An entry entirely past the end covers nothing, so the whole file is
+        // still a gap.
+        assert_eq!(invert_vec(&[40..50], 30, 1), [0..30]);
+        // A short entry past the end must not swallow the real gap either.
+        assert_eq!(invert_vec(&[40..42], 30, 5), [0..30]);
+    }
+
+    #[test]
+    fn invert_clamped_entry_touching_total_size_is_absorbed() {
+        // The entry reaches exactly to `total_size`: the gap before it is real,
+        // and the trailing gap is empty rather than reversed.
+        let mut it = invert([0..10, 25..40].iter().cloned(), 30, 1);
+        assert_eq!(it.next(), Some(10..25));
+        assert_eq!(it.next(), None);
+    }
+
+    #[test]
+    fn invert_total_size_u64_max() {
+        // Endpoints at the very top of the range must not overflow.
+        assert_eq!(invert_vec(&[0..10], u64::MAX, 1), [10..u64::MAX]);
+        assert_eq!(invert_vec(&[0..u64::MAX], u64::MAX, 1), []);
+        assert_eq!(
+            invert_vec(&[u64::MAX - 5..u64::MAX], u64::MAX, 1),
+            [0..u64::MAX - 5]
+        );
     }
 }
