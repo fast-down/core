@@ -230,6 +230,10 @@ pub struct Config {
     /// once this many pile up the run is cancelled and the download is reported
     /// as incomplete.
     ///
+    /// Only the single-stream path is bounded. A ranged (`fast_download`)
+    /// download runs several workers and has no equivalent counter, so an
+    /// unproductive source there is stopped by [`Config::stall_timeout`] alone.
+    ///
     /// `0` disables the bound, leaving [`Config::stall_timeout`] as the only
     /// limit.
     #[config(default = 3)]
