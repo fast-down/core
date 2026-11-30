@@ -34,12 +34,18 @@ pub enum Event {
     /// request that outlived its time budget, a response that cannot be used as
     /// the resource's bytes, etc.).
     ///
-    /// Emitted once per attempt that still has one left: the engine retries up
-    /// to [`crate::Config::retry_times`], so this event does not mean the
-    /// download has failed. The attempt that exhausts the budget is returned
-    /// from [`State::build`](crate::State::build) as
-    /// [`PlanError::Prefetch`](crate::PlanError::Prefetch) instead; that one is
-    /// fatal.
+    /// [`State::build`](crate::State::build) emits it once per attempt that
+    /// still has one left: the engine retries up to
+    /// [`crate::Config::retry_times`], so this event does not mean the download
+    /// has failed. The attempt that exhausts the budget is returned from
+    /// `build` as [`PlanError::Prefetch`](crate::PlanError::Prefetch) instead;
+    /// that one is fatal.
+    ///
+    /// A [`Queue`](crate::Queue) task is the exception: the queue publishes the
+    /// fatal error through [`PlanError::emit`](crate::PlanError::emit), which
+    /// maps it to this same event, so a task's *last* `PrefetchError` is
+    /// followed immediately by `Terminated(Failed)` and must not be treated as
+    /// "will be retried". With `retry_times = 1` that is the only one emitted.
     PrefetchError(HttpError<SmartRedirectClient>),
     /// Failed to compute the output / `.part` / `.fd` paths.
     ///
