@@ -27,6 +27,12 @@ pub enum ResumeOutcome {
     Resumable,
     /// State exists but cannot be continued (the remote changed, or the
     /// `.part` is truncated). What `start` does is up to the caller's mode.
+    ///
+    /// [`record`](Ready::record) keeps the recorded progress for every mismatch
+    /// except [`StateError::NotResumable`]: a server without range support cannot
+    /// resume at all, so that plan carries the caller's configuration and no
+    /// ranges, while the others stay inspectable (and continuable, when the policy
+    /// forces it). Read [`progress`](Ready::progress) instead of assuming either.
     Mismatch(StateError),
 }
 
