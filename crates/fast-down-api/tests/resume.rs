@@ -2238,6 +2238,10 @@ async fn test_resume_disabled_ignores_valid_state() {
 /// location says nothing about whose progress may be trusted, and the run adopts
 /// none of it. Claiming a new stem instead would abandon the interrupted
 /// `.part` (and every byte in it) for good, and each later run would do the same.
+///
+/// The bytes already in the `.part` are overwritten with [`RECORDED_SENTINEL`]
+/// first: the served payload is uniform, so only a run that actually refetched
+/// them can leave the file matching the remote.
 #[tokio::test]
 async fn test_resume_disabled_reuses_the_probed_pair() {
     let dir = temp_dir("resume_disabled_reuse");
@@ -2253,6 +2257,19 @@ async fn test_resume_disabled_reuses_the_probed_pair() {
         fd.exists() && part.exists(),
         "precondition: an interrupted pair must be on disk"
     );
+
+    // Poison every byte the interrupted run recorded as downloaded: reusing that
+    // progress would keep the sentinel instead of fetching the real bytes.
+    let record = Record::load(&fd).await.expect("read the interrupted .fd");
+    let mut bytes = tokio::fs::read(&part)
+        .await
+        .expect("read the interrupted .part");
+    for range in record.progress() {
+        bytes[range.start as usize..range.end as usize].fill(RECORDED_SENTINEL);
+    }
+    tokio::fs::write(&part, &bytes)
+        .await
+        .expect("rewrite the poisoned .part");
 
     let mut cfg = make_config(&dir);
     cfg.resume = Some(false);
@@ -2272,7 +2289,11 @@ async fn test_resume_disabled_reuses_the_probed_pair() {
         "download() must complete"
     );
     let got = tokio::fs::read(&final_path).await.expect("read final file");
-    assert_eq!(got, original_bytes(), "content mismatch");
+    assert_eq!(
+        got,
+        original_bytes(),
+        "the sentinel bytes must be refetched from the remote, not kept"
+    );
     assert!(
         !fd.exists() && !part.exists(),
         "the reused pair is consumed instead of being orphaned"
