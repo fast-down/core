@@ -33,12 +33,9 @@ impl Merge for Vec<ProgressEntry> {
         if new.start >= new.end {
             return;
         }
-        let i = self.partition_point(|x| x.end < new.start);
+        let mut i = self.partition_point(|x| x.end < new.start);
         if i == self.len() {
             self.push(new);
-            return;
-        }
-        if self[i].start <= new.start && self[i].end >= new.end {
             return;
         }
         let mut current_merge = new;
@@ -51,6 +48,16 @@ impl Merge for Vec<ProgressEntry> {
             current_merge.start = current_merge.start.min(entry.start);
             current_merge.end = current_merge.end.max(entry.end);
             j += 1;
+        }
+        // Absorb the entries before the first one the forward scan touched. A
+        // list passed in by a caller is allowed to have touching neighbours
+        // (`w[0].end <= w[1].start`), and the forward scan starts at the first
+        // entry that overlaps `new`, so without this pass `[0..50, 50..100]`
+        // would keep two entries for a range that is one contiguous run.
+        while i > 0 && self[i - 1].end >= current_merge.start {
+            i -= 1;
+            current_merge.start = current_merge.start.min(self[i].start);
+            current_merge.end = current_merge.end.max(self[i].end);
         }
         if j > i {
             self.drain(i..j);
@@ -330,5 +337,25 @@ mod tests {
         let mut v = vec![0..10, 10..20];
         v.merge_progress(5..15);
         assert_eq!(v, vec![0..20]);
+    }
+
+    #[test]
+    fn merge_absorbs_a_touching_neighbour_behind_the_insertion_point() {
+        #![allow(clippy::single_range_in_vec_init)]
+        // The insertion point is the first entry that overlaps `new`, so a
+        // contained range used to leave the touching neighbour before it as a
+        // separate entry. Both sides must collapse into one run.
+        let mut v = vec![0..50, 50..100];
+        v.merge_progress(60..70);
+        assert_eq!(v, vec![0..100]);
+
+        let mut w = vec![0..50, 50..100];
+        w.merge_progress(10..20);
+        assert_eq!(w, vec![0..100]);
+
+        // A range inserted between two touching entries also joins both.
+        let mut u = vec![0..50, 50..100];
+        u.merge_progress(25..75);
+        assert_eq!(u, vec![0..100]);
     }
 }
