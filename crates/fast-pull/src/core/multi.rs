@@ -369,10 +369,10 @@ where
                     break 'task;
                 }
                 let _ = tx.send(Event::Pulling(id));
-                // Both bounds come from the same snapshot (`start` is
-                // `current.start`), so a steal that moves `end` between two loads
-                // cannot produce a range mixing an older start with a newer end.
-                let download_range = start..current.end;
+                // `current` is the single snapshot: `start` is derived from it and
+                // `end` is read from it, so a steal that moves the cursor between
+                // two loads cannot produce a range mixing an older start with a
+                // newer end.
                 let mut stream = 'attempt: {
                     // The `select!` result may borrow `puller` through the stream it
                     // returns, so it lives in its own scope: that borrow ends here and
@@ -384,7 +384,7 @@ where
                             // an always-ready `sleep(ZERO)` that would win every
                             // poll and flood the session with `PullTimeout`.
                             () = tokio::time::sleep(pull_timeout), if !pull_timeout.is_zero() => None,
-                            t = puller.pull(Some(&download_range)) => Some(t)
+                            t = puller.pull(Some(&current)) => Some(t)
                         };
                         match t {
                             Some(Ok(stream)) => break 'attempt stream,
@@ -462,15 +462,14 @@ where
                         Ok(None) => {
                             // The stream ended without finishing the range, so the
                             // worker re-requests it (unlike `single`, where
-                            // `Ok(None)` ends the download). Back off and rebuild the
-                            // puller first, like the error paths: a server that keeps
+                            // `Ok(None)` ends the download). Back off before
+                            // rebuilding, like the error paths: a server that keeps
                             // answering with an empty body would otherwise be hit once
                             // per request round trip. A zero gap still yields, because
                             // an immediately-ready stream would leave the stall
                             // watchdog — and cancellation — no chance to run on a
                             // single-threaded runtime.
                             drop(stream);
-                            puller = puller.clone();
                             if cfg_retry_gap.is_zero() {
                                 tokio::select! {
                                     () = worker_token.cancelled() => break 'task,
@@ -482,6 +481,10 @@ where
                                     () = tokio::time::sleep(cfg_retry_gap) => {}
                                 }
                             }
+                            // Rebuild after the wait, so cancelling during it does
+                            // not pay for a client that will never be used, and the
+                            // next attempt gets one that is fresh when it needs it.
+                            puller = puller.clone();
                             continue 'task;
                         }
                         Err((e, retry_gap)) => {
