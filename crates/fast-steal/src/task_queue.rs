@@ -2071,10 +2071,10 @@ mod tests {
     /// A speculative sharer aliases its twin's progress cursor (same `state`
     /// pointer). When the shrink aborts the sharer and pushes its task into
     /// `waiting`, that reclaimed task still points at the *surviving* twin's
-    /// cursor. The next `steal` to drain it calls `take()` on the shared cursor:
-    /// `take()` atomically claims the remaining range for the new worker and
-    /// empties the shared cursor, so the survivor twin exits cleanly on its next
-    /// `safe_add_start` and the range is executed exactly once.
+    /// cursor. The next `steal` or growth to drain it calls `take()` on the
+    /// shared cursor: `take()` atomically claims the remaining range for the new
+    /// worker and empties the shared cursor, so the survivor twin exits cleanly on
+    /// its next `safe_add_start` and the range is executed exactly once.
     ///
     /// This guards against a regression where the handoff would be "fixed" by
     /// dropping the reclaimed task — which would instead LOSE the remaining work
@@ -2103,7 +2103,8 @@ mod tests {
         let survivor = guard.running[0].0.clone();
 
         // The reclaimed waiting task aliases the *still-running* survivor's
-        // cursor. Whoever steals it next re-executes the survivor's range.
+        // cursor. Whoever drains it next -- a `steal` or a growth -- takes that
+        // cursor over rather than copying it.
         assert_eq!(
             guard.waiting.len(),
             1,
@@ -2111,7 +2112,21 @@ mod tests {
         );
         assert!(
             guard.waiting[0].same_cursor(&survivor),
-            "reclaimed task shares the survivor's cursor; steal's take() handshake transfers it safely"
+            "reclaimed task shares the survivor's cursor; the take() handshake transfers it safely"
+        );
+        drop(guard);
+
+        // Grow again: the new worker drains `waiting` by taking the shared
+        // cursor's remainder and gets it on a fresh cursor, while the survivor's
+        // cursor is emptied underneath it. The range is handed over, not
+        // executed twice.
+        q.set_threads(2, 10, Some(&ex)).unwrap();
+        let handoff = ex.task_of(2);
+        assert_eq!(handoff.get(), 5..10, "the new worker takes the remainder");
+        assert_eq!(survivor.get(), 5..5, "the survivor's cursor was emptied");
+        assert!(
+            !handoff.same_cursor(&survivor),
+            "the new worker owns a fresh cursor, not the survivor's"
         );
     }
 
