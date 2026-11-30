@@ -50,6 +50,25 @@ pub enum StateError {
         /// Size implied by the recorded progress.
         recorded_size: u64,
     },
+    /// The `.part` could not be measured, so its recorded progress cannot be
+    /// verified.
+    ///
+    /// Not [`StateError::Truncated`] and not "nothing to continue": the file may
+    /// still hold every recorded byte, and the failure is usually transient
+    /// (permissions, a network share that went away, a sharing violation). The
+    /// run refuses and keeps the state, so a later retry can resume from it
+    /// instead of downloading the file again.
+    #[error(
+        "the .part could not be read ({kind:?}), so its recorded progress cannot be \
+         verified: {}",
+        path.display()
+    )]
+    PartUnreadable {
+        /// Path of the `.part` that could not be measured.
+        path: PathBuf,
+        /// Why the metadata call failed.
+        kind: std::io::ErrorKind,
+    },
     /// The server does not support ranged requests, so resume is impossible.
     #[error("server does not support resumable (range) requests")]
     NotResumable,
@@ -198,6 +217,14 @@ mod tests {
             .force_safe()
         );
         assert!(!StateError::NotResumable.force_safe());
+        assert!(
+            !StateError::PartUnreadable {
+                path: std::path::PathBuf::from("out.part"),
+                kind: std::io::ErrorKind::PermissionDenied,
+            }
+            .force_safe(),
+            "an unmeasurable .part cannot be proven to hold the recorded bytes"
+        );
         assert!(!StateError::NotFound(std::path::PathBuf::from("x.fd")).force_safe());
     }
 

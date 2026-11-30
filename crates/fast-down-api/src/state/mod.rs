@@ -510,6 +510,17 @@ async fn classify(
                 }),
             );
         }
+        // The file could not be measured, so its progress cannot be verified.
+        // Treating that as "nothing to continue" would replace the pair and
+        // overwrite the `.fd`, discarding progress that is probably still valid
+        // after a transient failure; the run keeps the old record instead and
+        // lets the start policy decide.
+        PartState::Unreadable { kind } => {
+            return (
+                old,
+                ResumeOutcome::Mismatch(StateError::PartUnreadable { path: tmp, kind }),
+            );
+        }
         // Nothing to continue: the `.part` is gone, or no progress is recorded
         // (whatever the file holds). There is no byte to splice, so downloading
         // the whole file over the same location is safe whatever the identity or
@@ -788,29 +799,40 @@ mod tests {
             "a fresh record must not keep progress no `.part` holds"
         );
 
-        // Bytes in the `.part` without recorded progress are `Empty`: an
-        // unanswered probe has nothing to protect either.
+        // Bytes in the `.part` without recorded progress are `Empty`: neither an
+        // unanswered probe nor a server without ranges has anything to protect.
+        // Both verdicts are checked separately so moving the `Empty` check after
+        // either one fails here.
         std::fs::write(&part, vec![0u8; 32]).unwrap();
-        let mut record = Record::new(url(), PartialConfig::default());
-        record.size = 100;
-        record.etag = Some("e".into());
-        let mut remote = info(100);
-        remote.range_probe = RangeProbe::Unknown;
-        remote.fast_download = false;
-        let (_, outcome) = classify(
-            record,
-            &url(),
-            &remote,
-            &PartialConfig::default(),
-            None,
-            &fd,
-            fresh_record,
-        )
-        .await;
-        assert!(
-            matches!(outcome, ResumeOutcome::Fresh),
-            "an unknown probe over unrecorded bytes must not refuse the run, got {outcome:?}"
-        );
+        let mut unknown_probe = info(100);
+        unknown_probe.range_probe = RangeProbe::Unknown;
+        let mut no_ranges = info(100);
+        no_ranges.fast_download = false;
+        for remote in [unknown_probe, no_ranges] {
+            let mut record = Record::new(url(), PartialConfig::default());
+            record.size = 100;
+            record.etag = Some("e".into());
+            let (fresh, outcome) = classify(
+                record,
+                &url(),
+                &remote,
+                &PartialConfig::default(),
+                None,
+                &fd,
+                fresh_record,
+            )
+            .await;
+            assert!(
+                matches!(outcome, ResumeOutcome::Fresh),
+                "unrecorded bytes must stay fresh (probe={:?}, fast_download={}), got {outcome:?}",
+                remote.range_probe,
+                remote.fast_download
+            );
+            assert!(
+                fresh.progress().is_empty(),
+                "a fresh record must not keep progress the `.part` does not account for"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -844,6 +866,46 @@ mod tests {
             record.progress().len(),
             0,
             "unrecorded bytes must not count as progress"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `.part` that cannot be measured is not a missing `.part`: reporting it
+    /// as one would make `build` replace the pair and overwrite the `.fd`,
+    /// discarding progress that a transient failure left intact.
+    #[tokio::test]
+    async fn an_unmeasurable_part_is_a_mismatch_and_keeps_the_progress() {
+        let dir = temp_dir("unreadable_part");
+        // A name the OS refuses to look up: the stat fails without `NotFound`.
+        let fd = dir.join("bad\u{0}name.fd");
+
+        let mut record = Record::new(url(), PartialConfig::default());
+        record.size = 100;
+        record.etag = Some("e".into());
+        record.set_progress(vec![0..64]);
+
+        let (kept, outcome) = classify(
+            record,
+            &url(),
+            &info(100),
+            &PartialConfig::default(),
+            None,
+            &fd,
+            fresh_record,
+        )
+        .await;
+        match outcome {
+            ResumeOutcome::Mismatch(StateError::PartUnreadable { kind, .. }) => assert_ne!(
+                kind,
+                std::io::ErrorKind::NotFound,
+                "`NotFound` alone is `Missing`, not `PartUnreadable`"
+            ),
+            other => panic!("an unmeasurable .part must be its own mismatch, got {other:?}"),
+        }
+        assert_eq!(
+            kept.progress(),
+            [0..64],
+            "an unmeasurable .part must not clear the recorded progress"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
