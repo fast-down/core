@@ -310,17 +310,19 @@ async fn is_support_range<Client: HttpClient>(
                     return ProbeAnswer::Unsupported;
                 }
                 let range = zero_range_answer(resp.headers());
-                if range.is_some() {
-                    // Read the one-byte body before dropping the response: an
-                    // unread body keeps its connection out of the client's pool,
-                    // so the probe would cost the download a fresh connection for
-                    // nothing. Only the ranged answer is drained — a `200` here
-                    // is the whole resource, and reading it just to discard it
-                    // would download the file twice.
-                    let span = range.and_then(ContentRange::span_len);
-                    discard_body(&mut resp, span, deadline).await;
-                }
-                return range.map_or(ProbeAnswer::Unsupported, ProbeAnswer::Supported);
+                return match range {
+                    Some(range) => {
+                        // Read the one-byte body before dropping the response: an
+                        // unread body keeps its connection out of the client's pool,
+                        // so the probe would cost the download a fresh connection for
+                        // nothing. Only the ranged answer is drained — a `200` here
+                        // is the whole resource, and reading it just to discard it
+                        // would download the file twice.
+                        discard_body(&mut resp, range.span_len(), deadline).await;
+                        ProbeAnswer::Supported(range)
+                    }
+                    None => ProbeAnswer::Unsupported,
+                };
             }
             // Retries exhausted: the caller keeps the download alive as a
             // single stream instead of failing on an advisory probe, but the plan
