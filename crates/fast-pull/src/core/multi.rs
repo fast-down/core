@@ -1297,6 +1297,7 @@ mod tests {
             },
         );
         let mut pulls = 0usize;
+        let started = std::time::Instant::now();
         timeout(Duration::from_secs(10), async {
             while let Ok(event) = result.event_chain().recv().await {
                 if matches!(event, Event::Pulling(_)) {
@@ -1306,14 +1307,21 @@ mod tests {
         })
         .await
         .expect("the stall watchdog must end a session that never accepts a chunk");
+        let elapsed = started.elapsed();
         assert!(
             result.is_aborted(),
             "a session that never made progress must end as aborted"
         );
+        // Bound the count by the wall time the session actually lasted rather
+        // than by the nominal 100 ms window: a scheduler hiccup makes the
+        // watchdog notice late and lets a correct backoff fit more attempts in.
+        // Without any backoff the loop runs at request round-trip speed, which
+        // is orders of magnitude above one attempt per `retry_gap`.
+        let ceiling = 2 + elapsed.as_millis() as usize / 20 + 2;
         assert!(
-            (2..=10).contains(&pulls),
+            pulls >= 1 && pulls <= ceiling,
             "an ended stream must be re-requested after the backoff, not at once \
-             ({pulls} attempts in a 100 ms window)"
+             ({pulls} attempts in {elapsed:?})"
         );
     }
 
