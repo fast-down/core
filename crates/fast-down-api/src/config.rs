@@ -36,8 +36,10 @@ pub struct Config {
     /// Derive the output file name from the response's name and content type.
     pub parse_filename: bool,
 
-    /// Output file name. Used as-is unless [`Config::parse_filename`] also
-    /// treats it as a template.
+    /// Output file name. Used as the output name after the platform's file-name
+    /// rules are applied — invalid characters are replaced and the name is
+    /// capped at 248 characters — unless [`Config::parse_filename`] also treats
+    /// it as a template.
     ///
     /// With [`Config::parse_filename`] enabled, the template is expanded in two
     /// passes:

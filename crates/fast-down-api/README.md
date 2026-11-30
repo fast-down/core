@@ -86,12 +86,14 @@ println!("ended: {:?}", handle.await);
 
 ### Naming the output file
 
-`PartialConfig::filename` is used verbatim unless `parse_filename` is also set.
-With `parse_filename`, it becomes a template expanded in two passes:
+`PartialConfig::filename` is the output name, after the platform's file-name
+rules are applied (invalid characters replaced, length capped at 248), unless
+`parse_filename` is also set — then it is a template, expanded in two passes:
 
 1. chrono `strftime` `%`-sequences against the **local** time — `%Y-%m-%d`
    becomes today's date.
-2. The `{...}` placeholders below, over the already-expanded string.
+2. The `{...}` placeholders below, in one pass over the already-expanded
+   string, so a placeholder that arrives inside a value stays literal.
 
 | Placeholder | Expands to |
 | ----------- | ---------- |
