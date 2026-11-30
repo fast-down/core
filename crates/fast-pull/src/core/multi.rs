@@ -98,16 +98,16 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
 ///
 /// An ended pull stream (`Ok(None)`) does **not** finish the download — it only
 /// ends that pull attempt. The worker waits out
-/// [`retry_gap`](DownloadOptions::retry_gap), rebuilds its puller, and re-requests
-/// the same range with the cursor where it stopped (re-reading the cursor, since
-/// a speculative twin may have advanced it). If the server keeps answering with
-/// an empty body, that loop has no attempt limit: no chunk is accepted, so the
-/// progress clock never beats and only
+/// [`retry_gap`](DownloadOptions::retry_gap) and re-requests the same range with
+/// the cursor where it stopped (re-reading the cursor, since a speculative twin
+/// may have advanced it). If the server keeps answering with an empty body, that
+/// loop has no attempt limit: no chunk is accepted, so the progress clock never
+/// beats and only
 /// [`stall_timeout`](DownloadOptions::stall_timeout) can end the session; the
 /// backoff merely paces the requests. With [`Duration::ZERO`] there the watchdog
-/// is not even spawned, so the worker re-requests the range forever. This is the opposite of
-/// [`download_single`](crate::single::download_single), where `Ok(None)` ends the
-/// whole download.
+/// is not even spawned, so the worker re-requests the range forever. This differs
+/// from [`download_single`](crate::single::download_single), where `Ok(None)`
+/// ends the download when the attempt reached as far as any earlier one.
 ///
 /// A panic in a worker or in the blocking push driver cancels the session
 /// instead of letting a truncated download look like a clean one: a dead worker

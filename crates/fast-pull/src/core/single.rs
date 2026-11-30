@@ -106,7 +106,8 @@ fn note_unproductive_attempt(
 /// attempt reached: the sink then still holds stale bytes past the end, which the
 /// new attempt did not overwrite. Reporting success would rename a corrupt file,
 /// so such an attempt is counted as unproductive (like a failed one) and the
-/// download restarts from byte 0 instead.
+/// download restarts from byte 0 instead, after
+/// [`retry_gap`](DownloadOptions::retry_gap) like every other restart.
 ///
 /// This differs from [`download_multi`](crate::multi::download_multi), where an
 /// ended stream only ends the pull attempt and the same range is requested again.
@@ -313,6 +314,13 @@ pub fn download_single<R: Puller, W: Pusher>(
                                 return;
                             }
                             drop(stream);
+                            // Pace the restart like the error paths: a source that
+                            // keeps ending its stream early would otherwise be
+                            // re-requested at round-trip speed, and with
+                            // `max_unproductive_attempts == 0` (retry forever) that
+                            // loop is bounded only by the stall watchdog, which
+                            // every delivered prefix keeps at bay.
+                            tokio::time::sleep(options.retry_gap).await;
                             puller = puller.clone();
                             continue 'redownload;
                         }
@@ -680,6 +688,7 @@ mod tests {
     use parking_lot::Mutex;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Instant;
 
     #[derive(Debug)]
     struct FatalErr;
@@ -1307,6 +1316,49 @@ mod tests {
             &**receive.lock(),
             good,
             "the early-ending attempt must not leave its stale tail behind"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_single_early_end_backs_off_before_restarting() {
+        // An attempt that ends early after a longer one restarts from byte 0.
+        // That restart must not be issued at round-trip speed: it is paced by
+        // `retry_gap` like the error paths, so a source that always truncates
+        // gets a handful of requests per backoff window instead of thousands.
+        let good = build_mock_data(4096);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let puller = ScriptedPuller::new(
+            &good,
+            &good,
+            &[(false, 1024, true), (false, 512, false)],
+            &attempts,
+        );
+        let pusher = MemPusher::with_capacity(good.len());
+        let result = download_single(
+            puller,
+            pusher,
+            DownloadOptions {
+                retry_gap: Duration::from_millis(20),
+                push_queue_cap: 1024,
+                stall_timeout: Duration::from_secs(60),
+                max_unproductive_attempts: 1000,
+            },
+        );
+        let started = Instant::now();
+        sleep(Duration::from_millis(120)).await;
+        let elapsed = started.elapsed();
+        let pulls = attempts.load(Ordering::SeqCst);
+        result.abort();
+        timeout(Duration::from_secs(5), async {
+            while result.event_chain().recv().await.is_ok() {}
+        })
+        .await
+        .expect("abort must end the session");
+        let ceiling = 2 + elapsed.as_millis() as usize / 20 + 2;
+        assert!(
+            (2..=ceiling).contains(&pulls),
+            "an early-ended stream must be restarted after the backoff, not at once \
+             ({pulls} attempts in {elapsed:?})"
         );
     }
 
