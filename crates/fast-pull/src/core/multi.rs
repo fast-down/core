@@ -45,8 +45,10 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
     /// Delay before retrying a failed pull or push.
     ///
     /// Also paces re-requesting a range whose pull stream ended before it was
-    /// complete ([`download_multi`] only; [`download_single`](crate::single::download_single)
-    /// ends the download instead).
+    /// complete: [`download_multi`] re-requests the unfinished range, and
+    /// [`download_single`](crate::single::download_single) restarts the stream
+    /// from byte 0 when an attempt stopped before the furthest byte an earlier
+    /// one had reached.
     ///
     /// [`Duration::ZERO`] disables the backoff: a failed pull or push is retried
     /// immediately, as fast as the loop can spin. Combined with a zero
