@@ -13,6 +13,19 @@ use futures::TryStreamExt;
 use std::sync::{Arc, OnceLock};
 use tokio_util::sync::CancellationToken;
 
+/// Whether a worker leaving the loop with `outcome` completed its range and
+/// should report [`Event::Finished`].
+///
+/// Only [`StealOutcome::NoWork`] means "ran out of work": the queue deregisters
+/// a worker that finds nothing to steal. [`StealOutcome::Unregistered`] means the
+/// registration is gone (a `set_threads` shrink reclaimed the range, or
+/// `Handle::is_self` misidentified the worker) — that range is *not* complete,
+/// it is waiting in the queue for another worker, so reporting it as finished
+/// would claim bytes this worker never pulled.
+const fn reports_finished(outcome: StealOutcome) -> bool {
+    matches!(outcome, StealOutcome::NoWork)
+}
+
 /// Options for a multi-threaded concurrent download.
 ///
 /// Controls chunk splitting, speculation, pull timeouts, and write queue capacity.
@@ -356,16 +369,21 @@ where
                 let mut start = current.start;
                 if start >= current.end {
                     let current_min = min_chunk_size.load(Ordering::Relaxed);
-                    if task_queue.steal(&id, &mut task, current_min, max_speculative)
-                        == StealOutcome::Refilled
-                    {
+                    let outcome =
+                        task_queue.steal(&id, &mut task, current_min, max_speculative);
+                    if outcome == StealOutcome::Refilled {
                         continue 'task;
                     }
                     // Only this exit means the worker ran out of work. Every
-                    // other one (abort, a shrink that reclaims the range, a twin
+                    // other one (abort, a shrink that reclaimed the range, a twin
                     // that drained it) leaves through another `break 'task`
-                    // above or below and must not report a completed range.
-                    let _ = tx.send(Event::Finished(id));
+                    // above or below and must not report a completed range. In
+                    // particular `Unregistered` is not "no work": the range it
+                    // was working on went back to `waiting` and is still being
+                    // downloaded by another worker.
+                    if reports_finished(outcome) {
+                        let _ = tx.send(Event::Finished(id));
+                    }
                     break 'task;
                 }
                 let _ = tx.send(Event::Pulling(id));
@@ -528,6 +546,16 @@ mod tests {
     use std::vec;
     use tokio::sync::watch;
     use tokio::time::{sleep, timeout};
+
+    #[test]
+    fn only_no_work_reports_a_finished_range() {
+        // `NoWork` is "the worker ran out of work". `Unregistered` is not: its
+        // range went back to the queue (a shrink, or a broken `Handle::is_self`)
+        // and is still being downloaded, so it must not be reported as finished.
+        assert!(reports_finished(StealOutcome::NoWork));
+        assert!(!reports_finished(StealOutcome::Refilled));
+        assert!(!reports_finished(StealOutcome::Unregistered));
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_concurrent_download() {
