@@ -17,10 +17,11 @@ pub enum Proxy<T> {
     No,
     /// Use the platform-configured system proxy.
     ///
-    /// Reading the platform settings (and the proxy environment variables) is
-    /// provided by the `reqwest` `system-proxy` feature, which the `fast-puller`
-    /// feature enables. Without it this variant builds a client that connects
-    /// directly.
+    /// Reading the platform settings is provided by the `reqwest`
+    /// `system-proxy` feature, which the `fast-puller` feature enables. Without
+    /// that feature the client still honours the proxy environment variables
+    /// (`HTTP_PROXY` / `HTTPS_PROXY`), because `reqwest` reads them by default;
+    /// only [`Proxy::No`] guarantees a direct connection.
     #[default]
     System,
     /// Use the given custom proxy URL.

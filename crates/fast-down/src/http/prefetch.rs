@@ -408,9 +408,12 @@ async fn discard_body<R: HttpResponse>(
 
 /// The `bytes 0-0/<size>` value a probe response carries, if any.
 ///
-/// Uses the same `ContentRange` parser as the downloader: a value the
-/// downloader reads an offset from must also count as range support here, or a
-/// large file silently degrades to a single stream.
+/// Uses the same [`ContentRange`] parser as the downloader but asks a narrower
+/// question: only the literal one-byte `0-0` answer to the probe's own
+/// `bytes=0-0` request counts as range support. A `bytes 0-5/<size>` value shows
+/// the server did not honour the requested end, so it must not open the fast
+/// path even though the downloader reads offset 0 from it. That difference is
+/// deliberate; `both_content_range_call_sites_read_the_same_offset` pins it.
 pub(super) fn zero_range_answer(headers: &impl HttpHeaders) -> Option<ContentRange> {
     headers
         .get("content-range")

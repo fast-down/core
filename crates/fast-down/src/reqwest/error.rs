@@ -81,8 +81,9 @@ impl std::ops::Deref for RequestError {
 /// Rendering it is safe to log: the `Display`/`Debug` output names the status,
 /// a URL without its query, and the header *names*. Header values and the URL's
 /// query routinely carry credentials (`Set-Cookie`, a presigned URL), so they
-/// are only reachable through [`header`](Self::header) and
-/// [`into_response`](Self::into_response).
+/// are only reachable through [`header`](Self::header), [`url`](Self::url) and
+/// [`into_response`](Self::into_response) — none of these accessors redacts
+/// them, so what a caller logs is the caller's choice.
 ///
 /// Reading stops at [`MAX_ERROR_BODY`] bytes: an error response belongs to the
 /// server, and a hostile or misconfigured one must not be able to make this
