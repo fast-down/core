@@ -305,8 +305,13 @@ async fn is_support_range<Client: HttpClient>(
                 // only for every range pull to fail with `ContentEncoding`,
                 // which the engine treats as retryable: the file would stall
                 // until the stall watchdog instead of degrading to one stream.
+                //
+                // The connection is abandoned, so the drain is only the byte the
+                // probe asked for: a coded `200` here is the whole resource, and
+                // reading 64 KiB of it before dropping it is the one case where
+                // the probe pays for data it throws away.
                 if content_encoding(resp.headers()).is_some() {
-                    discard_body(&mut resp, None, deadline).await;
+                    discard_body(&mut resp, Some(1), deadline).await;
                     return ProbeAnswer::Unsupported;
                 }
                 let range = zero_range_answer(resp.headers());
@@ -560,6 +565,8 @@ mod tests {
         metadata_range: Option<&'static str>,
         /// The complete length the probe's `Content-Range` names.
         probe_complete: u64,
+        /// Chunks the probe response's body hands out before ending.
+        probe_body_chunks: usize,
         /// Body chunks read off the responses handed to the caller.
         body_reads: Arc<AtomicUsize>,
     }
@@ -575,6 +582,7 @@ mod tests {
                 probe_encoding: None,
                 metadata_range: None,
                 probe_complete: 1024,
+                probe_body_chunks: 1,
                 body_reads: Arc::new(AtomicUsize::new(0)),
             }
         }
@@ -610,6 +618,13 @@ mod tests {
         /// than the metadata response does.
         fn probe_complete(mut self, complete: u64) -> Self {
             self.probe_complete = complete;
+            self
+        }
+
+        /// Give the probe response a body of `chunks` one-byte chunks, so how
+        /// much of it the drain reads is observable.
+        fn long_probe_body(mut self, chunks: usize) -> Self {
+            self.probe_body_chunks = chunks;
             self
         }
 
@@ -671,11 +686,10 @@ mod tests {
                     headers.insert("content-encoding".to_string(), encoding.to_string());
                 }
             }
-            Ok(FixtureResponse::new(
-                self.url,
-                MapHeaders(headers),
-                self.fixture.body_reads,
-            ))
+            Ok(
+                FixtureResponse::new(self.url, MapHeaders(headers), self.fixture.body_reads)
+                    .with_chunk_count(self.fixture.probe_body_chunks),
+            )
         }
     }
 
@@ -708,6 +722,12 @@ mod tests {
                 chunks_left: 1,
                 body_reads,
             }
+        }
+
+        /// Hand out `chunks` one-byte chunks before ending the body.
+        fn with_chunk_count(mut self, chunks: usize) -> Self {
+            self.chunks_left = chunks;
+            self
         }
     }
 
@@ -851,6 +871,27 @@ mod tests {
             info.range_probe,
             RangeProbe::Unsupported,
             "a coded answer is not a usable ranged answer"
+        );
+    }
+
+    /// The coded answer is discarded either way, so the drain must not read more
+    /// than the byte the probe asked for: a `200 + gzip` here is the whole
+    /// resource, and reading 64 KiB of it is the probe re-downloading the file
+    /// it throws away.
+    #[tokio::test]
+    async fn a_coded_probe_answer_is_drained_at_most_one_byte() {
+        let client = ProbeFixture::new(0, true)
+            .coded_probe("gzip")
+            .long_probe_body(100);
+        let url = Url::parse("http://example.com/file.bin").unwrap();
+
+        let (info, _resp) = prefetch_within(&client, url, options()).await.unwrap();
+
+        assert_eq!(info.range_probe, RangeProbe::Unsupported);
+        assert_eq!(
+            client.body_reads(),
+            2,
+            "one byte of the coded body plus the confirming poll, not the 64 KiB cap"
         );
     }
 
