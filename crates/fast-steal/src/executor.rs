@@ -23,6 +23,12 @@ pub trait Executor {
     ///   `set_threads`, `cancel_task`) on `task_queue` from inside
     ///   `execute` deadlocks. Defer all queue access to the spawned worker
     ///   (e.g. inside `tokio::spawn`), which runs after the lock is released.
+    /// - **It runs synchronously on the caller's thread.** `set_threads` may be
+    ///   called from any thread, including one that is not inside an async
+    ///   runtime (a GUI thread, for example), and the queue's lock is held
+    ///   throughout. An executor that needs a runtime must capture its handle in
+    ///   advance: calling `tokio::spawn` and relying on the ambient runtime
+    ///   panics when there is none, which the bullet on panics forbids.
     /// - **The returned handle must identify the spawned worker.** Its
     ///   [`Handle::is_self`] must return `true` for the id the worker passes to
     ///   [`TaskQueue::steal`] — that handle is the worker's *only* registration
