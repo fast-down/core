@@ -471,6 +471,29 @@ async fn classify(
     let validation = old.validate(info);
     let part = old.part_state(&tmp).await;
 
+    // Every judgement above reads the old record; only after it is collected is
+    // the record updated. The update must run before *any* return that hands
+    // `old` back: `Ready.record` promises the caller's URL, the refreshed
+    // identity, the merged configuration, and the name layer that resolved the
+    // output, and a `Short` record is still handed back to be inspected (or
+    // replaced by the policy). The `Fresh` returns below hand back a new record
+    // instead, so the update is wasted there but harmless.
+    //
+    // The caller's URL always wins; the identity is only refreshed when the
+    // state still describes this file, so a `Mismatch` keeps its self-consistent
+    // old identity.
+    old.set_url(url);
+    if validation.is_ok() {
+        old.refresh_identity(info);
+    }
+    old.merge_config(partial);
+    // The plan resolved the output with the record's name winning over the
+    // caller's; keep that choice on the record too, or the next resolve would
+    // read a different name and land on a different file.
+    if let Some(name) = name {
+        name.apply(&mut old.config);
+    }
+
     match part {
         // A `.part` shorter than the recorded progress is unsafe to continue
         // whatever the identity verdict says: the sink would extend it with
@@ -498,21 +521,6 @@ async fn classify(
             return (fresh_record(), ResumeOutcome::Fresh);
         }
         PartState::Ready => {}
-    }
-
-    // The caller's URL always wins; the identity is only refreshed when the
-    // state still describes this file, so a `Mismatch` keeps its self-consistent
-    // old identity.
-    old.set_url(url);
-    if validation.is_ok() {
-        old.refresh_identity(info);
-    }
-    old.merge_config(partial);
-    // The plan resolved the output with the record's name winning over the
-    // caller's; keep that choice on the record too, or the next resolve would
-    // read a different name and land on a different file.
-    if let Some(name) = name {
-        name.apply(&mut old.config);
     }
 
     // The probe never answered, so whether this server can resume is unknown: it
