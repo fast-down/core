@@ -131,6 +131,11 @@ pub enum Event {
     /// would make **every** `Event` that large — including the per-chunk
     /// `PullProgress`/`PushProgress` hot path. `Start` fires once per run, so the
     /// one extra allocation is negligible next to shrinking `Event` by ~60%.
+    ///
+    /// The configuration is the real one, so it can carry credential headers
+    /// (`Authorization`, `Cookie`) and a `user:password@` proxy. [`Event`]
+    /// derives `Debug` and nothing here redacts them, so do not log or persist an
+    /// event verbatim without dropping or masking that field first.
     Start {
         /// The `.part` file being written.
         tmp_path: PathBuf,
