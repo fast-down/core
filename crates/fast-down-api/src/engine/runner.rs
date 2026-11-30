@@ -182,6 +182,12 @@ impl Ctx {
     /// A no-op for single-threaded runs (unresumable or non-ranged downloads),
     /// which have no worker pool. A request made before the pipeline is built is
     /// remembered and applied as soon as it is.
+    ///
+    /// Once the session exists, call this from inside a tokio runtime: the
+    /// engine hands the resize to `task::spawn`, which panics without a current
+    /// runtime context (a GUI thread calling `RunHandle::set_threads` directly is
+    /// the common case). A request made before `start`, or from a thread wrapped
+    /// in `Handle::enter`, is applied safely.
     pub fn set_threads(&self, threads: usize) {
         let mut slot = self.slot.lock();
         if let Some(session) = &slot.session {
