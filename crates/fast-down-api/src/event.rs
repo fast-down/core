@@ -336,13 +336,17 @@ impl TransferStats {
     }
 
     /// Percentage of `total` covered by `downloaded`; `0.0` for a zero-size file.
+    ///
+    /// Clamped to the documented `0.0..=100.0`: a hand-edited or damaged `.fd`
+    /// can record more bytes than the remote holds, and every consumer that
+    /// renders the value as a bar would otherwise have to defend against it.
     fn percent(downloaded: u64, total: u64) -> f64 {
         if total == 0 {
             0.0
         } else {
             #[allow(clippy::cast_precision_loss)]
             {
-                downloaded as f64 / total as f64 * 100.0
+                (downloaded as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
             }
         }
     }
@@ -437,5 +441,19 @@ mod tests {
     #[test]
     fn an_unmeasured_incomplete_transfer_has_no_eta() {
         assert!(TransferStats::new(50, 0, 100, Duration::ZERO).eta.is_none());
+    }
+
+    /// A record can claim more bytes than the remote holds (a hand-edited or
+    /// damaged `.fd`). The documented range is `0.0..=100.0`, so the percentage
+    /// must saturate instead of exceeding it.
+    #[test]
+    fn percent_saturates_at_hundred() {
+        let stats = TransferStats::new(150, 0, 100, Duration::ZERO);
+        assert!(
+            (stats.percent - 100.0).abs() < f64::EPSILON,
+            "expected 100.0, got {}",
+            stats.percent
+        );
+        assert_eq!(stats.eta, Some(Duration::ZERO));
     }
 }
