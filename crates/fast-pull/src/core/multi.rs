@@ -520,10 +520,11 @@ where
                                     () = tokio::time::sleep(cfg_retry_gap) => {}
                                 }
                             }
-                            // Rebuild after the wait, so cancelling during it does
-                            // not pay for a client that will never be used, and the
-                            // next attempt gets one that is fresh when it needs it.
-                            puller = puller.clone();
+                            // A *clean* end is not a failure of the client, so the
+                            // puller is kept: `pull` issues a fresh request anyway.
+                            // Rebuilding here would cost a new TLS/connection pool
+                            // per empty body and rotate the local source address for
+                            // a non-failure. Only the error paths rebuild.
                             continue 'task;
                         }
                         Err((e, retry_gap)) => {
@@ -846,7 +847,7 @@ mod tests {
 
     use parking_lot::Mutex;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[derive(Debug)]
     struct FatalErr;
@@ -949,6 +950,48 @@ mod tests {
             let mut items: Vec<crate::PullResult<Bytes, std::convert::Infallible>> =
                 vec![Ok(Bytes::new())];
             items.extend(data.chunks(2).map(|c| Ok(Bytes::copy_from_slice(c))));
+            std::future::ready(Ok(stream::iter(items)))
+        }
+    }
+
+    /// A [`Puller`] that ends its first stream cleanly and serves the whole
+    /// request on the next attempt, counting how often the engine clones it.
+    #[derive(Debug)]
+    struct EmptyThenFullPuller {
+        data: Arc<[u8]>,
+        empty_once: Arc<AtomicBool>,
+        clones: Arc<AtomicUsize>,
+    }
+    impl Clone for EmptyThenFullPuller {
+        fn clone(&self) -> Self {
+            self.clones.fetch_add(1, Ordering::SeqCst);
+            Self {
+                data: self.data.clone(),
+                empty_once: self.empty_once.clone(),
+                clones: self.clones.clone(),
+            }
+        }
+    }
+    impl crate::Puller for EmptyThenFullPuller {
+        type Error = std::convert::Infallible;
+        fn pull(
+            &mut self,
+            range: Option<&crate::ProgressEntry>,
+        ) -> impl Future<
+            Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
+        > + Send {
+            let data = match range {
+                Some(r) => &self.data[r.start as usize..r.end as usize],
+                None => &self.data,
+            };
+            let items: Vec<crate::PullResult<Bytes, std::convert::Infallible>> =
+                if self.empty_once.swap(true, Ordering::SeqCst) {
+                    data.chunks(64)
+                        .map(|c| Ok(Bytes::copy_from_slice(c)))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
             std::future::ready(Ok(stream::iter(items)))
         }
     }
@@ -1589,6 +1632,46 @@ mod tests {
             clones.load(Ordering::SeqCst) >= 2,
             "retrying a failed pull must rebuild the puller instead of reusing it \
              (one clone belongs to `execute`, the second to the retry)"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_multi_clean_end_keeps_the_puller_instead_of_rebuilding_it() {
+        // A clean end is not a client failure, and `pull` issues a fresh request
+        // anyway. Rebuilding the puller here would create a new HTTP client (TLS,
+        // connection pool, local source address) per empty response, so only the
+        // error paths may clone it.
+        let mock_data = build_mock_data(1024);
+        let clones = Arc::new(AtomicUsize::new(0));
+        let puller = EmptyThenFullPuller {
+            data: Arc::from(mock_data.as_slice()),
+            empty_once: Arc::new(AtomicBool::new(false)),
+            clones: clones.clone(),
+        };
+        let pusher = MemPusher::with_capacity(mock_data.len());
+        let receive = pusher.receive.clone();
+        #[allow(clippy::single_range_in_vec_init)]
+        let download_chunks = [0..mock_data.len() as u64];
+        let result = download_multi(
+            puller,
+            pusher,
+            DownloadOptions {
+                concurrent: 1,
+                retry_gap: Duration::from_millis(1),
+                push_queue_cap: 16,
+                download_chunks: download_chunks.iter().cloned(),
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout: Duration::from_secs(60),
+                min_chunk_size: 1,
+                max_speculative: 1,
+            },
+        );
+        drain(&result).await;
+        assert_eq!(&**receive.lock(), mock_data);
+        assert_eq!(
+            clones.load(Ordering::SeqCst),
+            1,
+            "one clone is the worker's own copy; a clean end must not add a rebuild"
         );
     }
 
