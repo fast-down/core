@@ -106,7 +106,8 @@ fn note_unproductive_attempt(
 /// attempt reached: the sink then still holds stale bytes past the end, which the
 /// new attempt did not overwrite. Reporting success would rename a corrupt file,
 /// so such an attempt is counted as unproductive (like a failed one) and the
-/// download restarts from byte 0 instead.
+/// download restarts from byte 0 instead, after
+/// [`retry_gap`](DownloadOptions::retry_gap) like every other restart.
 ///
 /// This differs from [`download_multi`](crate::multi::download_multi), where an
 /// ended stream only ends the pull attempt and the same range is requested again.
@@ -206,6 +207,16 @@ pub fn download_single<R: Puller, W: Pusher>(
                             let written = len_before_push.saturating_sub(bytes.len());
                             data = bytes;
                             spin.start += written as u64;
+                            // An empty remainder means the sink took the whole
+                            // chunk (a decorator may be holding it for its next
+                            // flush), which the contract counts as written. The
+                            // chunk is done: re-pushing nothing would only report
+                            // a zero-width `Pushing` and call `push` with an empty
+                            // buffer, which a sink is not required to accept.
+                            if data.is_empty() {
+                                clock.beat();
+                                break;
+                            }
                         }
                     }
                     std::thread::park_timeout(options.retry_gap);
@@ -303,6 +314,13 @@ pub fn download_single<R: Puller, W: Pusher>(
                                 return;
                             }
                             drop(stream);
+                            // Pace the restart like the error paths: a source that
+                            // keeps ending its stream early would otherwise be
+                            // re-requested at round-trip speed, and with
+                            // `max_unproductive_attempts == 0` (retry forever) that
+                            // loop is bounded only by the stall watchdog, which
+                            // every delivered prefix keeps at bay.
+                            tokio::time::sleep(options.retry_gap).await;
                             puller = puller.clone();
                             continue 'redownload;
                         }
@@ -670,6 +688,7 @@ mod tests {
     use parking_lot::Mutex;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Instant;
 
     #[derive(Debug)]
     struct FatalErr;
@@ -900,6 +919,46 @@ mod tests {
         );
         while result.event_chain().recv().await.is_ok() {}
         assert_eq!(&**receive.lock(), mock_data);
+    }
+
+    #[tokio::test]
+    async fn test_single_empty_remainder_is_treated_as_written() {
+        // A sink may report the whole chunk as accepted with an empty remainder
+        // while keeping it for its next flush. The engine counts that chunk as
+        // written and must not call the sink again with a zero-width range.
+        let mock_data = build_mock_data(1024);
+        let puller = MockPuller::new(&mock_data);
+        let sink = crate::testkit::EmptyRemainderSink::new();
+        let ranges = sink.ranges.clone();
+        let receive = sink.data.clone();
+        let result = download_single(
+            puller,
+            sink,
+            DownloadOptions {
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 64,
+                stall_timeout: Duration::from_secs(60),
+                max_unproductive_attempts: 3,
+            },
+        );
+        let mut push_errors = 0;
+        timeout(Duration::from_secs(10), async {
+            while let Ok(event) = result.event_chain().recv().await {
+                if matches!(event, Event::PushError(..)) {
+                    push_errors += 1;
+                }
+            }
+        })
+        .await
+        .expect("the session must end");
+        assert_eq!(push_errors, 1, "only the first push reports the failure");
+        let ranges = ranges.lock().unwrap();
+        assert!(
+            ranges.iter().all(|r| r.start < r.end),
+            "a zero-width retry must not reach the sink: {ranges:?}"
+        );
+        drop(ranges);
+        assert_eq!(&**receive.lock().unwrap(), mock_data);
     }
 
     #[tokio::test]
@@ -1257,6 +1316,49 @@ mod tests {
             &**receive.lock(),
             good,
             "the early-ending attempt must not leave its stale tail behind"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_single_early_end_backs_off_before_restarting() {
+        // An attempt that ends early after a longer one restarts from byte 0.
+        // That restart must not be issued at round-trip speed: it is paced by
+        // `retry_gap` like the error paths, so a source that always truncates
+        // gets a handful of requests per backoff window instead of thousands.
+        let good = build_mock_data(4096);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let puller = ScriptedPuller::new(
+            &good,
+            &good,
+            &[(false, 1024, true), (false, 512, false)],
+            &attempts,
+        );
+        let pusher = MemPusher::with_capacity(good.len());
+        let result = download_single(
+            puller,
+            pusher,
+            DownloadOptions {
+                retry_gap: Duration::from_millis(20),
+                push_queue_cap: 1024,
+                stall_timeout: Duration::from_secs(60),
+                max_unproductive_attempts: 1000,
+            },
+        );
+        let started = Instant::now();
+        sleep(Duration::from_millis(120)).await;
+        let elapsed = started.elapsed();
+        let pulls = attempts.load(Ordering::SeqCst);
+        result.abort();
+        timeout(Duration::from_secs(5), async {
+            while result.event_chain().recv().await.is_ok() {}
+        })
+        .await
+        .expect("abort must end the session");
+        let ceiling = 2 + elapsed.as_millis() as usize / 20 + 2;
+        assert!(
+            (2..=ceiling).contains(&pulls),
+            "an early-ended stream must be restarted after the backoff, not at once \
+             ({pulls} attempts in {elapsed:?})"
         );
     }
 

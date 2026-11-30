@@ -3,6 +3,7 @@
 //! Fakes used by a single test module stay next to that module.
 
 #![allow(clippy::unwrap_used)]
+#![allow(clippy::cast_possible_truncation)]
 
 use crate::{ProgressEntry, ProgressListener, Pusher};
 use bytes::Bytes;
@@ -51,6 +52,58 @@ impl Pusher for RecordingSink {
             return Err((std::io::Error::other("boom"), bytes));
         }
         self.pushes.lock().unwrap().push((range.clone(), bytes));
+        Ok(())
+    }
+}
+
+/// Sink whose first push reports the whole chunk as accepted with an **empty**
+/// remainder (what a cache decorator does when it keeps the chunk for a later
+/// flush), then writes normally. Records every range it is called with, so a
+/// test can assert the engine does not retry the accepted chunk with a
+/// zero-width range.
+#[derive(Clone)]
+pub struct EmptyRemainderSink {
+    pub ranges: Arc<Mutex<Vec<ProgressEntry>>>,
+    pub data: Arc<Mutex<Vec<u8>>>,
+    held_once: Arc<AtomicBool>,
+}
+
+impl EmptyRemainderSink {
+    pub fn new() -> Self {
+        Self {
+            ranges: Arc::new(Mutex::new(Vec::new())),
+            data: Arc::new(Mutex::new(Vec::new())),
+            held_once: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn write(&self, range: &ProgressEntry, bytes: &[u8]) {
+        let mut g = self.data.lock().unwrap();
+        if g.len() < range.end as usize {
+            g.resize(range.end as usize, 0);
+        }
+        g[range.start as usize..range.end as usize].copy_from_slice(bytes);
+    }
+}
+
+impl Default for EmptyRemainderSink {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Pusher for EmptyRemainderSink {
+    type Error = std::io::Error;
+
+    fn push(&mut self, range: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
+        self.ranges.lock().unwrap().push(range.clone());
+        self.write(range, &bytes);
+        if !self.held_once.swap(true, Ordering::SeqCst) {
+            // The chunk is already in the buffer (as a decorator's would be
+            // after the flush the contract promises), but the engine is told
+            // the whole chunk was taken.
+            return Err((std::io::Error::other("held"), Bytes::new()));
+        }
         Ok(())
     }
 }
@@ -104,5 +157,24 @@ impl Pusher for PartialSink {
             return Err((std::io::Error::other("partial"), rem));
         }
         Ok(())
+    }
+}
+
+/// Sink that models a disk error reported *after* a partial write: every `push`
+/// persists one byte and then fails with the unwritten tail (the shape of
+/// `ENOSPC`/`EIO` on a nearly full device). It never recovers, so a cache
+/// decorator around it is under permanent pressure without ever failing whole
+/// chunks the way [`FailingSink`] does.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TricklingSink;
+
+impl Pusher for TricklingSink {
+    type Error = std::io::Error;
+
+    fn push(&mut self, _: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        Err((std::io::Error::other("trickle"), bytes.slice(1..)))
     }
 }

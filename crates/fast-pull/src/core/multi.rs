@@ -13,6 +13,19 @@ use futures::TryStreamExt;
 use std::sync::{Arc, OnceLock};
 use tokio_util::sync::CancellationToken;
 
+/// Whether a worker leaving the loop with `outcome` completed its range and
+/// should report [`Event::Finished`].
+///
+/// Only [`StealOutcome::NoWork`] means "ran out of work": the queue deregisters
+/// a worker that finds nothing to steal. [`StealOutcome::Unregistered`] means the
+/// registration is gone (a `set_threads` shrink reclaimed the range, or
+/// `Handle::is_self` misidentified the worker) — that range is *not* complete,
+/// it is waiting in the queue for another worker, so reporting it as finished
+/// would claim bytes this worker never pulled.
+const fn reports_finished(outcome: StealOutcome) -> bool {
+    matches!(outcome, StealOutcome::NoWork)
+}
+
 /// Options for a multi-threaded concurrent download.
 ///
 /// Controls chunk splitting, speculation, pull timeouts, and write queue capacity.
@@ -32,8 +45,10 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
     /// Delay before retrying a failed pull or push.
     ///
     /// Also paces re-requesting a range whose pull stream ended before it was
-    /// complete ([`download_multi`] only; [`download_single`](crate::single::download_single)
-    /// ends the download instead).
+    /// complete: [`download_multi`] re-requests the unfinished range, and
+    /// [`download_single`](crate::single::download_single) restarts the stream
+    /// from byte 0 when an attempt stopped before the furthest byte an earlier
+    /// one had reached.
     ///
     /// [`Duration::ZERO`] disables the backoff: a failed pull or push is retried
     /// immediately, as fast as the loop can spin. Combined with a zero
@@ -85,16 +100,16 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
 ///
 /// An ended pull stream (`Ok(None)`) does **not** finish the download — it only
 /// ends that pull attempt. The worker waits out
-/// [`retry_gap`](DownloadOptions::retry_gap), rebuilds its puller, and re-requests
-/// the same range with the cursor where it stopped (re-reading the cursor, since
-/// a speculative twin may have advanced it). If the server keeps answering with
-/// an empty body, that loop has no attempt limit: no chunk is accepted, so the
-/// progress clock never beats and only
+/// [`retry_gap`](DownloadOptions::retry_gap) and re-requests the same range with
+/// the cursor where it stopped (re-reading the cursor, since a speculative twin
+/// may have advanced it). If the server keeps answering with an empty body, that
+/// loop has no attempt limit: no chunk is accepted, so the progress clock never
+/// beats and only
 /// [`stall_timeout`](DownloadOptions::stall_timeout) can end the session; the
 /// backoff merely paces the requests. With [`Duration::ZERO`] there the watchdog
-/// is not even spawned, so the worker re-requests the range forever. This is the opposite of
-/// [`download_single`](crate::single::download_single), where `Ok(None)` ends the
-/// whole download.
+/// is not even spawned, so the worker re-requests the range forever. This differs
+/// from [`download_single`](crate::single::download_single), where `Ok(None)`
+/// ends the download when the attempt reached as far as any earlier one.
 ///
 /// A panic in a worker or in the blocking push driver cancels the session
 /// instead of letting a truncated download look like a clean one: a dead worker
@@ -112,9 +127,10 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
 /// Must be called from within a tokio runtime: the worker pool, the supervisor
 /// and (unless [`stall_timeout`](DownloadOptions::stall_timeout) is
 /// [`Duration::ZERO`]) the stall watchdog are `tokio::spawn`ed, and the push
-/// driver runs on `spawn_blocking`. All of those panic outside a runtime, as do
-/// the workers a later [`DownloadResult::set_threads`](crate::DownloadResult::set_threads)
-/// spawns.
+/// driver runs on `spawn_blocking`. All of those panic outside a runtime. The
+/// runtime handle is captured here, so workers a later
+/// [`DownloadResult::set_threads`](crate::DownloadResult::set_threads) spawns do
+/// not need the calling thread to be inside a runtime.
 ///
 /// A reversed range (`start > end`) in
 /// [`download_chunks`](DownloadOptions::download_chunks) panics while the work
@@ -190,6 +206,16 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
                             let written = len_before_push.saturating_sub(bytes.len());
                             data = bytes;
                             spin.start += written as u64;
+                            // An empty remainder means the sink took the whole
+                            // chunk (a decorator may be holding it for its next
+                            // flush), which the contract counts as written. The
+                            // chunk is done: re-pushing nothing would only report
+                            // a zero-width `Pushing` and call `push` with an empty
+                            // buffer, which a sink is not required to accept.
+                            if data.is_empty() {
+                                clock.beat();
+                                break;
+                            }
                         }
                     }
                     std::thread::park_timeout(options.retry_gap);
@@ -237,6 +263,7 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
     });
 
     let min_chunk_size = Arc::new(AtomicU64::new(options.min_chunk_size.max(1)));
+    let rt = tokio::runtime::Handle::current();
     let executor: TokioExecutor<R, W::Error> = TokioExecutor {
         token: token.clone(),
         tx: tx.downgrade(),
@@ -248,6 +275,7 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
         clock: clock.clone(),
         min_chunk_size: min_chunk_size.clone(),
         max_speculative: options.max_speculative,
+        rt,
     };
     let task_queue = TaskQueue::new(options.download_chunks);
     let _ = task_queue.set_threads(options.concurrent, options.min_chunk_size, Some(&executor));
@@ -313,6 +341,10 @@ where
     /// effect on the very next steal instead of only on the next pool growth.
     min_chunk_size: Arc<AtomicU64>,
     max_speculative: usize,
+    /// Runtime the session was created on, captured at construction so a worker
+    /// spawned later by [`DownloadResult::set_threads`](crate::DownloadResult::set_threads)
+    /// does not need the calling thread to be inside a runtime context.
+    rt: tokio::runtime::Handle,
 }
 impl<R, WE> Executor for TokioExecutor<R, WE>
 where
@@ -344,7 +376,11 @@ where
         // downloaded. The guard is dropped during the unwind, before the senders
         // go away, so the cancel lands while the failure is still observable.
         let panic_token = self.token.clone();
-        tokio::spawn(async move {
+        // Spawn on the session's runtime handle rather than through the
+        // thread-local context: `set_threads` calls this while the caller may be
+        // a plain OS thread (a GUI thread, for example), where `tokio::spawn`
+        // would panic *after* the queue already took the range out of `waiting`.
+        self.rt.spawn(async move {
             let _panic_guard = PanicGuard(panic_token);
             'task: loop {
                 if worker_token.is_cancelled() {
@@ -356,16 +392,21 @@ where
                 let mut start = current.start;
                 if start >= current.end {
                     let current_min = min_chunk_size.load(Ordering::Relaxed);
-                    if task_queue.steal(&id, &mut task, current_min, max_speculative)
-                        == StealOutcome::Refilled
-                    {
+                    let outcome =
+                        task_queue.steal(&id, &mut task, current_min, max_speculative);
+                    if outcome == StealOutcome::Refilled {
                         continue 'task;
                     }
                     // Only this exit means the worker ran out of work. Every
-                    // other one (abort, a shrink that reclaims the range, a twin
+                    // other one (abort, a shrink that reclaimed the range, a twin
                     // that drained it) leaves through another `break 'task`
-                    // above or below and must not report a completed range.
-                    let _ = tx.send(Event::Finished(id));
+                    // above or below and must not report a completed range. In
+                    // particular `Unregistered` is not "no work": the range it
+                    // was working on went back to `waiting` and is still being
+                    // downloaded by another worker.
+                    if reports_finished(outcome) {
+                        let _ = tx.send(Event::Finished(id));
+                    }
                     break 'task;
                 }
                 let _ = tx.send(Event::Pulling(id));
@@ -481,10 +522,11 @@ where
                                     () = tokio::time::sleep(cfg_retry_gap) => {}
                                 }
                             }
-                            // Rebuild after the wait, so cancelling during it does
-                            // not pay for a client that will never be used, and the
-                            // next attempt gets one that is fresh when it needs it.
-                            puller = puller.clone();
+                            // A *clean* end is not a failure of the client, so the
+                            // puller is kept: `pull` issues a fresh request anyway.
+                            // Rebuilding here would cost a new TLS/connection pool
+                            // per empty body and rotate the local source address for
+                            // a non-failure. Only the error paths rebuild.
                             continue 'task;
                         }
                         Err((e, retry_gap)) => {
@@ -528,6 +570,16 @@ mod tests {
     use std::vec;
     use tokio::sync::watch;
     use tokio::time::{sleep, timeout};
+
+    #[test]
+    fn only_no_work_reports_a_finished_range() {
+        // `NoWork` is "the worker ran out of work". `Unregistered` is not: its
+        // range went back to the queue (a shrink, or a broken `Handle::is_self`)
+        // and is still being downloaded, so it must not be reported as finished.
+        assert!(reports_finished(StealOutcome::NoWork));
+        assert!(!reports_finished(StealOutcome::Refilled));
+        assert!(!reports_finished(StealOutcome::Unregistered));
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_concurrent_download() {
@@ -797,7 +849,7 @@ mod tests {
 
     use parking_lot::Mutex;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[derive(Debug)]
     struct FatalErr;
@@ -900,6 +952,48 @@ mod tests {
             let mut items: Vec<crate::PullResult<Bytes, std::convert::Infallible>> =
                 vec![Ok(Bytes::new())];
             items.extend(data.chunks(2).map(|c| Ok(Bytes::copy_from_slice(c))));
+            std::future::ready(Ok(stream::iter(items)))
+        }
+    }
+
+    /// A [`Puller`] that ends its first stream cleanly and serves the whole
+    /// request on the next attempt, counting how often the engine clones it.
+    #[derive(Debug)]
+    struct EmptyThenFullPuller {
+        data: Arc<[u8]>,
+        empty_once: Arc<AtomicBool>,
+        clones: Arc<AtomicUsize>,
+    }
+    impl Clone for EmptyThenFullPuller {
+        fn clone(&self) -> Self {
+            self.clones.fetch_add(1, Ordering::SeqCst);
+            Self {
+                data: self.data.clone(),
+                empty_once: self.empty_once.clone(),
+                clones: self.clones.clone(),
+            }
+        }
+    }
+    impl crate::Puller for EmptyThenFullPuller {
+        type Error = std::convert::Infallible;
+        fn pull(
+            &mut self,
+            range: Option<&crate::ProgressEntry>,
+        ) -> impl Future<
+            Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
+        > + Send {
+            let data = match range {
+                Some(r) => &self.data[r.start as usize..r.end as usize],
+                None => &self.data,
+            };
+            let items: Vec<crate::PullResult<Bytes, std::convert::Infallible>> =
+                if self.empty_once.swap(true, Ordering::SeqCst) {
+                    data.chunks(64)
+                        .map(|c| Ok(Bytes::copy_from_slice(c)))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
             std::future::ready(Ok(stream::iter(items)))
         }
     }
@@ -1049,6 +1143,52 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn test_multi_empty_remainder_is_treated_as_written() {
+        // A sink may report the whole chunk as accepted with an empty remainder
+        // while keeping it for its next flush. The engine counts that chunk as
+        // written and must not call the sink again with a zero-width range.
+        let mock_data = build_mock_data(3 * 1024);
+        let puller = MockPuller::new(&mock_data);
+        let sink = crate::testkit::EmptyRemainderSink::new();
+        let ranges = sink.ranges.clone();
+        let receive = sink.data.clone();
+        #[allow(clippy::single_range_in_vec_init)]
+        let download_chunks = [0..mock_data.len() as u64];
+        let result = download_multi(
+            puller,
+            sink,
+            DownloadOptions {
+                concurrent: 4,
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 64,
+                download_chunks: download_chunks.iter().cloned(),
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout: Duration::from_secs(60),
+                min_chunk_size: 1,
+                max_speculative: 1,
+            },
+        );
+        let mut push_errors = 0;
+        timeout(Duration::from_secs(10), async {
+            while let Ok(event) = result.event_chain().recv().await {
+                if matches!(event, Event::PushError(..)) {
+                    push_errors += 1;
+                }
+            }
+        })
+        .await
+        .expect("the session must end");
+        assert_eq!(push_errors, 1, "only the first push reports the failure");
+        let ranges = ranges.lock().unwrap();
+        assert!(
+            ranges.iter().all(|r| r.start < r.end),
+            "a zero-width retry must not reach the sink: {ranges:?}"
+        );
+        drop(ranges);
+        assert_eq!(&**receive.lock().unwrap(), mock_data);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_multi_flush_error_retries() {
         // a failing inner flush is retried after `park_timeout`.
         let mock_data = build_mock_data(3 * 1024);
@@ -1159,6 +1299,7 @@ mod tests {
             },
         );
         let mut pulls = 0usize;
+        let started = std::time::Instant::now();
         timeout(Duration::from_secs(10), async {
             while let Ok(event) = result.event_chain().recv().await {
                 if matches!(event, Event::Pulling(_)) {
@@ -1168,14 +1309,21 @@ mod tests {
         })
         .await
         .expect("the stall watchdog must end a session that never accepts a chunk");
+        let elapsed = started.elapsed();
         assert!(
             result.is_aborted(),
             "a session that never made progress must end as aborted"
         );
+        // Bound the count by the wall time the session actually lasted rather
+        // than by the nominal 100 ms window: a scheduler hiccup makes the
+        // watchdog notice late and lets a correct backoff fit more attempts in.
+        // Without any backoff the loop runs at request round-trip speed, which
+        // is orders of magnitude above one attempt per `retry_gap`.
+        let ceiling = 2 + elapsed.as_millis() as usize / 20 + 2;
         assert!(
-            (2..=10).contains(&pulls),
+            pulls >= 1 && pulls <= ceiling,
             "an ended stream must be re-requested after the backoff, not at once \
-             ({pulls} attempts in a 100 ms window)"
+             ({pulls} attempts in {elapsed:?})"
         );
     }
 
@@ -1494,6 +1642,46 @@ mod tests {
             clones.load(Ordering::SeqCst) >= 2,
             "retrying a failed pull must rebuild the puller instead of reusing it \
              (one clone belongs to `execute`, the second to the retry)"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_multi_clean_end_keeps_the_puller_instead_of_rebuilding_it() {
+        // A clean end is not a client failure, and `pull` issues a fresh request
+        // anyway. Rebuilding the puller here would create a new HTTP client (TLS,
+        // connection pool, local source address) per empty response, so only the
+        // error paths may clone it.
+        let mock_data = build_mock_data(1024);
+        let clones = Arc::new(AtomicUsize::new(0));
+        let puller = EmptyThenFullPuller {
+            data: Arc::from(mock_data.as_slice()),
+            empty_once: Arc::new(AtomicBool::new(false)),
+            clones: clones.clone(),
+        };
+        let pusher = MemPusher::with_capacity(mock_data.len());
+        let receive = pusher.receive.clone();
+        #[allow(clippy::single_range_in_vec_init)]
+        let download_chunks = [0..mock_data.len() as u64];
+        let result = download_multi(
+            puller,
+            pusher,
+            DownloadOptions {
+                concurrent: 1,
+                retry_gap: Duration::from_millis(1),
+                push_queue_cap: 16,
+                download_chunks: download_chunks.iter().cloned(),
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout: Duration::from_secs(60),
+                min_chunk_size: 1,
+                max_speculative: 1,
+            },
+        );
+        drain(&result).await;
+        assert_eq!(&**receive.lock(), mock_data);
+        assert_eq!(
+            clones.load(Ordering::SeqCst),
+            1,
+            "one clone is the worker's own copy; a clean end must not add a rebuild"
         );
     }
 

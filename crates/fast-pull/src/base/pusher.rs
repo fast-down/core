@@ -53,10 +53,14 @@ pub trait Pusher: Send + 'static {
     ///    decorator that is the promise that its next `flush` writes the data it
     ///    kept; the engine records the range as written and moves on.
     ///
-    /// None of the three is verified by the engine — only the length relation
-    /// `bytes.len() <= content.len()` is derivable from the numbers it has.
-    /// Breaking one shows up as missing or duplicated bytes in the destination,
-    /// not as an error.
+    /// None of the three is verified by the engine. It derives the written
+    /// prefix with a saturating subtraction, so `bytes.len() > content.len()` is
+    /// not reported as a length error but as **zero progress**: the same buffer
+    /// is pushed again with an unchanged offset, and a sink that checks the
+    /// length answers with the same error, so the chunk is retried until
+    /// [`stall_timeout`](crate::multi::DownloadOptions::stall_timeout) ends the
+    /// session. Breaking one shows up as missing or duplicated bytes in the
+    /// destination, not as an error.
     ///
     /// # What the engine does with a failure
     ///
@@ -76,7 +80,8 @@ pub trait Pusher: Send + 'static {
     /// error* first and then counted as written, so that range's `PushProgress`
     /// arrives later, when the decorator flushes it (possibly merged with
     /// neighbouring ranges). A decorator that dropped the data would turn the
-    /// failure into silent corruption.
+    /// failure into silent corruption. The engine treats the chunk as done and
+    /// moves on to the next one; it does not push the accepted chunk again.
     #[allow(clippy::missing_errors_doc)]
     fn push(&mut self, range: &ProgressEntry, content: Bytes) -> Result<(), (Self::Error, Bytes)>;
     /// Flush any buffered data to the destination.

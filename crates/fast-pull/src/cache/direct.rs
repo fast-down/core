@@ -17,7 +17,12 @@ use super::util::{rebuffer_tail, runs_longest_first};
 ///
 /// A failed eviction is retried before the next chunk is accepted: that chunk is
 /// handed back to the caller instead of being buffered, so a sink that keeps
-/// failing cannot grow the cache past the high watermark.
+/// failing cannot grow the cache to more than the high watermark plus the chunk
+/// being accepted (a single chunk larger than the watermark is buffered whole,
+/// so it is its own bound). The retry happens whatever the buffered size is,
+/// because an eviction that fails halfway leaves fewer bytes buffered than it
+/// started with (only the unwritten tail is put back), which would otherwise
+/// drop the cache below the watermark and let the next push through.
 #[derive(Debug)]
 pub struct CacheDirectPusher<P> {
     inner: P,
@@ -25,6 +30,11 @@ pub struct CacheDirectPusher<P> {
     cache_size: usize,
     high_watermark: usize,
     low_watermark: usize,
+    /// Set when an eviction failed part-way, cleared once one succeeds. While
+    /// set, every push retries the eviction first, so a sink that keeps failing
+    /// after writing a prefix cannot grow the cache past the high watermark plus
+    /// the chunk being accepted.
+    stuck: bool,
 }
 
 impl<P: Pusher> CacheDirectPusher<P> {
@@ -47,6 +57,7 @@ impl<P: Pusher> CacheDirectPusher<P> {
             cache_size: 0,
             high_watermark,
             low_watermark,
+            stuck: false,
         }
     }
 
@@ -96,12 +107,16 @@ impl<P: Pusher> Pusher for CacheDirectPusher<P> {
         // another chunk to a cache that could not drain and the high watermark
         // stopped bounding memory. Returning the caller's chunk instead keeps
         // the cache where it is and hands the failure back to the engine, which
-        // retries it with its own backoff.
-        if self.cache_size >= self.high_watermark
+        // retries it with its own backoff. `stuck` makes this independent of the
+        // buffered size: a partial write leaves only the unwritten tail behind,
+        // which can sit below the high watermark while the sink is still failing.
+        if (self.stuck || self.cache_size >= self.high_watermark)
             && let Err(e) = self.evict_until(self.low_watermark)
         {
+            self.stuck = true;
             return Err((e, bytes));
         }
+        self.stuck = false;
 
         self.cache_size += bytes.len();
         if let Some(old_bytes) = self.cache.insert(range.start, bytes) {
@@ -111,6 +126,7 @@ impl<P: Pusher> Pusher for CacheDirectPusher<P> {
         if self.cache_size >= self.high_watermark
             && let Err(e) = self.evict_until(self.low_watermark)
         {
+            self.stuck = true;
             return Err((e, Bytes::new()));
         }
 
@@ -119,6 +135,7 @@ impl<P: Pusher> Pusher for CacheDirectPusher<P> {
 
     fn flush(&mut self) -> Result<(), Self::Error> {
         self.evict_until(0)?;
+        self.stuck = false;
         self.inner.flush()
     }
 }
@@ -127,7 +144,7 @@ impl<P: Pusher> Pusher for CacheDirectPusher<P> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use crate::testkit::{FailingSink, PartialSink, RecordingSink, bb};
+    use crate::testkit::{FailingSink, PartialSink, RecordingSink, TricklingSink, bb};
     use std::sync::atomic::Ordering;
 
     #[test]
@@ -239,8 +256,9 @@ mod tests {
         p.push(&(200..220), bb(&"C".repeat(20))).unwrap();
 
         let pushes = sink.pushes.lock().unwrap();
-        // runA is flushed; runB and runC are retained because the cache is already
-        // at/below the low watermark after runA.
+        // runA and runB are flushed: the longest-first pass drains runA, is still
+        // above the low watermark, and drains runB, after which the buffered size
+        // (20) is <= 30 and runC stays behind.
         assert_eq!(pushes.len(), 2);
         assert_eq!(pushes[0].0, 0..60);
         assert_eq!(pushes[1].0, 100..120);
@@ -299,5 +317,30 @@ mod tests {
             assert_eq!(ret.len(), 10, "later chunks go back to the caller");
             assert_eq!(p.cache_size, 10, "the buffered size must not grow");
         }
+    }
+
+    #[test]
+    fn partial_persistent_failure_keeps_the_cache_bounded() {
+        // A sink that fails *after* writing a prefix used to slip past the
+        // pre-eviction gate: the failed eviction re-buffers only the unwritten
+        // tail, so `cache_size` falls below the high watermark and the next push
+        // was buffered instead of retried.
+        let mut p = CacheDirectPusher::new(TricklingSink, 10, 0);
+        // The chunk is buffered, evicted, and only its unwritten tail comes back.
+        let (_, held) = p.push(&(0..10), bb(&"A".repeat(10))).unwrap_err();
+        assert!(held.is_empty(), "the accepted chunk is held internally");
+        assert_eq!(p.cache_size, 9);
+
+        // The next push must not be accepted: the failed eviction is retried
+        // even though the cache now sits below the high watermark.
+        let (_, ret) = p.push(&(10..20), bb(&"B".repeat(10))).unwrap_err();
+        assert_eq!(
+            ret.len(),
+            10,
+            "the chunk must not be buffered behind a failing sink"
+        );
+        assert_eq!(p.cache_size, 8, "the retried eviction persisted one byte");
+
+        assert!(p.flush().is_err(), "the sink never accepts a full chunk");
     }
 }

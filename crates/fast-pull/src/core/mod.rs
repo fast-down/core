@@ -454,6 +454,12 @@ where
     /// set independently with [`set_min_chunk_size`](Self::set_min_chunk_size)
     /// (or the configured value until then).
     ///
+    /// May be called from any thread, including one that is not inside a tokio
+    /// runtime: workers are spawned on the handle the session was created on.
+    /// (Creating the session itself still requires a runtime.) If that runtime
+    /// has already shut down, spawning a worker panics, exactly as the initial
+    /// spawn would have.
+    ///
     /// Growing spawns workers for ranges still waiting in the queue, or splits a
     /// range off the busiest running worker when nothing is waiting. Shrinking
     /// aborts the surplus workers and returns their ranges to the queue for the
@@ -735,6 +741,46 @@ mod tests {
             "growth spawned no additional worker (pulling ids: {pulling_ids:?})"
         );
         assert_eq!(&**receive.lock(), mock_data);
+    }
+
+    // `set_threads` may be called from a thread that has no runtime context (a
+    // GUI thread, an FFI callback). Workers must be spawned on the session's
+    // runtime handle instead of the caller's thread-local context: otherwise the
+    // call panics after the queue already took a range out of `waiting`, and
+    // that range is never downloaded.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn set_threads_from_a_thread_outside_the_runtime() {
+        let mock_data = build_mock_data(8 * 1024);
+        let download_chunks = eight_chunks(mock_data.len() as u64);
+        let puller = SlowPuller {
+            data: Arc::from(mock_data.as_slice()),
+            delay: Duration::from_millis(80),
+        };
+        let pusher = MemPusher::with_capacity(mock_data.len());
+        let result = download_multi(
+            puller,
+            pusher,
+            DownloadOptions {
+                concurrent: 1,
+                retry_gap: Duration::from_secs(1),
+                push_queue_cap: 1024,
+                download_chunks: download_chunks.iter().cloned(),
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout: Duration::from_secs(60),
+                min_chunk_size: 1,
+                max_speculative: 1,
+            },
+        );
+
+        // A plain OS thread is outside every tokio runtime context, so a
+        // thread-local `tokio::spawn` would panic here.
+        let grower = result.clone();
+        std::thread::spawn(move || grower.set_threads(4))
+            .join()
+            .expect("set_threads must not panic outside a runtime");
+
+        result.abort();
+        while result.event_chain().recv().await.is_ok() {}
     }
 
     // The mirror image of the test above: a worker spawned by a growth that

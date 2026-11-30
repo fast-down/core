@@ -93,7 +93,9 @@ impl Pusher for MmapFilePusher {
     /// Only `sync_all` forces the dirty pages out; otherwise this is a no-op so
     /// the writeback is left to the OS instead of blocking the download on
     /// `msync`/`FlushViewOfFile`. The mapping keeps the pages reachable until the
-    /// pusher is dropped, so the data is never lost.
+    /// pusher is dropped, so they cannot be lost to a missing user-space buffer,
+    /// but without `sync_all` they are written back lazily: `Ok` here does not
+    /// survive a crash or power loss.
     fn flush(&mut self) -> Result<(), Self::Error> {
         if self.sync_all {
             self.mmap.flush()

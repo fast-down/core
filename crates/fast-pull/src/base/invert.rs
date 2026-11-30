@@ -22,7 +22,9 @@ use crate::ProgressEntry;
 /// makes the iterator emit nonsensical reversed gaps; a `debug_assert` catches it in
 /// debug builds. Reversed entries (`start > end`) and entries clamped to nothing past
 /// `total_size` cover no bytes and are skipped, so the output never leaves
-/// `0..total_size` and its gaps never overlap.
+/// `0..total_size`. As long as the ordering precondition holds, its gaps never
+/// overlap either; unsorted input can still make `gap_start` move backwards and
+/// emit overlapping gaps.
 ///
 /// The iterator is fused even when `I` is not: once it returns `None` it keeps
 /// returning `None`, so a late item from a non-fused inner iterator cannot

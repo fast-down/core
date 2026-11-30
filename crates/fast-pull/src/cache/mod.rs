@@ -7,6 +7,15 @@
 //! [`CacheMergePusher`] coalesces each run into one contiguous buffer, and
 //! [`CacheSeqPusher`] reorders runs into sequential order. [`BufWriterPusher`]
 //! instead mimics `std::io::BufWriter` with a fixed-size contiguous buffer.
+//!
+//! # Dropping
+//!
+//! A decorator can hold up to `high_watermark` bytes that the caller was told
+//! were accepted. Dropping it discards them without an error, exactly as
+//! [`BufWriterPusher`] discards its buffer: the `Drop` impl of neither type
+//! flushes. A caller that manages the sink itself must call
+//! [`flush`](crate::Pusher::flush) before dropping it; the engines do that on
+//! their normal path.
 
 mod buf_writer;
 mod direct;
