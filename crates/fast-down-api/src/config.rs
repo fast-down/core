@@ -78,9 +78,19 @@ pub struct Config {
     pub threads: usize,
 
     /// Proxy setting. Supports https, http, and socks5 proxies.
+    ///
+    /// A proxy URL can carry `user:password@`. This value belongs to the
+    /// configuration a run persists in its `.fd` state file (see
+    /// [`Record`](crate::Record)), so those credentials are written to disk in
+    /// plain text next to the output for as long as that file exists.
     pub proxy: Proxy<String>,
 
     /// Custom request headers.
+    ///
+    /// These are part of the configuration persisted in the `.fd` state file
+    /// (see [`Record`](crate::Record)): a credential header such as
+    /// `Authorization` or `Cookie` is written there in plain text, and a later
+    /// run that passes no headers of its own resumes with the recorded ones.
     pub headers: HashMap<String, String>,
 
     /// Minimum chunk size in bytes. Recommended: `1024 * 1024`

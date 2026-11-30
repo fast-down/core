@@ -327,6 +327,12 @@ size), and the accumulated active time. The `.part` path is **not** stored — i
 is always the `.fd` path with its extension swapped to `.part`, so the two move
 together and no path can be hand-edited to redirect a write.
 
+The state also carries the merged configuration, including `headers` and
+`proxy`. A credential header (`Authorization`, `Cookie`) or a `user:password@`
+proxy URL is therefore written to disk in plain text next to the output, for as
+long as that file exists, and a resume re-sends recorded headers when the caller
+passes none of its own.
+
 Resolving a download against the remote:
 
 1. `State::build` prefetches the remote and computes the output path.
