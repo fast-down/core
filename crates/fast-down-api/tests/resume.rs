@@ -325,12 +325,16 @@ async fn collect_events(rx: Rx, mut on_event: impl FnMut(&Event)) -> Vec<Event> 
 /// Drain all events from `rx` until the task ends (channel closed), failing the
 /// test instead of hanging when the run never closes it.
 ///
+/// Also enforces the channel contract `Ready::start` promises: exactly one
+/// `Event::Terminated`, and it is the last event. Every test that drains a run to
+/// its end gets that check for free.
+///
 /// # Panics
 ///
 /// Panics when [`DRAIN_BUDGET`] elapses with the channel still open, naming the
 /// hang: a leaked `Tx` clone, or a task that never terminates.
 async fn drain_with(rx: Rx, on_event: impl FnMut(&Event)) -> Vec<Event> {
-    timeout(DRAIN_BUDGET, collect_events(rx, on_event))
+    let events = timeout(DRAIN_BUDGET, collect_events(rx, on_event))
         .await
         .unwrap_or_else(|_| {
             panic!(
@@ -339,7 +343,21 @@ async fn drain_with(rx: Rx, on_event: impl FnMut(&Event)) -> Vec<Event> {
                  terminated)",
                 DRAIN_BUDGET.as_secs()
             )
-        })
+        });
+    let terminals = events
+        .iter()
+        .filter(|event| matches!(event, Event::Terminated(_)))
+        .count();
+    assert_eq!(
+        terminals, 1,
+        "a run must emit exactly one Event::Terminated, got {events:?}"
+    );
+    assert!(
+        matches!(events.last(), Some(Event::Terminated(_))),
+        "Event::Terminated must be the last event on the channel, got {:?}",
+        events.last()
+    );
+    events
 }
 
 /// Drain all events from `rx` until the task ends (channel closed).
@@ -767,6 +785,156 @@ async fn test_file_changed_resume_reports_error() {
     assert!(
         !final_path.exists(),
         "final file must not exist on resume error"
+    );
+}
+
+/// The remote **shrank** between the interrupted run and the resume. The
+/// recorded ranges describe bytes that no longer exist, and the `.part` is still
+/// longer than the new file, so `download()` must fall back to a whole-file
+/// download of the shorter content instead of splicing the two files together.
+#[tokio::test]
+async fn test_file_shrunk_download_falls_back() {
+    let dir = temp_dir("file_shrunk_download");
+    let (server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
+
+    let cancel = CancellationToken::new();
+    partial_download_via_cancel(&url, &dir, cancel).await;
+
+    let shrunk = vec![0xBB; FILE_SIZE / 2];
+    server.set_content(shrunk.clone(), "new", "LM-B").await;
+
+    let cfg = make_config(&dir);
+    let (tx, rx) = create_channel();
+    let dl_cancel = CancellationToken::new();
+    download(Url::parse(&url).expect("valid url"), cfg, tx, dl_cancel);
+    let events = drain(rx).await;
+
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Resumed { .. })),
+        "a changed size must not resume, got {events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::ResumeError(_))),
+        "download() must fall back silently, got {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Renamed(_))),
+        "download() must complete after the fallback, got {events:?}"
+    );
+
+    let final_path = dir.join("out.bin");
+    let got = tokio::fs::read(&final_path)
+        .await
+        .expect("final file should exist");
+    assert_eq!(
+        got, shrunk,
+        "the output must be the new, shorter content, not a splice of both files"
+    );
+}
+
+/// The remote **grew** between the interrupted run and the resume. The recorded
+/// ranges still address the prefix of the new file, so a resume would look
+/// plausible and leave the old bytes in place: `download()` must refetch the
+/// whole file instead.
+#[tokio::test]
+async fn test_file_grown_download_falls_back() {
+    let dir = temp_dir("file_grown_download");
+    let (server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
+
+    let cancel = CancellationToken::new();
+    partial_download_via_cancel(&url, &dir, cancel).await;
+
+    let grown = vec![0xBB; FILE_SIZE + FILE_SIZE / 2];
+    server.set_content(grown.clone(), "new", "LM-B").await;
+
+    let cfg = make_config(&dir);
+    let (tx, rx) = create_channel();
+    let dl_cancel = CancellationToken::new();
+    download(Url::parse(&url).expect("valid url"), cfg, tx, dl_cancel);
+    let events = drain(rx).await;
+
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Resumed { .. })),
+        "a changed size must not resume, got {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Renamed(_))),
+        "download() must complete after the fallback, got {events:?}"
+    );
+
+    let final_path = dir.join("out.bin");
+    let got = tokio::fs::read(&final_path)
+        .await
+        .expect("final file should exist");
+    assert_eq!(
+        got, grown,
+        "the output must be the new content, not the recorded bytes plus the rest"
+    );
+}
+
+/// A `Forced` start continues across an identity change only while the size still
+/// matches. A shrunk remote is not force-safe: continuing would splice the old
+/// bytes into a shorter file, so the run refuses and leaves both partial files
+/// exactly as they were.
+#[tokio::test]
+async fn a_forced_resume_refuses_a_shrunk_remote() {
+    let dir = temp_dir("file_shrunk_forced");
+    let (server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
+
+    let cancel = CancellationToken::new();
+    partial_download_via_cancel(&url, &dir, cancel).await;
+
+    let final_path = dir.join("out.bin");
+    let fd = final_path.with_added_extension("fd");
+    let part = final_path.with_added_extension("part");
+    let fd_before = tokio::fs::read(&fd).await.expect("read seeded .fd");
+    let part_before = tokio::fs::read(&part).await.expect("read seeded .part");
+
+    server
+        .set_content(vec![0xBB; FILE_SIZE / 2], "new", "LM-B")
+        .await;
+
+    let (tx, rx) = create_channel();
+    let ctx = Ctx::new();
+    let ready = State::at_path(
+        Url::parse(&url).expect("valid url"),
+        fd.clone(),
+        make_config(&dir),
+    )
+    .build(&tx)
+    .await
+    .expect("build");
+    assert!(
+        matches!(
+            ready.outcome,
+            fast_down_api::ResumeOutcome::Mismatch(StateError::FileChanged { .. })
+        ),
+        "precondition: a changed size is a mismatch, got {:?}",
+        ready.outcome
+    );
+
+    let handle = ready.start(StartMode::Forced, tx, &ctx);
+    let events = drain(rx).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::ResumeError(StateError::FileChanged { .. }))),
+        "a forced resume of a shrunk remote must refuse, got {events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Resumed { .. })),
+        "nothing may be announced as resumed, got {events:?}"
+    );
+    assert_eq!(handle.await, TerminationReason::Failed);
+    assert_eq!(
+        tokio::fs::read(&fd).await.expect("read .fd"),
+        fd_before,
+        "a refused forced resume must not rewrite the .fd"
+    );
+    assert_eq!(
+        tokio::fs::read(&part).await.expect("read .part"),
+        part_before,
+        "a refused forced resume must not touch the .part"
     );
 }
 
@@ -1581,11 +1749,19 @@ async fn test_progress_elapsed_persisted_across_resume() {
 /// killed (here: its task is aborted, so the final flush never runs) must still
 /// leave an `elapsed` reflecting the time it was active, otherwise a later
 /// resume treats the lost time as free and reports a deflated `avg_bps`.
+/// The periodic persist must advance the recorded active time while the run is
+/// still in flight: a process that dies loses everything it did not write, so the
+/// snapshot is the only thing that survives.
+///
+/// A kill cannot be simulated here (`RunHandle` has no abort that joins the run,
+/// and the run itself is a detached task), so the `.fd` is polled *during* the
+/// transfer — that value can only have come from a periodic snapshot — and the
+/// run is then cancelled so it does not outlive the test.
 #[tokio::test]
 async fn test_elapsed_persisted_on_kill() {
     let dir = temp_dir("elapsed_kill");
     // Throttled enough that the 5 MiB transfer is still in flight (and thus
-    // partial) when the run is aborted below; it only needs to outlast the
+    // partial) when the snapshot below is observed; it only needs to outlast the
     // persist cadence, not to be slow.
     let (_server, url) =
         start_server_throttled(original_bytes(), "orig", "LM-A", true, Some(200)).await;
@@ -1594,7 +1770,7 @@ async fn test_elapsed_persisted_on_kill() {
 
     let (tx, rx) = create_channel();
     let ctx = Ctx::new();
-    // Never cancel: the run must be aborted mid-flight, not ended gracefully.
+    let cancel = ctx.clone();
     let handle = tokio::spawn(async move {
         if let Ok(ready) = State::new(Url::parse(&url).expect("valid url"), make_config(&dir))
             .build(&tx)
@@ -1607,35 +1783,43 @@ async fn test_elapsed_persisted_on_kill() {
     // Wait until a persist tick (PERSIST_GAP = 1s) past the initial immediate
     // one has snapshot a non-zero elapsed. Poll instead of sleeping a fixed
     // interval so concurrent test load cannot make the wait miss the tick.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let snapshot = loop {
         if let Ok(record) = Record::load(&fd).await
             && record.elapsed >= Duration::from_secs(1)
         {
-            break;
+            break record;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
             "the periodic snapshot never recorded an advanced elapsed"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    handle.abort();
-    let _ = handle.await;
-    drop(rx);
-
-    let record = Record::load(&fd).await.expect("a periodic .fd snapshot");
+    };
     // The elapsed clock must be advancing, not stuck at the pre-run value (zero).
     assert!(
-        record.elapsed >= Duration::from_secs(1),
+        snapshot.elapsed >= Duration::from_secs(1),
         "a killed run must persist its active time on periodic snapshots, got {:?}",
-        record.elapsed
+        snapshot.elapsed
     );
-    // And it must still be partial (the run was aborted, not completed).
+    // And the snapshot must have been taken mid-transfer, not by a finished run.
     assert!(
-        record.downloaded() < FILE_SIZE as u64,
-        "the run should have been interrupted mid-download ({} bytes)",
-        record.downloaded()
+        snapshot.downloaded() < FILE_SIZE as u64,
+        "the run should still be in flight when the snapshot is read ({} bytes)",
+        snapshot.downloaded()
+    );
+
+    // Finish the run instead of leaving it writing to the temp dir.
+    cancel.cancel();
+    let _ = handle.await;
+    let events = drain(rx).await;
+    assert!(
+        matches!(
+            events.last(),
+            Some(Event::Terminated(TerminationReason::Cancelled))
+        ),
+        "the cancelled run must end as Cancelled, got {:?}",
+        events.last()
     );
 }
 
@@ -2054,6 +2238,10 @@ async fn test_resume_disabled_ignores_valid_state() {
 /// location says nothing about whose progress may be trusted, and the run adopts
 /// none of it. Claiming a new stem instead would abandon the interrupted
 /// `.part` (and every byte in it) for good, and each later run would do the same.
+///
+/// The bytes already in the `.part` are overwritten with [`RECORDED_SENTINEL`]
+/// first: the served payload is uniform, so only a run that actually refetched
+/// them can leave the file matching the remote.
 #[tokio::test]
 async fn test_resume_disabled_reuses_the_probed_pair() {
     let dir = temp_dir("resume_disabled_reuse");
@@ -2069,6 +2257,19 @@ async fn test_resume_disabled_reuses_the_probed_pair() {
         fd.exists() && part.exists(),
         "precondition: an interrupted pair must be on disk"
     );
+
+    // Poison every byte the interrupted run recorded as downloaded: reusing that
+    // progress would keep the sentinel instead of fetching the real bytes.
+    let record = Record::load(&fd).await.expect("read the interrupted .fd");
+    let mut bytes = tokio::fs::read(&part)
+        .await
+        .expect("read the interrupted .part");
+    for range in record.progress() {
+        bytes[range.start as usize..range.end as usize].fill(RECORDED_SENTINEL);
+    }
+    tokio::fs::write(&part, &bytes)
+        .await
+        .expect("rewrite the poisoned .part");
 
     let mut cfg = make_config(&dir);
     cfg.resume = Some(false);
@@ -2088,7 +2289,11 @@ async fn test_resume_disabled_reuses_the_probed_pair() {
         "download() must complete"
     );
     let got = tokio::fs::read(&final_path).await.expect("read final file");
-    assert_eq!(got, original_bytes(), "content mismatch");
+    assert_eq!(
+        got,
+        original_bytes(),
+        "the sentinel bytes must be refetched from the remote, not kept"
+    );
     assert!(
         !fd.exists() && !part.exists(),
         "the reused pair is consumed instead of being orphaned"

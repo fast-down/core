@@ -10,7 +10,7 @@
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -379,17 +379,32 @@ async fn next_event(rx: &Rx) -> Option<Event> {
 
 /// Drive `start` to completion and return the outcome.
 ///
+/// Also enforces the channel contract [`Ready::start`](fast_down_api::Ready::start)
+/// promises: exactly one `Event::Terminated`, and nothing after it. Checking it
+/// here covers every test that runs a plan to its end.
+///
 /// # Panics
 ///
-/// Panics if the channel closes without a `Terminated`, or if the run stops
-/// producing events while leaving the channel open (see [`next_event`]).
+/// Panics if the channel closes without a `Terminated`, if more than one arrives,
+/// if any event follows it, or if the run stops producing events while leaving
+/// the channel open (see [`next_event`]).
 async fn run_to_end(rx: Rx) -> TerminationReason {
+    let mut terminal = None;
     while let Some(event) = next_event(&rx).await {
         if let Event::Terminated(reason) = event {
-            return reason;
+            assert!(
+                terminal.is_none(),
+                "a run must emit exactly one Event::Terminated"
+            );
+            terminal = Some(reason);
+        } else {
+            assert!(
+                terminal.is_none(),
+                "Event::Terminated must be the last event on the channel, but {event:?} came after it"
+            );
         }
     }
-    panic!("channel closed without Terminated");
+    terminal.expect("channel closed without Terminated")
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -459,6 +474,120 @@ async fn progress_added_to_the_plan_cannot_seed_a_fresh_run() {
     assert!(
         got == payload,
         "the whole file must match the served bytes, not a claimed prefix plus the rest"
+    );
+}
+
+/// Progress belongs to the `.fd`, not to the public `Ready.record`. Here the
+/// `.part` is full length with its second half zero-filled, so a caller that
+/// raises the plan's progress to the whole file would make the engine skip the
+/// zeros and still report completion; `start` must restore the ranges the `.fd`
+/// actually holds and fetch the tail again.
+#[tokio::test(flavor = "multi_thread")]
+async fn progress_edited_into_a_resumable_plan_is_ignored() {
+    let payload: Vec<u8> = (0..FILE_SIZE).map(|i| (i * 7 % 251) as u8).collect();
+    let (_server, url) = start_server(payload.clone(), "v1", true).await;
+    let dir = temp_dir("resumable_injected_progress");
+    let (final_path, info) = probe(&url, &dir).await;
+    let fd = seed_partial(&url, &dir, &final_path, &info, "v1", &payload, PARTIAL).await;
+    // Grow the `.part` to the full size, zero-filling the tail that the record
+    // does not account for.
+    let tmp = fd.with_extension("part");
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp)
+        .await
+        .unwrap();
+    file.set_len(FILE_SIZE as u64).await.unwrap();
+    drop(file);
+
+    let (tx, rx) = create_channel();
+    let ctx = Ctx::new();
+    let mut ready = State::at_path(Url::parse(&url).unwrap(), fd, make_config(&dir))
+        .build(&tx)
+        .await
+        .expect("build");
+    assert!(
+        matches!(&ready.outcome, ResumeOutcome::Resumable),
+        "precondition: the seeded pair resumes, got {:?}",
+        ready.outcome
+    );
+    assert_eq!(
+        ready.progress(),
+        [0..PARTIAL],
+        "precondition: the plan carries the .fd's own ranges"
+    );
+    ready.record.set_progress(vec![0..FILE_SIZE as u64]);
+    assert_eq!(
+        ready.progress(),
+        [0..FILE_SIZE as u64],
+        "precondition: the plan now claims the whole file"
+    );
+
+    let out_path = ready.final_path.clone();
+    let drain = tokio::spawn(run_to_end(rx));
+    let _handle = ready.start(StartMode::Auto, tx, &ctx);
+    assert_eq!(drain.await.unwrap(), TerminationReason::Completed);
+    let got = std::fs::read(&out_path).unwrap();
+    assert_eq!(
+        &got[PARTIAL as usize..],
+        &payload[PARTIAL as usize..],
+        "the zero-filled tail must be fetched from the remote, not reported as done"
+    );
+    assert_eq!(got, payload, "the resumed file must match the served bytes");
+}
+
+/// A `Mismatch` keeps the recorded progress so a `Forced` start can continue
+/// from it. A caller that drops `fd_path` (the field's doc invites it) makes
+/// `start` claim a free pair instead, and that pair is empty: carrying the old
+/// ranges into it would skip exactly the bytes the new `.part` was just
+/// zero-filled with, and the run would still report completion.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claimed_pair_never_inherits_recorded_progress() {
+    let payload: Vec<u8> = (0..FILE_SIZE).map(|i| (i * 11 % 241) as u8).collect();
+    // The remote's identity moved on, so the recorded pair is a `Mismatch`.
+    let (_server, url) = start_server(payload.clone(), "v2", true).await;
+    let dir = temp_dir("claimed_pair_progress");
+    let (final_path, info) = probe(&url, &dir).await;
+    let fd = seed_partial(&url, &dir, &final_path, &info, "v1", &payload, PARTIAL).await;
+
+    let (tx, rx) = create_channel();
+    let ctx = Ctx::new();
+    let mut ready = State::at_path(Url::parse(&url).unwrap(), fd, make_config(&dir))
+        .build(&tx)
+        .await
+        .expect("build");
+    assert!(
+        matches!(&ready.outcome, ResumeOutcome::Mismatch(_)),
+        "precondition: the changed identity must be a mismatch, got {:?}",
+        ready.outcome
+    );
+    assert_eq!(
+        ready.progress(),
+        [0..PARTIAL],
+        "a mismatch keeps the progress for a forced resume"
+    );
+    ready.fd_path = None;
+
+    let drain = tokio::spawn(async move {
+        let mut renamed = None;
+        let mut reason = None;
+        while let Some(event) = next_event(&rx).await {
+            match event {
+                Event::Renamed(path) => renamed = Some(path),
+                Event::Terminated(r) => reason = Some(r),
+                _ => {}
+            }
+        }
+        (reason.expect("channel closed without Terminated"), renamed)
+    });
+    let _handle = ready.start(StartMode::Auto, tx, &ctx);
+    let (reason, renamed) = drain.await.unwrap();
+    assert_eq!(reason, TerminationReason::Completed);
+    let out_path = renamed.expect("a completed run reports where it landed");
+    assert_eq!(
+        std::fs::read(&out_path).unwrap(),
+        payload,
+        "the claimed pair must be written from byte zero"
     );
 }
 
@@ -1217,15 +1346,6 @@ async fn second_run_on_the_same_fd_is_refused() {
     drop(first);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn timeout_guard() {
-    let _ = timeout(
-        Duration::from_millis(10),
-        tokio::time::sleep(Duration::from_secs(60)),
-    )
-    .await;
-}
-
 /// `Ready::start` hands back a `RunHandle` that is `Send + Sync`, so it can be
 /// moved into another task and shared for control.
 #[test]
@@ -1374,6 +1494,11 @@ async fn ctx_sets_min_chunk_size_midflight() {
     assert_eq!(std::fs::read(&final_path).unwrap(), payload);
 }
 
+/// How long the churn tasks below are allowed to keep resizing the pool. The run
+/// they drive is much shorter; this only bounds a loop that would otherwise spin
+/// past the end of the transfer.
+const CHURN_BUDGET: Duration = Duration::from_secs(30);
+
 /// Drive both live setters at high frequency through [`RunHandle`] while a
 /// throttled download is in flight, re-pulling whenever a shrink aborts a
 /// worker. The download must still finish and land the exact payload.
@@ -1405,20 +1530,27 @@ async fn handle_churns_both_setters_midflight() {
     let handle = Arc::new(ready.start(StartMode::Auto, tx, &ctx));
 
     // Drain while tracking how many bytes have reached the sink, so the churn
-    // loops below can tell whether the pool is still live.
+    // loops below can tell whether the pool is still live. `done` closes the
+    // same question from the other side: once the run has terminated the loops
+    // must stop even if the byte count never reached `SIZE` (a merged or
+    // re-reported range would leave them spinning forever).
     let written = Arc::new(AtomicU64::new(0));
+    let done = Arc::new(AtomicBool::new(false));
     let w = written.clone();
+    let d = done.clone();
     let drain = tokio::spawn(async move {
-        while let Some(event) = next_event(&rx).await {
-            match event {
-                Event::PushProgress(p) => {
+        let reason = loop {
+            match next_event(&rx).await {
+                Some(Event::PushProgress(p)) => {
                     w.fetch_add(p.end - p.start, Ordering::Relaxed);
                 }
-                Event::Terminated(reason) => return reason,
-                _ => {}
+                Some(Event::Terminated(reason)) => break reason,
+                Some(_) => {}
+                None => panic!("channel closed without Terminated"),
             }
-        }
-        panic!("channel closed without Terminated");
+        };
+        d.store(true, Ordering::Relaxed);
+        reason
     });
 
     // Two detached tasks, one per setter, so the two cell writes race the
@@ -1429,10 +1561,15 @@ async fn handle_churns_both_setters_midflight() {
     let size = SIZE as u64;
     let t_handle = handle.clone();
     let t_written = written.clone();
+    let t_done = done.clone();
     let t_churn = tokio::spawn(async move {
         let mut inflight = 0u64;
         let mut i = 0usize;
-        while t_written.load(Ordering::Relaxed) < size {
+        let deadline = tokio::time::Instant::now() + CHURN_BUDGET;
+        while t_written.load(Ordering::Relaxed) < size
+            && !t_done.load(Ordering::Relaxed)
+            && tokio::time::Instant::now() < deadline
+        {
             t_handle.set_threads(i % 8 + 1);
             if t_written.load(Ordering::Relaxed) < size {
                 inflight += 1;
@@ -1444,10 +1581,15 @@ async fn handle_churns_both_setters_midflight() {
     });
     let m_handle = handle.clone();
     let m_written = written.clone();
+    let m_done = done.clone();
     let m_churn = tokio::spawn(async move {
         let mut inflight = 0u64;
         let mut i = 0usize;
-        while m_written.load(Ordering::Relaxed) < size {
+        let deadline = tokio::time::Instant::now() + CHURN_BUDGET;
+        while m_written.load(Ordering::Relaxed) < size
+            && !m_done.load(Ordering::Relaxed)
+            && tokio::time::Instant::now() < deadline
+        {
             let min = match i % 4 {
                 0 => 1,
                 1 => 512,
@@ -1465,8 +1607,14 @@ async fn handle_churns_both_setters_midflight() {
     });
 
     assert_eq!(drain.await.unwrap(), TerminationReason::Completed);
-    let threads_inflight = t_churn.await.unwrap();
-    let min_inflight = m_churn.await.unwrap();
+    let threads_inflight = timeout(CHURN_BUDGET, t_churn)
+        .await
+        .expect("the threads churn loop must observe the run ending")
+        .unwrap();
+    let min_inflight = timeout(CHURN_BUDGET, m_churn)
+        .await
+        .expect("the min_chunk_size churn loop must observe the run ending")
+        .unwrap();
     assert!(
         threads_inflight > 0 && min_inflight > 0,
         "both setters must land at least one resize while the transfer is live \
@@ -1794,6 +1942,68 @@ async fn a_filename_equal_to_the_fd_name_is_refused() {
         matches!(&err, PlanError::BadStatePath(path) if path == &fd),
         "expected PlanError::BadStatePath({fd:?}), got {err:?}"
     );
+}
+
+/// A caller `filename` equal to the pinned `.fd`'s name does not by itself make
+/// the output the state file: the record's own name wins, so the plan resolves a
+/// different output and must not be refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_name_overrides_a_colliding_caller_filename() {
+    let payload: Vec<u8> = (0..4096usize).map(|i| (i % 251) as u8).collect();
+    let (_server, url) = start_server(payload.clone(), "v1", true).await;
+    let dir = temp_dir("record_name_collision");
+    let (_base, info) = probe(&url, &dir).await;
+    let progress = payload.len() as u64 / 2;
+    // Canonicalize: `gen_path` canonicalizes the save dir, and the collision
+    // check must compare like spellings.
+    let canonical = std::fs::canonicalize(&dir).expect("canonicalize temp dir");
+    let fd = canonical.join("state.fd");
+    let part = fd.with_extension("part");
+
+    let mut record = Record::new(
+        Url::parse(&url).unwrap(),
+        PartialConfig {
+            filename: Some("video.mp4".to_string()),
+            parse_filename: Some(false),
+            ..make_config(&dir)
+        },
+    );
+    record.size = info.size;
+    record.last_modified = info.file_id.last_modified.clone();
+    record.etag = Some("v1".into());
+    record.set_progress(vec![0..progress]);
+    record.store(&fd).await.expect("seed .fd");
+    tokio::fs::write(&part, &payload[..progress as usize])
+        .await
+        .expect("seed .part");
+
+    // The caller says "save it as the state file"; the record says otherwise.
+    let mut cfg = make_config(&dir);
+    cfg.filename = Some("state.fd".to_string());
+    cfg.parse_filename = Some(false);
+
+    let (tx, rx) = create_channel();
+    let ctx = Ctx::new();
+    let ready = State::at_path(Url::parse(&url).unwrap(), fd.clone(), cfg)
+        .build(&tx)
+        .await
+        .expect("the record's name must win over the caller's colliding one");
+    assert!(
+        matches!(&ready.outcome, ResumeOutcome::Resumable),
+        "precondition: the seeded pair resumes, got {:?}",
+        ready.outcome
+    );
+    assert!(
+        ready.final_path.ends_with("video.mp4"),
+        "the record's name decides the output, got {:?}",
+        ready.final_path
+    );
+    let out_path = ready.final_path.clone();
+
+    let drain = tokio::spawn(run_to_end(rx));
+    let _handle = ready.start(StartMode::Auto, tx, &ctx);
+    assert_eq!(drain.await.unwrap(), TerminationReason::Completed);
+    assert_eq!(std::fs::read(&out_path).unwrap(), payload);
 }
 
 /// A `filename` equal to the `.part`'s name makes `finalize` rename the partial

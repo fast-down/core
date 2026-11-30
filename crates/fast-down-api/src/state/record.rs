@@ -120,10 +120,15 @@ impl Record {
     ///
     /// [`PartState::Short`] is the dangerous case: continuing would let the sink
     /// extend the file with zeros over the missing span and never fetch it,
-    /// corrupting the output. A stat failure is treated as
-    /// [`PartState::Missing`] — an unreadable `.part` cannot be verified, so
-    /// starting clean is the only safe choice, and a genuinely unopenable path
-    /// surfaces later as a sink error.
+    /// corrupting the output.
+    ///
+    /// Only a genuinely absent file is [`PartState::Missing`]. A stat that fails
+    /// for any other reason (permissions, a network share that went away, a
+    /// transient sharing violation) says nothing about the file: it may still
+    /// hold every recorded byte, so reporting `Missing` would replace the pair
+    /// and overwrite the `.fd`'s progress. Those failures are
+    /// [`PartState::Unreadable`] instead, which callers must treat as "cannot be
+    /// verified" rather than "nothing to continue".
     ///
     /// [`PartState::Empty`] is "nothing recorded": either the file holds no
     /// bytes, or the record claims none. Bytes in the file are not progress —
@@ -131,9 +136,15 @@ impl Record {
     /// non-empty `.part` with an empty record is `Empty` too, and the download
     /// starts clean over it.
     pub async fn part_state(&self, tmp_path: &Path) -> PartState {
-        let Ok(meta) = tokio::fs::metadata(tmp_path).await else {
-            return PartState::Missing;
+        let meta = match tokio::fs::metadata(tmp_path).await {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PartState::Missing,
+            Err(e) => {
+                return PartState::Unreadable { kind: e.kind() };
+            }
         };
+        // A directory (or another non-regular file) is a definite answer, not a
+        // measurement failure: there is no `.part` to continue.
         if !meta.is_file() {
             return PartState::Missing;
         }
@@ -280,6 +291,18 @@ pub enum PartState {
     /// when the file itself holds bytes (a run that stopped before recording
     /// its first range left them behind, unaccounted for).
     Empty,
+    /// The file could not be measured, so whether its progress is safe to
+    /// continue cannot be decided.
+    ///
+    /// Unlike [`PartState::Missing`] this says nothing about the file: it may be
+    /// there with every recorded byte (a permission problem, a network share
+    /// that went away, a transient sharing violation). Replacing the pair on it
+    /// would discard progress that is probably still valid, so nothing is
+    /// cleared until the state can be measured.
+    Unreadable {
+        /// Why the metadata call failed; never [`std::io::ErrorKind::NotFound`].
+        kind: std::io::ErrorKind,
+    },
 }
 
 #[cfg(test)]
@@ -571,6 +594,20 @@ mod tests {
             PartState::Missing,
             "a directory is not a usable .part"
         );
+
+        // A stat that fails for any reason other than "not there" must not read
+        // as `Missing`: the file may hold every recorded byte, and replacing the
+        // pair would overwrite the `.fd` with an empty record. A name the OS
+        // refuses to look up is a portable way to produce such a failure.
+        let unreadable = dir.join("bad\u{0}name.part");
+        match record.part_state(&unreadable).await {
+            PartState::Unreadable { kind } => assert_ne!(
+                kind,
+                std::io::ErrorKind::NotFound,
+                "`NotFound` alone means the file is really gone"
+            ),
+            other => panic!("a failed stat must not be read as {other:?}"),
+        }
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

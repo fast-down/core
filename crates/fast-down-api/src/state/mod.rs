@@ -115,7 +115,11 @@ impl State {
     /// A pinned `fd_path` is probed exactly; otherwise the stems
     /// `claim_pair` would walk are tried (`<final>.fd`,
     /// `name (1).fd`, …), so a pair an interrupted run claimed on a later stem is
-    /// found again instead of being left behind. When a `.fd` is found, its
+    /// found again instead of being left behind. The walk stops after a few empty
+    /// stems past the last hit (`PROBE_GAP_STEMS`), so it is a prefix search, not
+    /// an exhaustive one: a `.fd` further out than that gap is not found, and
+    /// [`ResumeOutcome::Fresh`] only says nothing was found, not that the
+    /// directory holds no state. When a `.fd` is found, its
     /// recorded `filename` and `parse_filename` decide the output name; the
     /// caller's values only fill fields the record left unset. The directory
     /// always comes from the `.fd`'s own location, so the pair can never be
@@ -128,8 +132,11 @@ impl State {
     /// `save_dir` on a new download and a `.fd` that names its own `.part` are
     /// local mistakes and are reported before any request is sent. A `.fd` path
     /// that collides with its `.part` or with the output — for example a pinned
-    /// `out.part`, or a `filename` equal to the `.fd`'s name — is refused as
-    /// [`PlanError::BadStatePath`]. An unanswered range probe in front of an
+    /// `out.part` — is refused as [`PlanError::BadStatePath`]. The output is
+    /// checked against the name the record itself carries, so a caller `filename`
+    /// that equals the `.fd`'s name only collides when no state file overrides
+    /// it; otherwise the record's name decides and the plan is accepted. An
+    /// unanswered range probe in front of an
     /// existing `.fd` becomes a [`ResumeOutcome::Mismatch`] carrying
     /// [`StateError::RangeProbeUnknown`], which the start policy decides on:
     /// nothing is replaced unless the caller asks for it.
@@ -181,10 +188,15 @@ impl State {
             if path_key(fd) == path_key(&tmp) {
                 return Err(PlanError::BadStatePath(fd.clone()));
             }
-            // An explicit, non-template `filename` fixes the output as well, so
-            // all three pairs can be checked before the probe. A template leaves
-            // it to `plan_output`, once the response has named the file.
-            if let Some(Ok(resolved)) = crate::utils::gen_path_from_name(url, &config)
+            // An explicit, non-template `filename` fixes the output as well, but
+            // only while no `.fd` can override it: a record's name wins over the
+            // caller's, so a caller filename equal to the `.fd` may still resolve
+            // a different output and be perfectly legal. `plan_output` re-checks
+            // the triple once the name layer is known; the pre-probe check is kept
+            // for the common case where no state file exists at all, so a plain
+            // configuration mistake still costs no round trip.
+            if tokio::fs::metadata(fd).await.is_err()
+                && let Some(Ok(resolved)) = crate::utils::gen_path_from_name(url, &config)
                 && !crate::utils::paths_are_distinct(fd, &tmp, &resolved)
             {
                 return Err(PlanError::BadStatePath(fd.clone()));
@@ -272,6 +284,19 @@ impl State {
             ),
         };
 
+        // The progress this run may adopt, snapshotted from the `.fd` it read:
+        // `Ready::start` puts it back into `record`, so a caller editing the
+        // public record cannot inject ranges. A `Fresh` plan and a pair `start`
+        // will claim carry none — a new pair is empty by definition, whatever the
+        // record still remembers from a `.fd` it is not reusing.
+        let recorded_progress = match (&fd_path, &outcome) {
+            (Some(_), ResumeOutcome::Resumable | ResumeOutcome::Mismatch(_)) => {
+                let progress = record.progress().to_vec();
+                (!progress.is_empty()).then_some(progress)
+            }
+            _ => None,
+        };
+
         Ok(Ready {
             origin_config: partial,
             record,
@@ -281,6 +306,7 @@ impl State {
             resp,
             outcome,
             name,
+            recorded_progress,
             cookie_store,
         })
     }
@@ -336,16 +362,28 @@ const PROBE_GAP_STEMS: usize = 3;
 /// base path would miss that pair forever and make every next start claim yet
 /// another stem. Occupied stems form a prefix in practice, so this walks that
 /// prefix — looking a few stems past a gap so a removed earlier pair cannot hide
-/// a later one — and returns the last pair it found. `None` means no stem holds
+/// a later one — and returns the pair it found. `None` means no stem holds
 /// either file and the caller should probe the base.
+///
+/// A stem holding a `.fd` beats one holding only a `.part`: progress lives in the
+/// `.fd`, so a stray partial file left on a later stem must not shadow the state
+/// an earlier one recorded. The two are otherwise indistinguishable without
+/// reading every candidate, so among stems of the same kind the last hit wins —
+/// the one claimed most recently.
 async fn probe_pair_fd(base: &Path) -> Option<PathBuf> {
-    let mut found = None;
+    let mut with_state = None;
+    let mut with_part = None;
     let mut gaps = 0usize;
     for stem in base.iter_stem() {
         let fd = stem.with_added_extension("fd");
         let part = crate::utils::part_path(&fd);
-        if tokio::fs::metadata(&fd).await.is_ok() || tokio::fs::metadata(&part).await.is_ok() {
-            found = Some(fd);
+        let has_state = tokio::fs::metadata(&fd).await.is_ok();
+        if has_state || tokio::fs::metadata(&part).await.is_ok() {
+            if has_state {
+                with_state = Some(fd);
+            } else {
+                with_part = Some(fd);
+            }
             gaps = 0;
         } else {
             gaps += 1;
@@ -354,7 +392,7 @@ async fn probe_pair_fd(base: &Path) -> Option<PathBuf> {
             }
         }
     }
-    found
+    with_state.or(with_part)
 }
 
 /// What the probed `.fd` means for this run.
@@ -510,6 +548,17 @@ async fn classify(
                 }),
             );
         }
+        // The file could not be measured, so its progress cannot be verified.
+        // Treating that as "nothing to continue" would replace the pair and
+        // overwrite the `.fd`, discarding progress that is probably still valid
+        // after a transient failure; the run keeps the old record instead and
+        // lets the start policy decide.
+        PartState::Unreadable { kind } => {
+            return (
+                old,
+                ResumeOutcome::Mismatch(StateError::PartUnreadable { path: tmp, kind }),
+            );
+        }
         // Nothing to continue: the `.part` is gone, or no progress is recorded
         // (whatever the file holds). There is no byte to splice, so downloading
         // the whole file over the same location is safe whatever the identity or
@@ -656,6 +705,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A `.part` left on a later stem carries no progress: only a `.fd` does. It
+    /// must not shadow the state an earlier stem recorded, or the next run starts
+    /// over and leaves the resumable pair orphaned for good.
+    #[tokio::test]
+    async fn probing_prefers_a_state_file_over_a_lone_part() {
+        let dir = temp_dir("probe_prefer_state");
+        let base = dir.join("out.bin");
+
+        // The resumable pair sits on the base stem…
+        std::fs::write(dir.join("out.bin.fd"), []).unwrap();
+        std::fs::write(dir.join("out.bin.part"), []).unwrap();
+        // …while a stray `.part` the interrupted run never recorded sits later.
+        std::fs::write(dir.join("out (1).bin.part"), []).unwrap();
+        assert_eq!(
+            probe_pair_fd(&base).await,
+            Some(dir.join("out.bin.fd")),
+            "a lone `.part` must not hide the state that can carry progress"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The walk past a gap is bounded: `PROBE_GAP_STEMS` empty stems are walked,
+    /// one more ends the search. Pinning the bound keeps `build`'s statement about
+    /// the search honest — it is a prefix walk, not "every stem `claim_pair`
+    /// would use".
+    #[tokio::test]
+    async fn probing_stops_after_the_gap_limit() {
+        let dir = temp_dir("probe_gap_limit");
+
+        // One empty stem more than `PROBE_GAP_STEMS` and the pair is out of reach.
+        let far = dir.join("far");
+        std::fs::create_dir_all(&far).unwrap();
+        std::fs::write(far.join("wide (4).bin.part"), []).unwrap();
+        assert_eq!(
+            probe_pair_fd(&far.join("wide.bin")).await,
+            None,
+            "a pair past {} empty stems must not be probed",
+            PROBE_GAP_STEMS + 1
+        );
+
+        // Exactly `PROBE_GAP_STEMS` empty stems out, and it is still found.
+        let near = dir.join("near");
+        std::fs::create_dir_all(&near).unwrap();
+        std::fs::write(near.join("wide (3).bin.part"), []).unwrap();
+        assert_eq!(
+            probe_pair_fd(&near.join("wide.bin")).await,
+            Some(near.join("wide (3).bin.fd")),
+            "a pair exactly {PROBE_GAP_STEMS} empty stems out is still found"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The record's name wins over the caller's when resolving the output, and
     /// the same layer has to reach the stored record or the next resolve reads a
     /// different name.
@@ -788,29 +891,40 @@ mod tests {
             "a fresh record must not keep progress no `.part` holds"
         );
 
-        // Bytes in the `.part` without recorded progress are `Empty`: an
-        // unanswered probe has nothing to protect either.
+        // Bytes in the `.part` without recorded progress are `Empty`: neither an
+        // unanswered probe nor a server without ranges has anything to protect.
+        // Both verdicts are checked separately so moving the `Empty` check after
+        // either one fails here.
         std::fs::write(&part, vec![0u8; 32]).unwrap();
-        let mut record = Record::new(url(), PartialConfig::default());
-        record.size = 100;
-        record.etag = Some("e".into());
-        let mut remote = info(100);
-        remote.range_probe = RangeProbe::Unknown;
-        remote.fast_download = false;
-        let (_, outcome) = classify(
-            record,
-            &url(),
-            &remote,
-            &PartialConfig::default(),
-            None,
-            &fd,
-            fresh_record,
-        )
-        .await;
-        assert!(
-            matches!(outcome, ResumeOutcome::Fresh),
-            "an unknown probe over unrecorded bytes must not refuse the run, got {outcome:?}"
-        );
+        let mut unknown_probe = info(100);
+        unknown_probe.range_probe = RangeProbe::Unknown;
+        let mut no_ranges = info(100);
+        no_ranges.fast_download = false;
+        for remote in [unknown_probe, no_ranges] {
+            let mut record = Record::new(url(), PartialConfig::default());
+            record.size = 100;
+            record.etag = Some("e".into());
+            let (fresh, outcome) = classify(
+                record,
+                &url(),
+                &remote,
+                &PartialConfig::default(),
+                None,
+                &fd,
+                fresh_record,
+            )
+            .await;
+            assert!(
+                matches!(outcome, ResumeOutcome::Fresh),
+                "unrecorded bytes must stay fresh (probe={:?}, fast_download={}), got {outcome:?}",
+                remote.range_probe,
+                remote.fast_download
+            );
+            assert!(
+                fresh.progress().is_empty(),
+                "a fresh record must not keep progress the `.part` does not account for"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -844,6 +958,46 @@ mod tests {
             record.progress().len(),
             0,
             "unrecorded bytes must not count as progress"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `.part` that cannot be measured is not a missing `.part`: reporting it
+    /// as one would make `build` replace the pair and overwrite the `.fd`,
+    /// discarding progress that a transient failure left intact.
+    #[tokio::test]
+    async fn an_unmeasurable_part_is_a_mismatch_and_keeps_the_progress() {
+        let dir = temp_dir("unreadable_part");
+        // A name the OS refuses to look up: the stat fails without `NotFound`.
+        let fd = dir.join("bad\u{0}name.fd");
+
+        let mut record = Record::new(url(), PartialConfig::default());
+        record.size = 100;
+        record.etag = Some("e".into());
+        record.set_progress(vec![0..64]);
+
+        let (kept, outcome) = classify(
+            record,
+            &url(),
+            &info(100),
+            &PartialConfig::default(),
+            None,
+            &fd,
+            fresh_record,
+        )
+        .await;
+        match outcome {
+            ResumeOutcome::Mismatch(StateError::PartUnreadable { kind, .. }) => assert_ne!(
+                kind,
+                std::io::ErrorKind::NotFound,
+                "`NotFound` alone is `Missing`, not `PartUnreadable`"
+            ),
+            other => panic!("an unmeasurable .part must be its own mismatch, got {other:?}"),
+        }
+        assert_eq!(
+            kept.progress(),
+            [0..64],
+            "an unmeasurable .part must not clear the recorded progress"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

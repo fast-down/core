@@ -70,6 +70,12 @@ const fn decide(policy: StartPolicy, outcome: &ResumeOutcome) -> Fate {
                 Recovery::Fresh => Fate::Fresh,
                 Recovery::Fail => Fate::Fail,
             },
+            // The `.part` itself could not be measured, so whether the recorded
+            // progress is still there is unknown. No policy can turn that into a
+            // fresh download: replacing the pair would overwrite a `.fd` whose
+            // progress is probably fine, and the failure is usually transient.
+            // Refuse and keep the state, for a later retry to resume from.
+            StateError::PartUnreadable { .. } => Fate::Fail,
             // The probe never answered, so the state may still be resumable. The
             // default keeps it and refuses; `Fresh` replaces it with a whole-file
             // download.
@@ -527,12 +533,22 @@ fn report_refusal(outcome: ResumeOutcome, fd_path: Option<PathBuf>, final_path: 
 /// still safe to continue and the run keeps its original `resuming` decision.
 async fn reprobe_part(record: &Record, fd_path: Option<&Path>) -> Option<ResumeOutcome> {
     let fd_path = fd_path?;
-    match record.part_state(&crate::utils::part_path(fd_path)).await {
+    let tmp = crate::utils::part_path(fd_path);
+    match record.part_state(&tmp).await {
         PartState::Ready => None,
         PartState::Short { actual, recorded } => {
             Some(ResumeOutcome::Mismatch(StateError::Truncated {
                 actual_size: actual,
                 recorded_size: recorded,
+            }))
+        }
+        // The file cannot be measured, so its progress cannot be verified.
+        // Reading that as "nothing left to continue" would start over and
+        // overwrite a `.fd` whose progress is probably still valid.
+        PartState::Unreadable { kind } => {
+            Some(ResumeOutcome::Mismatch(StateError::PartUnreadable {
+                path: tmp,
+                kind,
             }))
         }
         // A resumed run has recorded progress, so this is the `.part` removed in
