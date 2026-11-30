@@ -1346,15 +1346,6 @@ async fn second_run_on_the_same_fd_is_refused() {
     drop(first);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn timeout_guard() {
-    let _ = timeout(
-        Duration::from_millis(10),
-        tokio::time::sleep(Duration::from_secs(60)),
-    )
-    .await;
-}
-
 /// `Ready::start` hands back a `RunHandle` that is `Send + Sync`, so it can be
 /// moved into another task and shared for control.
 #[test]
