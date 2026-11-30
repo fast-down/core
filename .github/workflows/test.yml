@@ -227,6 +227,15 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --all-features --no-deps --locked
 
+  # Kept off because the configuration does not build, not because it is slow.
+  # `cargo +nightly -Z minimal-versions check -p fast-down --all-features`
+  # picks `parking_lot 0.1.0` for `crossfire`'s bare `parking_lot = "0"`
+  # requirement, which fails with E0557 (`const_fn` was removed in 1.54), and
+  # `aws-lc-sys 0.24.0` behind `rustls`, which does not configure under CMake 4.
+  # Neither floor is ours to raise, so enabling the job today only turns the
+  # workflow red. While it stays off, the floors in `[workspace.dependencies]`
+  # (`bytes`, `serde`, `url`, `crossfire`, `tokio`, `reqwest`) are not exercised
+  # by CI; the failure above is what a minimal resolution does instead.
   # minimal-versions:
   #   name: Minimal Versions Check
   #   runs-on: ubuntu-latest
