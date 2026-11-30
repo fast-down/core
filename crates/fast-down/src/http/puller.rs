@@ -126,10 +126,16 @@ impl<Client: HttpClient> Puller for HttpPuller<Client> {
         // None`) and a finite ranged slice (`Some(0..end)`): the prefetched body
         // starts at 0, so it already contains the requested prefix. A slice with
         // `start > 0` cannot be served from a response rooted at 0, so it issues
-        // its own ranged request. The download engine caps any overshoot to the
-        // task's end, so no per-chunk slicing is needed here.
+        // its own ranged request.
+        //
+        // The slot is emptied either way. Leaving an unusable response there
+        // would pin its unread body — and the connection it holds — until the
+        // session ends: the slot is shared by every clone of this puller and
+        // nothing empties it again. Dropping it costs a connection; keeping it
+        // costs one for hours.
+        let prefetched = self.resp.as_ref().and_then(|m| m.lock().take());
         let reused = if range.is_none_or(|r| r.start == 0) {
-            self.resp.as_ref().and_then(|m| m.lock().take())
+            prefetched
         } else {
             None
         };
@@ -773,6 +779,33 @@ mod tests {
         assert_eq!(
             total, 100,
             "the puller hands over the whole body; the engine caps it to the task end"
+        );
+    }
+
+    /// A prefetched response can only serve a pull rooted at 0. A resume range
+    /// must still empty the slot: otherwise the unread body and its connection
+    /// stay pinned for the whole session, because every clone of the puller
+    /// shares the slot and nothing else empties it.
+    #[tokio::test]
+    async fn a_mid_file_pull_empties_the_prefetched_response_slot() {
+        let slot = Arc::new(parking_lot::Mutex::new(Some(EndingResponse::new(
+            100,
+            Some("bytes 0-99/100"),
+            None,
+        ))));
+        let mut puller = HttpPuller::new(
+            Arc::new(Url::parse("http://localhost").unwrap()),
+            EndingClient::new(100, Some("bytes 5000-5099/6000")),
+            Some(slot.clone()),
+            FileId::new(None, None),
+        );
+        let range = 5000..5100;
+        let _stream = Puller::pull(&mut puller, Some(&range))
+            .await
+            .expect("a mid-file range issues its own request");
+        assert!(
+            slot.lock().is_none(),
+            "the prefetched response cannot serve this range and must be dropped, not pinned"
         );
     }
 
