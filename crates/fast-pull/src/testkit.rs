@@ -106,3 +106,22 @@ impl Pusher for PartialSink {
         Ok(())
     }
 }
+
+/// Sink that models a disk error reported *after* a partial write: every `push`
+/// persists one byte and then fails with the unwritten tail (the shape of
+/// `ENOSPC`/`EIO` on a nearly full device). It never recovers, so a cache
+/// decorator around it is under permanent pressure without ever failing whole
+/// chunks the way [`FailingSink`] does.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TricklingSink;
+
+impl Pusher for TricklingSink {
+    type Error = std::io::Error;
+
+    fn push(&mut self, _: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        Err((std::io::Error::other("trickle"), bytes.slice(1..)))
+    }
+}
