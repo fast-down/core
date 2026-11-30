@@ -325,12 +325,16 @@ async fn collect_events(rx: Rx, mut on_event: impl FnMut(&Event)) -> Vec<Event> 
 /// Drain all events from `rx` until the task ends (channel closed), failing the
 /// test instead of hanging when the run never closes it.
 ///
+/// Also enforces the channel contract `Ready::start` promises: exactly one
+/// `Event::Terminated`, and it is the last event. Every test that drains a run to
+/// its end gets that check for free.
+///
 /// # Panics
 ///
 /// Panics when [`DRAIN_BUDGET`] elapses with the channel still open, naming the
 /// hang: a leaked `Tx` clone, or a task that never terminates.
 async fn drain_with(rx: Rx, on_event: impl FnMut(&Event)) -> Vec<Event> {
-    timeout(DRAIN_BUDGET, collect_events(rx, on_event))
+    let events = timeout(DRAIN_BUDGET, collect_events(rx, on_event))
         .await
         .unwrap_or_else(|_| {
             panic!(
@@ -339,7 +343,21 @@ async fn drain_with(rx: Rx, on_event: impl FnMut(&Event)) -> Vec<Event> {
                  terminated)",
                 DRAIN_BUDGET.as_secs()
             )
-        })
+        });
+    let terminals = events
+        .iter()
+        .filter(|event| matches!(event, Event::Terminated(_)))
+        .count();
+    assert_eq!(
+        terminals, 1,
+        "a run must emit exactly one Event::Terminated, got {events:?}"
+    );
+    assert!(
+        matches!(events.last(), Some(Event::Terminated(_))),
+        "Event::Terminated must be the last event on the channel, got {:?}",
+        events.last()
+    );
+    events
 }
 
 /// Drain all events from `rx` until the task ends (channel closed).

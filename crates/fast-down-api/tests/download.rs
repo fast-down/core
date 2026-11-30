@@ -379,17 +379,32 @@ async fn next_event(rx: &Rx) -> Option<Event> {
 
 /// Drive `start` to completion and return the outcome.
 ///
+/// Also enforces the channel contract [`Ready::start`](fast_down_api::Ready::start)
+/// promises: exactly one `Event::Terminated`, and nothing after it. Checking it
+/// here covers every test that runs a plan to its end.
+///
 /// # Panics
 ///
-/// Panics if the channel closes without a `Terminated`, or if the run stops
-/// producing events while leaving the channel open (see [`next_event`]).
+/// Panics if the channel closes without a `Terminated`, if more than one arrives,
+/// if any event follows it, or if the run stops producing events while leaving
+/// the channel open (see [`next_event`]).
 async fn run_to_end(rx: Rx) -> TerminationReason {
+    let mut terminal = None;
     while let Some(event) = next_event(&rx).await {
         if let Event::Terminated(reason) = event {
-            return reason;
+            assert!(
+                terminal.is_none(),
+                "a run must emit exactly one Event::Terminated"
+            );
+            terminal = Some(reason);
+        } else {
+            assert!(
+                terminal.is_none(),
+                "Event::Terminated must be the last event on the channel, but {event:?} came after it"
+            );
         }
     }
-    panic!("channel closed without Terminated");
+    terminal.expect("channel closed without Terminated")
 }
 
 #[tokio::test(flavor = "multi_thread")]
