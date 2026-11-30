@@ -52,12 +52,17 @@ pub trait Executor {
     ///   registered) and leaves a partially grown `running` behind, so the loss
     ///   is silent and unrecoverable, and the panic escapes a queue operation
     ///   whose callers have no reason to expect it to be fallible.
-    /// - **A spawn failure must not drop the `ArmedTask`.** Keep it alive in a
-    ///   stand-in worker that exits at once, and never assert. Dropping it marks
-    ///   the worker dead immediately, which the queue only notices on its next
-    ///   sweep: until then the entry still counts toward `set_threads`'s target,
-    ///   so the call can report success with no live worker and the range stays
-    ///   unclaimed until that sweep.
+    /// - **Make spawning infallible; the queue cannot see a failure here.** By
+    ///   the time this method runs, `set_threads` has already claimed the range
+    ///   and will register whatever handle is returned. If spawning fails,
+    ///   dropping the `ArmedTask` marks that registration dead, and the next
+    ///   liveness sweep (`steal`, `add`, `set_threads`) reclaims the range — but
+    ///   until then the dead entry still counts toward `set_threads`'s target, so
+    ///   the call can report success with fewer live workers. Keeping the value
+    ///   alive instead only strands the range for as long as it lives. Capture
+    ///   whatever the spawn needs up front (e.g. a runtime handle when the
+    ///   executor is constructed) so this method cannot fail, and never panic
+    ///   here.
     fn execute(&self, task: ArmedTask, task_queue: TaskQueue<Self::Handle>) -> Self::Handle;
 }
 
