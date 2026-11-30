@@ -125,9 +125,10 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
 /// Must be called from within a tokio runtime: the worker pool, the supervisor
 /// and (unless [`stall_timeout`](DownloadOptions::stall_timeout) is
 /// [`Duration::ZERO`]) the stall watchdog are `tokio::spawn`ed, and the push
-/// driver runs on `spawn_blocking`. All of those panic outside a runtime, as do
-/// the workers a later [`DownloadResult::set_threads`](crate::DownloadResult::set_threads)
-/// spawns.
+/// driver runs on `spawn_blocking`. All of those panic outside a runtime. The
+/// runtime handle is captured here, so workers a later
+/// [`DownloadResult::set_threads`](crate::DownloadResult::set_threads) spawns do
+/// not need the calling thread to be inside a runtime.
 ///
 /// A reversed range (`start > end`) in
 /// [`download_chunks`](DownloadOptions::download_chunks) panics while the work
@@ -260,6 +261,7 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
     });
 
     let min_chunk_size = Arc::new(AtomicU64::new(options.min_chunk_size.max(1)));
+    let rt = tokio::runtime::Handle::current();
     let executor: TokioExecutor<R, W::Error> = TokioExecutor {
         token: token.clone(),
         tx: tx.downgrade(),
@@ -271,6 +273,7 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
         clock: clock.clone(),
         min_chunk_size: min_chunk_size.clone(),
         max_speculative: options.max_speculative,
+        rt,
     };
     let task_queue = TaskQueue::new(options.download_chunks);
     let _ = task_queue.set_threads(options.concurrent, options.min_chunk_size, Some(&executor));
@@ -336,6 +339,10 @@ where
     /// effect on the very next steal instead of only on the next pool growth.
     min_chunk_size: Arc<AtomicU64>,
     max_speculative: usize,
+    /// Runtime the session was created on, captured at construction so a worker
+    /// spawned later by [`DownloadResult::set_threads`](crate::DownloadResult::set_threads)
+    /// does not need the calling thread to be inside a runtime context.
+    rt: tokio::runtime::Handle,
 }
 impl<R, WE> Executor for TokioExecutor<R, WE>
 where
@@ -367,7 +374,11 @@ where
         // downloaded. The guard is dropped during the unwind, before the senders
         // go away, so the cancel lands while the failure is still observable.
         let panic_token = self.token.clone();
-        tokio::spawn(async move {
+        // Spawn on the session's runtime handle rather than through the
+        // thread-local context: `set_threads` calls this while the caller may be
+        // a plain OS thread (a GUI thread, for example), where `tokio::spawn`
+        // would panic *after* the queue already took the range out of `waiting`.
+        self.rt.spawn(async move {
             let _panic_guard = PanicGuard(panic_token);
             'task: loop {
                 if worker_token.is_cancelled() {
