@@ -17,7 +17,11 @@ use super::util::{rebuffer_tail, runs_longest_first};
 ///
 /// A failed eviction is retried before the next chunk is accepted: that chunk is
 /// handed back to the caller instead of being buffered, so a sink that keeps
-/// failing cannot grow the cache past the high watermark.
+/// failing cannot grow the cache past the high watermark. The retry happens
+/// whatever the buffered size is, because an eviction that fails halfway leaves
+/// fewer bytes buffered than it started with (only the unwritten tail is put
+/// back), which would otherwise drop the cache below the watermark and let the
+/// next push through.
 #[derive(Debug)]
 pub struct CacheDirectPusher<P> {
     inner: P,

@@ -20,7 +20,11 @@ use super::util::rebuffer_tail;
 ///
 /// A failed eviction is retried before the next chunk is accepted: that chunk is
 /// handed back to the caller instead of being buffered, so a sink that keeps
-/// failing cannot grow the cache past the high watermark.
+/// failing cannot grow the cache past the high watermark. The retry happens
+/// whatever the buffered size is, because an eviction that fails halfway leaves
+/// fewer bytes buffered than it started with (only the unwritten tail is put
+/// back), which would otherwise drop the cache below the watermark and let the
+/// next push through.
 #[derive(Debug)]
 pub struct CacheSeqPusher<P> {
     inner: P,
@@ -40,10 +44,11 @@ impl<P: Pusher> CacheSeqPusher<P> {
     /// Eviction to the inner pusher triggers once the buffered size reaches
     /// `high_watermark`, and stops once it falls back to `low_watermark`.
     ///
-    /// `low_watermark` must not exceed `high_watermark`. A larger `low_watermark`
-    /// makes `high_watermark` irrelevant, because eviction stops as soon as the
-    /// buffered size is at or below `low_watermark`, which then acts as the sole
-    /// watermark.
+    /// `low_watermark` is normally below `high_watermark`. A `low_watermark`
+    /// above it does not make `high_watermark` irrelevant: eviction is still
+    /// *triggered* at `high_watermark`, and once a pass starts it keeps draining
+    /// the run that continues the chunk it just wrote (see the struct docs), so
+    /// the larger watermarks only leave the non-contiguous remainder behind.
     pub const fn new(inner: P, high_watermark: usize, low_watermark: usize) -> Self {
         Self {
             inner,
