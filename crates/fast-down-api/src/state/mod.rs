@@ -272,6 +272,19 @@ impl State {
             ),
         };
 
+        // The progress this run may adopt, snapshotted from the `.fd` it read:
+        // `Ready::start` puts it back into `record`, so a caller editing the
+        // public record cannot inject ranges. A `Fresh` plan and a pair `start`
+        // will claim carry none — a new pair is empty by definition, whatever the
+        // record still remembers from a `.fd` it is not reusing.
+        let recorded_progress = match (&fd_path, &outcome) {
+            (Some(_), ResumeOutcome::Resumable | ResumeOutcome::Mismatch(_)) => {
+                let progress = record.progress().to_vec();
+                (!progress.is_empty()).then_some(progress)
+            }
+            _ => None,
+        };
+
         Ok(Ready {
             origin_config: partial,
             record,
@@ -281,6 +294,7 @@ impl State {
             resp,
             outcome,
             name,
+            recorded_progress,
             cookie_store,
         })
     }

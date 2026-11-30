@@ -37,11 +37,11 @@ pub struct Ready {
     /// The caller's original overrides, kept so a fresh start can rebuild a
     /// clean configuration with any recorded progress cleared.
     pub origin_config: PartialConfig,
-    /// The record to persist: identity refreshed, config merged, progress kept
-    /// only when resuming. A `Fresh` plan downloads the whole file, so
-    /// [`start`](Ready::start) ignores any progress written into this record
-    /// after [`build`](crate::State::build): progress is adopted from a `.fd`
-    /// alone.
+    /// The record to persist: identity refreshed, config merged. Its progress is
+    /// not the caller's to set — [`start`](Ready::start) replaces it with the
+    /// ranges read from the `.fd` at [`build`](crate::State::build) time, so
+    /// editing this field between planning and starting cannot seed the run with
+    /// bytes nothing on disk holds.
     pub record: Record,
     /// `Some` when a known pair's location should be reused (resuming, a `.fd`
     /// whose `.part` is gone, a lone `.part` left by an interrupted run, or a
@@ -69,6 +69,12 @@ pub struct Ready {
     /// fallback can keep resolving the same name after it drops the record's
     /// configuration.
     pub(crate) name: Option<RecordedName>,
+    /// The progress the `.fd` held when [`build`](crate::State::build) read it,
+    /// and nothing else: `None` for a fresh plan or a pair `start` will claim, so
+    /// a whole-file download never inherits ranges. [`start`](Ready::start) puts
+    /// this back into [`record`](Self::record), which keeps the public field from
+    /// being a way to inject progress no state file agrees with.
+    pub(crate) recorded_progress: Option<Vec<ProgressEntry>>,
     /// The cookie store the probe used, handed on to the run so a session the
     /// prefetch established survives into the download.
     pub(crate) cookie_store: CookieStore,
@@ -92,15 +98,18 @@ impl Ready {
     /// Requires an active tokio runtime; panics otherwise.
     #[must_use]
     pub fn start(mut self, policy: impl Into<StartPolicy>, tx: Tx, ctx: &Ctx) -> RunHandle {
-        // Progress comes from a `.fd` alone, and `build` already reports `Fresh`
-        // with an empty record. Clearing it again here keeps a caller that edits
-        // the public [`record`](Self::record) between planning and starting from
-        // seeding a whole-file download with ranges nothing on disk holds: the
-        // engine would skip those bytes, the sink would leave them as zeros, and
-        // the run would still report completion.
-        if matches!(&self.outcome, ResumeOutcome::Fresh) {
-            self.record.config.downloaded_chunk = None;
-        }
+        // Progress comes from a `.fd` alone, and `build` snapshotted it into
+        // `recorded_progress`. Putting it back here keeps a caller that edits the
+        // public [`record`](Self::record) between planning and starting from
+        // seeding the run with ranges nothing on disk holds: the engine skips
+        // whatever ranges it is given, so the sink would leave those bytes as
+        // zeros while the run still reported completion. A pair `start` still has
+        // to claim is empty by definition, so it never inherits any.
+        self.record.config.downloaded_chunk = if self.fd_path.is_none() {
+            None
+        } else {
+            self.recorded_progress
+        };
         crate::engine::run(
             crate::engine::PreparedRun {
                 record: self.record,

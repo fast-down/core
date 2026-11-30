@@ -462,6 +462,120 @@ async fn progress_added_to_the_plan_cannot_seed_a_fresh_run() {
     );
 }
 
+/// Progress belongs to the `.fd`, not to the public `Ready.record`. Here the
+/// `.part` is full length with its second half zero-filled, so a caller that
+/// raises the plan's progress to the whole file would make the engine skip the
+/// zeros and still report completion; `start` must restore the ranges the `.fd`
+/// actually holds and fetch the tail again.
+#[tokio::test(flavor = "multi_thread")]
+async fn progress_edited_into_a_resumable_plan_is_ignored() {
+    let payload: Vec<u8> = (0..FILE_SIZE).map(|i| (i * 7 % 251) as u8).collect();
+    let (_server, url) = start_server(payload.clone(), "v1", true).await;
+    let dir = temp_dir("resumable_injected_progress");
+    let (final_path, info) = probe(&url, &dir).await;
+    let fd = seed_partial(&url, &dir, &final_path, &info, "v1", &payload, PARTIAL).await;
+    // Grow the `.part` to the full size, zero-filling the tail that the record
+    // does not account for.
+    let tmp = fd.with_extension("part");
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp)
+        .await
+        .unwrap();
+    file.set_len(FILE_SIZE as u64).await.unwrap();
+    drop(file);
+
+    let (tx, rx) = create_channel();
+    let ctx = Ctx::new();
+    let mut ready = State::at_path(Url::parse(&url).unwrap(), fd, make_config(&dir))
+        .build(&tx)
+        .await
+        .expect("build");
+    assert!(
+        matches!(&ready.outcome, ResumeOutcome::Resumable),
+        "precondition: the seeded pair resumes, got {:?}",
+        ready.outcome
+    );
+    assert_eq!(
+        ready.progress(),
+        [0..PARTIAL],
+        "precondition: the plan carries the .fd's own ranges"
+    );
+    ready.record.set_progress(vec![0..FILE_SIZE as u64]);
+    assert_eq!(
+        ready.progress(),
+        [0..FILE_SIZE as u64],
+        "precondition: the plan now claims the whole file"
+    );
+
+    let out_path = ready.final_path.clone();
+    let drain = tokio::spawn(run_to_end(rx));
+    let _handle = ready.start(StartMode::Auto, tx, &ctx);
+    assert_eq!(drain.await.unwrap(), TerminationReason::Completed);
+    let got = std::fs::read(&out_path).unwrap();
+    assert_eq!(
+        &got[PARTIAL as usize..],
+        &payload[PARTIAL as usize..],
+        "the zero-filled tail must be fetched from the remote, not reported as done"
+    );
+    assert_eq!(got, payload, "the resumed file must match the served bytes");
+}
+
+/// A `Mismatch` keeps the recorded progress so a `Forced` start can continue
+/// from it. A caller that drops `fd_path` (the field's doc invites it) makes
+/// `start` claim a free pair instead, and that pair is empty: carrying the old
+/// ranges into it would skip exactly the bytes the new `.part` was just
+/// zero-filled with, and the run would still report completion.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claimed_pair_never_inherits_recorded_progress() {
+    let payload: Vec<u8> = (0..FILE_SIZE).map(|i| (i * 11 % 241) as u8).collect();
+    // The remote's identity moved on, so the recorded pair is a `Mismatch`.
+    let (_server, url) = start_server(payload.clone(), "v2", true).await;
+    let dir = temp_dir("claimed_pair_progress");
+    let (final_path, info) = probe(&url, &dir).await;
+    let fd = seed_partial(&url, &dir, &final_path, &info, "v1", &payload, PARTIAL).await;
+
+    let (tx, rx) = create_channel();
+    let ctx = Ctx::new();
+    let mut ready = State::at_path(Url::parse(&url).unwrap(), fd, make_config(&dir))
+        .build(&tx)
+        .await
+        .expect("build");
+    assert!(
+        matches!(&ready.outcome, ResumeOutcome::Mismatch(_)),
+        "precondition: the changed identity must be a mismatch, got {:?}",
+        ready.outcome
+    );
+    assert_eq!(
+        ready.progress(),
+        [0..PARTIAL],
+        "a mismatch keeps the progress for a forced resume"
+    );
+    ready.fd_path = None;
+
+    let drain = tokio::spawn(async move {
+        let mut renamed = None;
+        let mut reason = None;
+        while let Some(event) = next_event(&rx).await {
+            match event {
+                Event::Renamed(path) => renamed = Some(path),
+                Event::Terminated(r) => reason = Some(r),
+                _ => {}
+            }
+        }
+        (reason.expect("channel closed without Terminated"), renamed)
+    });
+    let _handle = ready.start(StartMode::Auto, tx, &ctx);
+    let (reason, renamed) = drain.await.unwrap();
+    assert_eq!(reason, TerminationReason::Completed);
+    let out_path = renamed.expect("a completed run reports where it landed");
+    assert_eq!(
+        std::fs::read(&out_path).unwrap(),
+        payload,
+        "the claimed pair must be written from byte zero"
+    );
+}
+
 /// A `.fd` left behind without its `.part` has nothing safe to continue, but it
 /// still names the pair. A fresh start must reuse that `.fd` instead of leaving
 /// it orphaned under a new `name (1)` stem.
