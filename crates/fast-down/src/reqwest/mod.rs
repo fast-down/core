@@ -66,7 +66,10 @@ impl HttpRequestBuilder for RequestBuilder {
         let res = self
             .send()
             .await
-            .map_err(|e| (ReqwestResponseError::Request(e.into()), None))?;
+            // Drop the request URL before wrapping: `reqwest::Error` renders it
+            // in `Display` (and `Debug`) with its query, which a presigned
+            // download URL signs with.
+            .map_err(|e| (ReqwestResponseError::Request(e.without_url().into()), None))?;
         let status = res.status();
         if status.is_success() {
             Ok(res)
@@ -286,7 +289,9 @@ impl HttpRequestBuilder for ManualRedirectRequestBuilder {
             let resp = req
                 .send()
                 .await
-                .map_err(|e| (ReqwestResponseError::Request(e.into()), None))?;
+                // See `impl HttpRequestBuilder for RequestBuilder`: the URL is
+                // dropped so the error keeps no query credential.
+                .map_err(|e| (ReqwestResponseError::Request(e.without_url().into()), None))?;
 
             // DEBUG ASSERT: If reqwest auto-followed redirects, resp.url() will differ
             // from the URL we sent the request to. This means the inner Client was NOT

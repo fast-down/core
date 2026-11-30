@@ -40,9 +40,28 @@ pub enum BuildClientError {
 /// Transparent over the underlying client error: it renders and sources through
 /// to it, and derefs to it so its classification methods (for example
 /// `is_timeout`) are callable without naming the client crate.
-#[derive(Debug, thiserror::Error)]
+///
+/// `Debug` is the exception to that transparency. The client's own `Debug`
+/// prints the request URL query included, and a presigned download URL signs
+/// with its query, so this type's `Debug` prints the URL redacted. The request
+/// sites additionally drop the URL before wrapping, which keeps it out of
+/// `Display` too, where the client appends ` for url (…)`.
+#[derive(thiserror::Error)]
 #[error(transparent)]
 pub struct RequestError(#[from] reqwest::Error);
+
+impl std::fmt::Debug for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut rendered = f.debug_struct("RequestError");
+        if let Some(url) = self.0.url() {
+            rendered.field("url", &redacted_url(url));
+        }
+        rendered
+            .field("timeout", &self.0.is_timeout())
+            .field("connect", &self.0.is_connect())
+            .finish_non_exhaustive()
+    }
+}
 
 impl std::ops::Deref for RequestError {
     type Target = reqwest::Error;
@@ -428,5 +447,57 @@ mod tests {
             }
             other => unreachable!("expected a transport error, got {other:?}"),
         }
+    }
+
+    /// A transport failure renders the request URL (query included) in both the
+    /// client's own `Display` and `Debug`. A presigned download signs with that
+    /// query, so the wrapper must drop the URL and redact what it cannot drop.
+    #[tokio::test]
+    async fn transport_errors_render_without_the_url() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                drop(stream);
+            }
+        });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let url = Url::parse(&format!("http://{addr}/x?token=hunter2")).unwrap();
+
+        // A raw error still carries its URL; wrapping one directly (the public
+        // `From`) must not put that URL into `Debug`.
+        let raw = client
+            .get(url.clone())
+            .send()
+            .await
+            .expect_err("dropped conn must fail");
+        assert!(
+            raw.url().is_some(),
+            "precondition: an un-stripped error carries the URL"
+        );
+        let wrapped = RequestError::from(raw);
+        let debug = format!("{wrapped:?}");
+        assert!(
+            !debug.contains("hunter2"),
+            "RequestError Debug leaked a credential: {debug}"
+        );
+
+        // The prefetch path goes through the request sites, which drop the URL
+        // before wrapping, so neither rendering has one to leak.
+        let (err, _) = client
+            .prefetch(url, options())
+            .await
+            .expect_err("dropped conn must fail");
+        let shown = err.to_string();
+        assert!(
+            !shown.contains("hunter2"),
+            "Display leaked a credential: {shown}"
+        );
+        let debug = format!("{err:?}");
+        assert!(
+            !debug.contains("hunter2"),
+            "Debug leaked a credential: {debug}"
+        );
     }
 }
