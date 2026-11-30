@@ -196,10 +196,21 @@ impl<Client: HttpClient> Puller for HttpPuller<Client> {
         // cannot prove where the body starts, so it is refused. Reading it as
         // "no header" would let a request rooted at 0 accept a body of unknown
         // origin and write it at offset 0.
-        let raw_content_range = current.headers().get("content-range").ok();
+        //
+        // A blank value is not a header at all: the prefetch normalizes the same
+        // header that way, and disagreeing here would refuse, on every attempt,
+        // a response the prefetch already accepted. The unsatisfied form
+        // `bytes */<size>` parses but names no body offset (only a `416` may
+        // answer with it), so it proves nothing about this body either.
+        let raw_content_range = current
+            .headers()
+            .get("content-range")
+            .ok()
+            .filter(|raw| !raw.trim().is_empty());
         let content_range = raw_content_range.as_deref().and_then(ContentRange::parse);
         let requested_start = range.map_or(0, |r| r.start);
-        if raw_content_range.is_some() && content_range.is_none() {
+        let answered_start = content_range.and_then(ContentRange::first_byte);
+        if raw_content_range.is_some() && answered_start.is_none() {
             return Err((
                 HttpError::RangeIgnored {
                     start: requested_start,
@@ -208,7 +219,6 @@ impl<Client: HttpClient> Puller for HttpPuller<Client> {
                 None,
             ));
         }
-        let answered_start = content_range.and_then(ContentRange::first_byte);
         let mut current = reject_wrong_start(current, requested_start, answered_start)?;
 
         // The absolute offsets this attempt must deliver. A finite range names its
@@ -1305,6 +1315,57 @@ mod tests {
         assert!(
             matches!(err, HttpError::RangeIgnored { start: 0, .. }),
             "expected RangeIgnored at 0 for a malformed header, got {err:?}"
+        );
+    }
+
+    /// A blank `Content-Range` is not a header: the prefetch already treats an
+    /// empty value as absent, and the downloader must read it the same way.
+    /// Refusing it here would reject, on every attempt, a `200` the prefetch
+    /// accepted — a download that used to work would never make progress.
+    #[tokio::test]
+    async fn a_blank_content_range_is_read_as_absent() {
+        let url = Url::parse("http://localhost").unwrap();
+        let mut puller = HttpPuller::new(
+            Arc::new(url),
+            EndingClient::new(100, Some("")),
+            None,
+            FileId::new(None, None),
+        );
+        let range = 0..100;
+        let mut stream = Puller::pull(&mut puller, Some(&range))
+            .await
+            .expect("a blank Content-Range says nothing, so a 0-rooted body is accepted");
+        let mut total = 0;
+        loop {
+            match stream.try_next().await {
+                Ok(Some(chunk)) => total += chunk.len(),
+                Ok(None) => break,
+                Err(e) => panic!("a blank Content-Range must not fail the pull, got {e:?}"),
+            }
+        }
+        assert_eq!(total, 100);
+    }
+
+    /// `bytes */<size>` names no body offset: it answers an unsatisfiable range
+    /// (`416`) and cannot prove the body starts at 0 just because it parses.
+    #[tokio::test]
+    async fn an_unsatisfied_content_range_is_not_a_body_proof() {
+        let url = Url::parse("http://localhost").unwrap();
+        let mut puller = HttpPuller::new(
+            Arc::new(url),
+            EndingClient::new(100, Some("bytes */1000")),
+            None,
+            FileId::new(None, None),
+        );
+        let range = 0..100;
+        let err = Puller::pull(&mut puller, Some(&range))
+            .await
+            .err()
+            .expect("bytes */N names no offset, so the body's start is unknown")
+            .0;
+        assert!(
+            matches!(err, HttpError::RangeIgnored { start: 0, .. }),
+            "expected RangeIgnored at 0 for an unsatisfied range, got {err:?}"
         );
     }
 
