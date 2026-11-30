@@ -362,16 +362,28 @@ const PROBE_GAP_STEMS: usize = 3;
 /// base path would miss that pair forever and make every next start claim yet
 /// another stem. Occupied stems form a prefix in practice, so this walks that
 /// prefix — looking a few stems past a gap so a removed earlier pair cannot hide
-/// a later one — and returns the last pair it found. `None` means no stem holds
+/// a later one — and returns the pair it found. `None` means no stem holds
 /// either file and the caller should probe the base.
+///
+/// A stem holding a `.fd` beats one holding only a `.part`: progress lives in the
+/// `.fd`, so a stray partial file left on a later stem must not shadow the state
+/// an earlier one recorded. The two are otherwise indistinguishable without
+/// reading every candidate, so among stems of the same kind the last hit wins —
+/// the one claimed most recently.
 async fn probe_pair_fd(base: &Path) -> Option<PathBuf> {
-    let mut found = None;
+    let mut with_state = None;
+    let mut with_part = None;
     let mut gaps = 0usize;
     for stem in base.iter_stem() {
         let fd = stem.with_added_extension("fd");
         let part = crate::utils::part_path(&fd);
-        if tokio::fs::metadata(&fd).await.is_ok() || tokio::fs::metadata(&part).await.is_ok() {
-            found = Some(fd);
+        let has_state = tokio::fs::metadata(&fd).await.is_ok();
+        if has_state || tokio::fs::metadata(&part).await.is_ok() {
+            if has_state {
+                with_state = Some(fd);
+            } else {
+                with_part = Some(fd);
+            }
             gaps = 0;
         } else {
             gaps += 1;
@@ -380,7 +392,7 @@ async fn probe_pair_fd(base: &Path) -> Option<PathBuf> {
             }
         }
     }
-    found
+    with_state.or(with_part)
 }
 
 /// What the probed `.fd` means for this run.
@@ -688,6 +700,60 @@ mod tests {
             probe_pair_fd(&base).await,
             Some(dir.join("out (1).bin.fd")),
             "a pair behind an empty stem must still be found"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `.part` left on a later stem carries no progress: only a `.fd` does. It
+    /// must not shadow the state an earlier stem recorded, or the next run starts
+    /// over and leaves the resumable pair orphaned for good.
+    #[tokio::test]
+    async fn probing_prefers_a_state_file_over_a_lone_part() {
+        let dir = temp_dir("probe_prefer_state");
+        let base = dir.join("out.bin");
+
+        // The resumable pair sits on the base stem…
+        std::fs::write(dir.join("out.bin.fd"), []).unwrap();
+        std::fs::write(dir.join("out.bin.part"), []).unwrap();
+        // …while a stray `.part` the interrupted run never recorded sits later.
+        std::fs::write(dir.join("out (1).bin.part"), []).unwrap();
+        assert_eq!(
+            probe_pair_fd(&base).await,
+            Some(dir.join("out.bin.fd")),
+            "a lone `.part` must not hide the state that can carry progress"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The walk past a gap is bounded: `PROBE_GAP_STEMS` empty stems are walked,
+    /// one more ends the search. Pinning the bound keeps `build`'s statement about
+    /// the search honest — it is a prefix walk, not "every stem `claim_pair`
+    /// would use".
+    #[tokio::test]
+    async fn probing_stops_after_the_gap_limit() {
+        let dir = temp_dir("probe_gap_limit");
+
+        // One empty stem more than `PROBE_GAP_STEMS` and the pair is out of reach.
+        let far = dir.join("far");
+        std::fs::create_dir_all(&far).unwrap();
+        std::fs::write(far.join("wide (4).bin.part"), []).unwrap();
+        assert_eq!(
+            probe_pair_fd(&far.join("wide.bin")).await,
+            None,
+            "a pair past {} empty stems must not be probed",
+            PROBE_GAP_STEMS + 1
+        );
+
+        // Exactly `PROBE_GAP_STEMS` empty stems out, and it is still found.
+        let near = dir.join("near");
+        std::fs::create_dir_all(&near).unwrap();
+        std::fs::write(near.join("wide (3).bin.part"), []).unwrap();
+        assert_eq!(
+            probe_pair_fd(&near.join("wide.bin")).await,
+            Some(near.join("wide (3).bin.fd")),
+            "a pair exactly {PROBE_GAP_STEMS} empty stems out is still found"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
