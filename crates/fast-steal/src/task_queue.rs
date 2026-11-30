@@ -222,8 +222,10 @@ impl<H: Handle> TaskQueue<H> {
     ///   whatever is still unclaimed in its task is first taken and put back
     ///   into the queue, whatever the outcome, so a caller that skips this
     ///   precondition loses no work; it is still a misuse, because the range is
-    ///   handed out again while the caller may believe it owns it. A refill then
-    ///   **overwrites `*task`**, dropping the `ArmedTask` the caller passed in —
+    ///   handed out again while the caller may believe it owns it. For a
+    ///   speculative twin this reclaim empties the *shared* cursor, so a peer
+    ///   that had not drained it yet sees its remaining range vanish and must
+    ///   call `steal` again. A refill then **overwrites `*task`**, dropping the `ArmedTask` the caller passed in —
     ///   and with it the worker's identity (and, for a speculative sharer, its
     ///   reference to the shared cursor).
     ///
@@ -242,9 +244,11 @@ impl<H: Handle> TaskQueue<H> {
     /// - [`NoWork`](StealOutcome::NoWork): the worker was registered, but
     ///   nothing was stealable. It is *deregistered* as a side effect — finding
     ///   no work means it is leaving — and only
-    ///   [`set_threads`](TaskQueue::set_threads) registers it again. `*task`
-    ///   holds whatever the reclaim above left in it: its previous value for an
-    ///   exhausted task, nothing for a caller that skipped the precondition.
+    ///   [`set_threads`](TaskQueue::set_threads) registers it again. `*task` is
+    ///   left exhausted: the reclaim above either found nothing (an exhausted
+    ///   task) or failed (a corrupted one), and a successful reclaim always ends
+    ///   in [`Refilled`](StealOutcome::Refilled) instead, because the non-empty
+    ///   range it puts back into `waiting` is reached by the drain below.
     /// - [`Unregistered`](StealOutcome::Unregistered): `id` matches no
     ///   registered worker, or `task` is not that worker's registered task. E.g.
     ///   [`Handle::is_self`](crate::Handle::is_self) misidentifies its worker, a
