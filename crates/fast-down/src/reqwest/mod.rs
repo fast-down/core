@@ -102,20 +102,32 @@ impl HttpHeaders for HeaderMap {
     }
 }
 
+/// The longest wait a server's `Retry-After` may ask for.
+///
+/// The header is untrusted input. A server answering `503` with
+/// `Retry-After: 86400` would otherwise park the retry for a day: the download
+/// engine sleeps for the returned gap, so the stall watchdog is the only thing
+/// left to end the session, and with `stall_timeout` disabled it never does.
+/// The wait is advisory, so it is clamped here, at the single point both the
+/// download and the prefetch read it through.
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
 /// Parse the `Retry-After` response header into a [`Duration`].
 ///
 /// Supports both the delta-seconds format (integer) and the HTTP-date format.
-/// Returns `None` if the header is missing or unparseable.
+/// Returns `None` if the header is missing or unparseable. The result is capped
+/// at [`MAX_RETRY_AFTER`]: the header is a hint from the server, not a bound the
+/// caller agreed to.
 #[must_use]
 pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     let retry_after = headers.get(header::RETRY_AFTER)?;
     let retry_str = retry_after.to_str().ok()?;
     if let Ok(secs) = retry_str.parse::<u64>() {
-        return Some(Duration::from_secs(secs));
+        return Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER));
     }
     let target_time = parse_http_date(retry_str).ok()?;
     let duration = target_time.duration_since(SystemTime::now()).ok()?;
-    Some(duration)
+    Some(duration.min(MAX_RETRY_AFTER))
 }
 
 /// A configured `Referer` rendered for logs, without its query or userinfo.
@@ -910,8 +922,37 @@ mod tests {
     #[test]
     fn parse_retry_after_delta_seconds() {
         let mut headers = HeaderMap::new();
-        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("120"));
-        assert_eq!(parse_retry_after(&headers), Some(Duration::from_mins(2)));
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(30)));
+    }
+
+    /// The header is untrusted input: a day-long `Retry-After` must not park the
+    /// download for a day. The engine sleeps for the returned gap, so an
+    /// unbounded value is a hang whenever `stall_timeout` is disabled.
+    #[test]
+    fn parse_retry_after_is_capped() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("86400"));
+        assert_eq!(
+            parse_retry_after(&headers),
+            Some(MAX_RETRY_AFTER),
+            "delta-seconds past the cap must be clamped"
+        );
+
+        // The HTTP-date form goes through the same clamp: a date an hour out is
+        // still a minute of waiting.
+        let future = SystemTime::now() + Duration::from_hours(1);
+        let date_str = httpdate::fmt_http_date(future);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::RETRY_AFTER,
+            HeaderValue::from_str(&date_str).unwrap(),
+        );
+        let delay = parse_retry_after(&headers).expect("a future date parses");
+        assert!(
+            delay <= MAX_RETRY_AFTER,
+            "an HTTP-date past the cap must be clamped, got {delay:?}"
+        );
     }
 
     #[test]
