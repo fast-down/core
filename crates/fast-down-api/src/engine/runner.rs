@@ -577,6 +577,12 @@ fn announce_start(tmp_path: &Path, fd_path: &Path, record: &Record, tx: &Tx) {
 ///   the sink extend it with zeros over the missing span and still report
 ///   completion.
 ///
+/// The re-measure is best effort: it runs before the sink is built, and the
+/// sink (`MmapFilePusher` / `StdFilePusher`) extends the `.part` to the remote
+/// size when it opens it. A truncation landing between the two is still
+/// zero-filled by that extension, so this narrows the window rather than closing
+/// it.
+///
 /// `Ok(None)` keeps the fate `decide` produced from `build`'s outcome;
 /// `Ok(Some(resuming))` replaces it; `Err` means the run must stop (the refusal
 /// has been reported the same way `drive` reports the original one).
