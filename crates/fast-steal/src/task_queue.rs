@@ -171,6 +171,17 @@ impl<H: Handle> TaskQueue<H> {
     /// exists at the moment of the call, not that one will call `steal` again. A
     /// worker that has already decided to exit (it found no work, or its handle
     /// was aborted) still counts, and the task then waits for `set_threads`.
+    ///
+    /// # Precondition
+    ///
+    /// `task` must be a cursor the queue has not handed to any worker yet —
+    /// usually a fresh [`Task::new`]. A [`Task`] handle of a worker that is still
+    /// running (e.g. one obtained from
+    /// [`ArmedTask::handle`](crate::ArmedTask::handle)) is accepted but wrong:
+    /// the next [`steal`](TaskQueue::steal) or growth `take`s the cursor's whole
+    /// remainder for another worker, emptying it underneath its live owner,
+    /// whose next [`safe_add_start`](Task::safe_add_start) then fails with
+    /// [`RangeError`](crate::RangeError).
     #[must_use]
     pub fn add(&self, task: Task) -> bool {
         let mut guard = self.inner.lock();
