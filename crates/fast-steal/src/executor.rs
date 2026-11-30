@@ -97,13 +97,13 @@ pub trait Handle {
     ///
     /// It is a hot-path predicate, not a callback point:
     ///
-    /// - **Called while the queue lock is held**, at most once for each
-    ///   registered worker per [`steal`](TaskQueue::steal) or
-    ///   [`cancel_task`](TaskQueue::cancel_task) call, and the scans stop early
-    ///   where they can: `steal` at the first match, `cancel_task` once it has
-    ///   located the caller (after which it asks only about entries sharing that
-    ///   caller's cursor). The cost is O(number of workers) per call at worst,
-    ///   and the whole queue is blocked while it runs.
+    /// - **Called while the queue lock is held**, a small constant number of
+    ///   times per registered entry and call: `steal` asks at most once, stopping
+    ///   at the first match; `cancel_task` first locates the caller with one
+    ///   scan, then asks every entry sharing the caller's cursor, so the caller's
+    ///   own entry (and any twin placed before it) is asked twice. The cost is
+    ///   O(number of workers) per call, and the whole queue is blocked while it
+    ///   runs.
     /// - **It must be lock-free and very short.** Acquiring a mutex, allocating,
     ///   doing I/O or awaiting here serialises the queue; a lock that another
     ///   thread can hold while it waits for the queue deadlocks it outright.
