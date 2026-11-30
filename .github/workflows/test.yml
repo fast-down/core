@@ -48,6 +48,12 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
       - name: Check (all features, all targets)
         run: cargo check --workspace --all-features --all-targets --locked
+      # `cargo check` never compiles doctests, and each crate's docs are its
+      # README (`#![doc = include_str!("../README.md")]`), so without this step
+      # the examples in those READMEs are only ever built on stable. They are
+      # `no_run`, so nothing here touches the network.
+      - name: Test doc examples
+        run: cargo test --doc --workspace --all-features --locked
       - name: Check fast-steal (no_std, spin backend)
         run: cargo check -p fast-steal --no-default-features --features spin --locked
       - name: Check fast-steal (no_std, spin backend, bare metal)
