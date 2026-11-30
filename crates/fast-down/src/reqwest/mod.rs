@@ -1060,6 +1060,9 @@ mod tests {
         assert!(matches!(err.0, ReqwestResponseError::StatusCode(_)));
     }
 
+    /// A redirect may downgrade or forbid the referrer: `no-referrer` must leave
+    /// the destination request without a `Referer`. The destination mock only
+    /// matches when none arrives, so ignoring the policy makes it 501.
     #[tokio::test]
     async fn test_smart_redirect_reads_referrer_policy() {
         let mut server = mockito::Server::new_async().await;
@@ -1070,13 +1073,15 @@ mod tests {
             .unwrap();
         let _mock_redir = server
             .mock("GET", "/src")
+            .match_header("referer", mockito::Matcher::Missing)
             .with_status(302)
             .with_header("Location", "/dst")
             .with_header("Referrer-Policy", "no-referrer")
             .create_async()
             .await;
-        let _mock_dst = server
+        let dst = server
             .mock("GET", "/dst")
+            .match_header("referer", mockito::Matcher::Missing)
             .with_status(200)
             .with_header("Content-Length", "5")
             .with_body("hello")
@@ -1090,6 +1095,7 @@ mod tests {
             .await
             .expect("redirect with Referrer-Policy should succeed");
         assert_eq!(resp.status(), StatusCode::OK);
+        dst.assert_async().await;
     }
 
     /// Every hop's `Referer` is the URL the chain started from. Computing it
@@ -1104,8 +1110,11 @@ mod tests {
             .build()
             .unwrap();
         let start = format!("{}/a", server.url());
-        let _first = server
+        // The first hop has no configured referrer, so it must send none; the
+        // later hops name the chain start instead of the hop before them.
+        let first = server
             .mock("GET", "/a")
+            .match_header("referer", mockito::Matcher::Missing)
             .with_status(302)
             .with_header("Location", "/b")
             .create_async()
@@ -1135,6 +1144,7 @@ mod tests {
             .await
             .expect("the chain must be followed");
         assert_eq!(resp.status(), StatusCode::OK);
+        first.assert_async().await;
         second.assert_async().await;
         third.assert_async().await;
     }
@@ -1244,12 +1254,15 @@ mod tests {
             .with_header("Location", &target)
             .create_async()
             .await;
-        // Matches only when the credentials are (wrongly) forwarded, so a reply
-        // of 200 means a leak and mockito's 501 "no match" means they were
-        // stripped.
-        let _dst = second
+        // The destination mock matches only when all three resource-specific
+        // headers are absent. Each one is a credential (or, for `Origin`, the
+        // requesting site), and none may survive a cross-origin hop. A leaked
+        // header leaves mockito with no match, so the 501 makes `send` fail.
+        let dst = second
             .mock("GET", "/b")
-            .match_header("authorization", "secret-token")
+            .match_header("authorization", mockito::Matcher::Missing)
+            .match_header("cookie", mockito::Matcher::Missing)
+            .match_header("origin", mockito::Matcher::Missing)
             .with_status(200)
             .with_body("ok")
             .create_async()
@@ -1258,23 +1271,19 @@ mod tests {
             client,
             None,
             Some(ReferrerPolicy::NoReferrer),
-            None,
+            Some(HeaderValue::from_static("https://origin.example")),
             Some(HeaderValue::from_static("secret-token")),
             Some(HeaderValue::from_static("cookie-value")),
             10,
         );
         let url = Url::parse(&format!("{}/a", first.url())).unwrap();
-        let (err, _) = redirect_client
+        let resp = redirect_client
             .get(url, None)
             .send()
             .await
-            .expect_err("a cross-origin redirect must not forward Authorization/Cookie");
-        assert_eq!(
-            err.status_code(),
-            Some(501),
-            "the destination only answers when Authorization arrives, and mockito \
-             replies 501 when nothing matches"
-        );
+            .expect("a cross-origin redirect must not forward Authorization/Cookie/Origin");
+        assert_eq!(resp.status(), StatusCode::OK);
+        dst.assert_async().await;
     }
 
     /// The client holds the credentials it injects on the first hop, and the
