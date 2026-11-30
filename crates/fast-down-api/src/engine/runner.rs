@@ -403,11 +403,11 @@ async fn drive(
     // `.part` removed or truncated in between is not resumed over. The caller's
     // policy still decides what a changed verdict means.
     if resuming {
-        resuming = match redecide_start(policy, &record, fd_path.as_deref(), &final_path, tx).await
-        {
-            Ok(changed) => changed.unwrap_or(true),
+        match redecide_start(policy, &record, fd_path.as_deref(), &final_path, tx).await {
+            Ok(Some(redecided)) => resuming = redecided,
+            Ok(None) => {}
             Err(reason) => return reason,
-        };
+        }
     }
 
     // 1. Provision the `.fd`/`.part` pair and persist the starting state.
