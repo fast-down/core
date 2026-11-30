@@ -171,6 +171,17 @@ impl<H: Handle> TaskQueue<H> {
     /// exists at the moment of the call, not that one will call `steal` again. A
     /// worker that has already decided to exit (it found no work, or its handle
     /// was aborted) still counts, and the task then waits for `set_threads`.
+    ///
+    /// # Precondition
+    ///
+    /// `task` must be a cursor the queue has not handed to any worker yet —
+    /// usually a fresh [`Task::new`]. A [`Task`] handle of a worker that is still
+    /// running (e.g. one obtained from
+    /// [`ArmedTask::handle`](crate::ArmedTask::handle)) is accepted but wrong:
+    /// the next [`steal`](TaskQueue::steal) or growth `take`s the cursor's whole
+    /// remainder for another worker, emptying it underneath its live owner,
+    /// whose next [`safe_add_start`](Task::safe_add_start) then fails with
+    /// [`RangeError`](crate::RangeError).
     #[must_use]
     pub fn add(&self, task: Task) -> bool {
         let mut guard = self.inner.lock();
@@ -222,8 +233,10 @@ impl<H: Handle> TaskQueue<H> {
     ///   whatever is still unclaimed in its task is first taken and put back
     ///   into the queue, whatever the outcome, so a caller that skips this
     ///   precondition loses no work; it is still a misuse, because the range is
-    ///   handed out again while the caller may believe it owns it. A refill then
-    ///   **overwrites `*task`**, dropping the `ArmedTask` the caller passed in —
+    ///   handed out again while the caller may believe it owns it. For a
+    ///   speculative twin this reclaim empties the *shared* cursor, so a peer
+    ///   that had not drained it yet sees its remaining range vanish and must
+    ///   call `steal` again. A refill then **overwrites `*task`**, dropping the `ArmedTask` the caller passed in —
     ///   and with it the worker's identity (and, for a speculative sharer, its
     ///   reference to the shared cursor).
     ///
@@ -242,9 +255,11 @@ impl<H: Handle> TaskQueue<H> {
     /// - [`NoWork`](StealOutcome::NoWork): the worker was registered, but
     ///   nothing was stealable. It is *deregistered* as a side effect — finding
     ///   no work means it is leaving — and only
-    ///   [`set_threads`](TaskQueue::set_threads) registers it again. `*task`
-    ///   holds whatever the reclaim above left in it: its previous value for an
-    ///   exhausted task, nothing for a caller that skipped the precondition.
+    ///   [`set_threads`](TaskQueue::set_threads) registers it again. `*task` is
+    ///   left exhausted: the reclaim above either found nothing (an exhausted
+    ///   task) or failed (a corrupted one), and a successful reclaim always ends
+    ///   in [`Refilled`](StealOutcome::Refilled) instead, because the non-empty
+    ///   range it puts back into `waiting` is reached by the drain below.
     /// - [`Unregistered`](StealOutcome::Unregistered): `id` matches no
     ///   registered worker, or `task` is not that worker's registered task. E.g.
     ///   [`Handle::is_self`](crate::Handle::is_self) misidentifies its worker, a
@@ -2056,10 +2071,10 @@ mod tests {
     /// A speculative sharer aliases its twin's progress cursor (same `state`
     /// pointer). When the shrink aborts the sharer and pushes its task into
     /// `waiting`, that reclaimed task still points at the *surviving* twin's
-    /// cursor. The next `steal` to drain it calls `take()` on the shared cursor:
-    /// `take()` atomically claims the remaining range for the new worker and
-    /// empties the shared cursor, so the survivor twin exits cleanly on its next
-    /// `safe_add_start` and the range is executed exactly once.
+    /// cursor. The next `steal` or growth to drain it calls `take()` on the
+    /// shared cursor: `take()` atomically claims the remaining range for the new
+    /// worker and empties the shared cursor, so the survivor twin exits cleanly on
+    /// its next `safe_add_start` and the range is executed exactly once.
     ///
     /// This guards against a regression where the handoff would be "fixed" by
     /// dropping the reclaimed task — which would instead LOSE the remaining work
@@ -2088,7 +2103,8 @@ mod tests {
         let survivor = guard.running[0].0.clone();
 
         // The reclaimed waiting task aliases the *still-running* survivor's
-        // cursor. Whoever steals it next re-executes the survivor's range.
+        // cursor. Whoever drains it next -- a `steal` or a growth -- takes that
+        // cursor over rather than copying it.
         assert_eq!(
             guard.waiting.len(),
             1,
@@ -2096,14 +2112,29 @@ mod tests {
         );
         assert!(
             guard.waiting[0].same_cursor(&survivor),
-            "reclaimed task shares the survivor's cursor; steal's take() handshake transfers it safely"
+            "reclaimed task shares the survivor's cursor; the take() handshake transfers it safely"
+        );
+        drop(guard);
+
+        // Grow again: the new worker drains `waiting` by taking the shared
+        // cursor's remainder and gets it on a fresh cursor, while the survivor's
+        // cursor is emptied underneath it. The range is handed over, not
+        // executed twice.
+        q.set_threads(2, 10, Some(&ex)).unwrap();
+        let handoff = ex.task_of(2);
+        assert_eq!(handoff.get(), 5..10, "the new worker takes the remainder");
+        assert_eq!(survivor.get(), 5..5, "the survivor's cursor was emptied");
+        assert!(
+            !handoff.same_cursor(&survivor),
+            "the new worker owns a fresh cursor, not the survivor's"
         );
     }
 
-    /// A hard abort must not lose — or double-execute — a span the worker has
-    /// already claimed: the shrink reclaims what the cursor has not passed only,
-    /// so the claimed prefix stays with the worker and never reappears in
-    /// `waiting`.
+    /// A shrink reclaims only the range the cursor has not passed: a span the
+    /// worker already claimed is not put back into `waiting`, so it can never be
+    /// executed twice. Whether that span still gets published is the worker's
+    /// own obligation — a hard abort that drops it mid-publish truncates it, as
+    /// [`Handle::abort`] documents.
     #[test]
     fn shrink_reclaims_only_the_unclaimed_part_of_a_worker() {
         let ex = SyncExecutor::new();
@@ -2115,8 +2146,8 @@ mod tests {
         assert_eq!(t1.safe_add_start(100, 3).unwrap(), 100..103);
         assert_eq!(t1.get(), 103..120);
 
-        // Shrinking to one worker aborts worker 1 and reclaims only what its
-        // cursor has not passed.
+        // Shrinking to one worker requests the abort of worker 1 and reclaims
+        // only what its cursor has not passed.
         q.set_threads(1, 1, Some(&ex)).unwrap();
         assert_eq!(ex.aborted(), [1]);
         let guard = q.inner.lock();
@@ -2128,7 +2159,11 @@ mod tests {
             "only the unclaimed tail may be reclaimed"
         );
         drop(guard);
-        assert_eq!(t1.get(), 103..120, "the worker keeps its claimed prefix");
+        assert_eq!(
+            t1.get(),
+            103..120,
+            "the cursor still starts after the claimed span"
+        );
     }
 
     /// A worker that dies with work still unclaimed must not strand it: the next

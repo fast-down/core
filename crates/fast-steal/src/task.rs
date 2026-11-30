@@ -115,10 +115,13 @@ impl ArmedTask {
     /// value the worker owns. This is what the queue registers for a running
     /// worker.
     ///
-    /// It is a snapshot of the cursor at the moment it is taken: a
-    /// [`steal`](crate::TaskQueue::steal) refill replaces the worker's task, and
-    /// a handle taken before the refill keeps the old, usually exhausted, cursor.
-    /// Take a fresh one whenever you need to observe across a refill.
+    /// It snapshots the worker's *binding*, not its progress: until the worker is
+    /// refilled, this handle shares the worker's progress cursor, so
+    /// [`get`](Task::get) follows every claim the worker makes. A
+    /// [`steal`](crate::TaskQueue::steal) refill rebinds the worker to a new
+    /// cursor, and a handle taken before the refill keeps the old, usually
+    /// exhausted, one. Take a fresh handle after each refill if you need to
+    /// observe the worker's current range.
     #[must_use]
     pub fn handle(&self) -> Task {
         self.task.clone()

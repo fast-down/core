@@ -23,6 +23,12 @@ pub trait Executor {
     ///   `set_threads`, `cancel_task`) on `task_queue` from inside
     ///   `execute` deadlocks. Defer all queue access to the spawned worker
     ///   (e.g. inside `tokio::spawn`), which runs after the lock is released.
+    /// - **It runs synchronously on the caller's thread.** `set_threads` may be
+    ///   called from any thread, including one that is not inside an async
+    ///   runtime (a GUI thread, for example), and the queue's lock is held
+    ///   throughout. An executor that needs a runtime must capture its handle in
+    ///   advance: calling `tokio::spawn` and relying on the ambient runtime
+    ///   panics when there is none, which the bullet on panics forbids.
     /// - **The returned handle must identify the spawned worker.** Its
     ///   [`Handle::is_self`] must return `true` for the id the worker passes to
     ///   [`TaskQueue::steal`] — that handle is the worker's *only* registration
@@ -46,12 +52,17 @@ pub trait Executor {
     ///   registered) and leaves a partially grown `running` behind, so the loss
     ///   is silent and unrecoverable, and the panic escapes a queue operation
     ///   whose callers have no reason to expect it to be fallible.
-    /// - **A spawn failure must not drop the `ArmedTask`.** Keep it alive in a
-    ///   stand-in worker that exits at once, and never assert. Dropping it marks
-    ///   the worker dead immediately, which the queue only notices on its next
-    ///   sweep: until then the entry still counts toward `set_threads`'s target,
-    ///   so the call can report success with no live worker and the range stays
-    ///   unclaimed until that sweep.
+    /// - **Make spawning infallible; the queue cannot see a failure here.** By
+    ///   the time this method runs, `set_threads` has already claimed the range
+    ///   and will register whatever handle is returned. If spawning fails,
+    ///   dropping the `ArmedTask` marks that registration dead, and the next
+    ///   liveness sweep (`steal`, `add`, `set_threads`) reclaims the range — but
+    ///   until then the dead entry still counts toward `set_threads`'s target, so
+    ///   the call can report success with fewer live workers. Keeping the value
+    ///   alive instead only strands the range for as long as it lives. Capture
+    ///   whatever the spawn needs up front (e.g. a runtime handle when the
+    ///   executor is constructed) so this method cannot fail, and never panic
+    ///   here.
     fn execute(&self, task: ArmedTask, task_queue: TaskQueue<Self::Handle>) -> Self::Handle;
 }
 
@@ -97,13 +108,13 @@ pub trait Handle {
     ///
     /// It is a hot-path predicate, not a callback point:
     ///
-    /// - **Called while the queue lock is held**, at most once for each
-    ///   registered worker per [`steal`](TaskQueue::steal) or
-    ///   [`cancel_task`](TaskQueue::cancel_task) call, and the scans stop early
-    ///   where they can: `steal` at the first match, `cancel_task` once it has
-    ///   located the caller (after which it asks only about entries sharing that
-    ///   caller's cursor). The cost is O(number of workers) per call at worst,
-    ///   and the whole queue is blocked while it runs.
+    /// - **Called while the queue lock is held**, a small constant number of
+    ///   times per registered entry and call: `steal` asks at most once, stopping
+    ///   at the first match; `cancel_task` first locates the caller with one
+    ///   scan, then asks every entry sharing the caller's cursor, so the caller's
+    ///   own entry (and any twin placed before it) is asked twice. The cost is
+    ///   O(number of workers) per call, and the whole queue is blocked while it
+    ///   runs.
     /// - **It must be lock-free and very short.** Acquiring a mutex, allocating,
     ///   doing I/O or awaiting here serialises the queue; a lock that another
     ///   thread can hold while it waits for the queue deadlocks it outright.
