@@ -182,13 +182,30 @@ where
     }
 
     /// Start as many waiting tasks as the limit allows.
+    ///
+    /// The slot guard is created before the task is spawned and moved into it:
+    /// a runtime that shuts down can drop the future before its first poll, and
+    /// a guard created inside the future would then never exist, leaving the
+    /// key — and one concurrency slot — held forever. Spawning through the
+    /// runtime handle captured here also keeps a release triggered while the
+    /// runtime is going away from panicking.
     fn spawn_ready(&self, state: &mut QueueState<K>) {
+        let Ok(handle) = Handle::try_current() else {
+            // Nothing can run right now. Keep the tasks queued: the next
+            // `push`/`finish` inside a runtime starts them.
+            return;
+        };
         while state.running.len() < state.limit {
             let Some((id, run)) = state.pending.pop_front() else {
                 break;
             };
             state.running.insert(id.clone(), run.ctx.token().clone());
-            tokio::spawn(self.clone().drive(id, run));
+            let slot = SlotGuard {
+                queue: self.clone(),
+                id: id.clone(),
+                armed: true,
+            };
+            handle.spawn(self.clone().drive(slot, id, run));
         }
     }
 
@@ -222,14 +239,10 @@ where
     }
 
     /// Run one task from slot acquisition to release.
-    async fn drive(self, id: K, run: PendingRun) {
-        // Free the slot even if the driver panics; a leaked key would block that
-        // key forever and permanently cost one concurrency slot.
-        let slot = SlotGuard {
-            queue: self.clone(),
-            id: id.clone(),
-            armed: true,
-        };
+    ///
+    /// `slot` is created by [`spawn_ready`](Self::spawn_ready) before the task is
+    /// spawned, so a task dropped before its first poll still frees its key.
+    async fn drive(self, slot: SlotGuard<K>, id: K, run: PendingRun) {
         let PendingRun { ctx, state, policy } = run;
         let _ = self.tx.send(QueueEvent::Started(id.clone()));
         // A task's own events flow on a private channel; forwarding them tags
@@ -369,5 +382,46 @@ mod tests {
         let (tx, _rx) = create_queue_channel::<u8>();
         let queue = Queue::new(1, tx);
         assert!(!queue.cancel(&9));
+    }
+
+    /// A shutting-down runtime can drop a spawned task before its first poll. The
+    /// slot guard is created before the spawn so the key (and one concurrency
+    /// slot) is released anyway; otherwise the key would report `AlreadyQueued`
+    /// forever and permanently cost a slot.
+    #[test]
+    fn a_task_dropped_before_its_first_poll_releases_its_slot() {
+        let (tx, _rx) = create_queue_channel::<u8>();
+        let queue = Queue::new(1, tx);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        {
+            let _enter = rt.enter();
+            queue
+                .push(
+                    7,
+                    State::new(
+                        Url::parse("http://example.com/f.bin").unwrap(),
+                        PartialConfig::default(),
+                    ),
+                    StartPolicy::auto(),
+                )
+                .unwrap();
+            assert!(
+                queue.state.lock().running.contains_key(&7),
+                "precondition: the task holds the only slot"
+            );
+        }
+        // Dropping the runtime without ever polling the task drops its future.
+        drop(rt);
+
+        assert!(
+            !queue.state.lock().running.contains_key(&7),
+            "a task dropped before its first poll must not keep its key"
+        );
+        assert!(
+            queue.state.lock().pending.is_empty(),
+            "the released slot must not resurrect a queued task"
+        );
     }
 }
