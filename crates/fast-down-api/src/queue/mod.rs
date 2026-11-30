@@ -99,6 +99,12 @@ pub enum QueueError {
 /// Construct one with [`Queue::new`], feed it [`State`]s with [`Queue::push`],
 /// and watch the matching [`QueueRx`]. [`Queue::cancel`] stops a queued or
 /// running task by key. Cloning a `Queue` shares the same tasks.
+///
+/// The queue never blocks on its event channel and does not report a closed one:
+/// once the receiver is dropped every event becomes a no-op, while the tasks keep
+/// running, downloading and renaming files that nobody observes. Keep the
+/// receiver alive for as long as tasks may be pushed, or cancel the tasks a
+/// closed receiver made pointless.
 #[derive(Clone)]
 pub struct Queue<K: 'static> {
     state: Arc<Mutex<QueueState<K>>>,
