@@ -146,6 +146,10 @@ impl Ready {
     }
 
     /// Byte ranges recorded so far (empty for a fresh download).
+    ///
+    /// This mirrors [`record`](Self::record) as it stands, including any edit a
+    /// caller made after [`build`](crate::State::build); [`start`](Ready::start)
+    /// still runs with the ranges the `.fd` held at build time.
     #[must_use]
     pub fn progress(&self) -> &[ProgressEntry] {
         self.record
