@@ -26,13 +26,37 @@ pub fn parse_filename_template(template: &str, url: &Url, filename: &str) -> Str
     let (file_stem, file_ext) = filename
         .rfind('.')
         .map_or((filename, ""), |pos| (&filename[..pos], &filename[pos..]));
+    // One pass: a placeholder's *value* must not be scanned again. The name can
+    // come from the server's `Content-Disposition`, so a literal `{file_ext}` in
+    // it would otherwise let the value re-run the substitution and reshape the
+    // output path.
     #[allow(clippy::literal_string_with_formatting_args)]
-    template
-        .replace("{host}", &host)
-        .replace("{parent_path}", &parent_path)
-        .replace("{file_name}", filename)
-        .replace("{file_stem}", file_stem)
-        .replace("{file_ext}", file_ext)
+    let values = [
+        ("{host}", host.as_str()),
+        ("{parent_path}", parent_path.as_str()),
+        ("{file_name}", filename),
+        ("{file_stem}", file_stem),
+        ("{file_ext}", file_ext),
+    ];
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template.as_str();
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let candidate = &rest[open..];
+        if let Some((value, tail)) = values
+            .iter()
+            .find_map(|(token, value)| candidate.strip_prefix(token).map(|tail| (*value, tail)))
+        {
+            out.push_str(value);
+            rest = tail;
+        } else {
+            // Not a placeholder: keep the brace and resume after it.
+            out.push('{');
+            rest = &candidate[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Expand chrono `%`-sequences in a filename template against local time.
@@ -173,5 +197,30 @@ mod tests {
         let url = Url::parse("https://example.com/file.txt").unwrap();
         let out = parse_filename_template("report_%/{file_name}", &url, "file.txt");
         assert_eq!(out, "report_%/file.txt");
+    }
+
+    #[test]
+    fn a_placeholder_inside_a_value_is_not_expanded_again() {
+        // `filename` can come from the server's `Content-Disposition`, so a
+        // `{...}` in it must stay literal: re-running a later substitution pass
+        // over the value would let the server reshape the output path.
+        let url = Url::parse("https://example.com/a/report.bin").unwrap();
+        let out = parse_filename_template("{file_name}", &url, "report{file_ext}");
+        assert_eq!(
+            out, "report{file_ext}",
+            "the value's placeholder must not be substituted"
+        );
+
+        let out = parse_filename_template("{host}/{file_name}", &url, "x{file_stem}");
+        assert_eq!(out, "example.com/x{file_stem}");
+    }
+
+    #[test]
+    fn an_unclosed_brace_is_kept_and_scanning_continues() {
+        let url = Url::parse("https://example.com/file.txt").unwrap();
+        let out = parse_filename_template("{host}-{unknown}-{file_name}", &url, "f.txt");
+        assert_eq!(out, "example.com-{unknown}-f.txt");
+        let out = parse_filename_template("{", &url, "f.txt");
+        assert_eq!(out, "{");
     }
 }

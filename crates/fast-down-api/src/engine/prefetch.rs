@@ -56,6 +56,11 @@ fn retry_wait(retry_after: Option<Duration>, gap: Duration) -> Duration {
 /// transport failure: [`HttpError::Timeout`](fast_down::http::HttpError::Timeout)
 /// counts as one failed attempt, so the retry budget is what bounds a server that
 /// accepts the connection and then never answers.
+///
+/// Configured headers that cannot be turned into request headers are reported as
+/// [`Event::InvalidHeader`] before the first attempt: the probe is where a
+/// mistyped `Authorization` first goes missing, and waiting for the pipeline to
+/// report it would leave the caller with an unexplained 401/403.
 #[allow(clippy::result_large_err)]
 pub async fn prefetch(
     url: &Url,
@@ -63,7 +68,16 @@ pub async fn prefetch(
     cookie_store: &CookieStore,
     tx: &Tx,
 ) -> Result<(UrlInfo, Response), PlanError> {
-    let (headers, _) = build_header(&config.headers);
+    let (headers, invalid) = build_header(&config.headers);
+    // The probe is the first request a run sends, and it only carries the
+    // caller's layer. A header rejected here is silently absent from every
+    // attempt, so report it now instead of leaving the caller with an
+    // unexplained 401/403 from a mistyped `Authorization`. The download
+    // pipeline reports the same names again from the fully merged
+    // configuration (which also covers headers read back from a `.fd`).
+    for name in invalid {
+        let _ = tx.send(Event::InvalidHeader(name));
+    }
     let client = build_client(
         headers,
         config.proxy.as_deref(),
@@ -312,6 +326,41 @@ mod tests {
             }
         });
         (addr, hits)
+    }
+
+    /// A header the run cannot send must be reported on the first request: the
+    /// probe goes out before the download pipeline exists, so a mistyped
+    /// `Authorization` there would otherwise only show up as a bare 401/403.
+    #[tokio::test]
+    async fn a_rejected_header_is_reported_before_the_first_attempt() {
+        let (addr, _hits) = retry_after_server("0").await;
+        let url = Url::parse(&format!("http://{addr}/file.bin")).unwrap();
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("Invalid Name".to_string(), "x".to_string());
+        headers.insert("X-Ok".to_string(), "y".to_string());
+        let config = Config {
+            proxy: Proxy::No,
+            retry_times: 1,
+            retry_gap: Duration::ZERO,
+            headers,
+            ..Config::default()
+        };
+        let (tx, rx) = create_channel();
+        let _ = prefetch(&url, &config, &CookieStore::default(), &tx).await;
+        drop(tx);
+
+        let mut reported = Vec::new();
+        while let Ok(event) = rx.recv().await {
+            if let Event::InvalidHeader(name) = event {
+                reported.push(name);
+            }
+        }
+        assert_eq!(
+            reported,
+            ["Invalid Name"],
+            "only the rejected header is reported, and it is reported before \
+             the attempt that it would have been missing from"
+        );
     }
 
     #[test]

@@ -188,6 +188,12 @@ impl Ctx {
     /// A no-op for single-threaded runs (unresumable or non-ranged downloads),
     /// which have no worker pool. A request made before the pipeline is built is
     /// remembered and applied as soon as it is.
+    ///
+    /// Once the session exists, call this from inside a tokio runtime: the
+    /// engine hands the resize to `task::spawn`, which panics without a current
+    /// runtime context (a GUI thread calling `RunHandle::set_threads` directly is
+    /// the common case). A request made before `start`, or from a thread wrapped
+    /// in `Handle::enter`, is applied safely.
     pub fn set_threads(&self, threads: usize) {
         let mut slot = self.slot.lock();
         if let Some(session) = &slot.session {
@@ -377,7 +383,7 @@ async fn drive(
     ctx: &Ctx,
 ) -> TerminationReason {
     let PreparedRun {
-        record,
+        mut record,
         origin_config,
         fd_path,
         final_path,
@@ -405,11 +411,12 @@ async fn drive(
         }
     };
 
-    // A `Ready` can be held long before `start`; re-measure the pair so a
-    // `.part` removed or truncated in between is not resumed over. The caller's
-    // policy still decides what a changed verdict means.
+    // A `Ready` can be held long before `start`; re-read the pair so progress the
+    // caller wrote into the public `record` is not trusted and a `.part` removed
+    // or truncated in between is not resumed over. The caller's policy still
+    // decides what a changed verdict means.
     if resuming {
-        match redecide_start(policy, &record, fd_path.as_deref(), &final_path, tx).await {
+        match redecide_start(policy, &mut record, fd_path.as_deref(), &final_path, tx).await {
             Ok(Some(redecided)) => resuming = redecided,
             Ok(None) => {}
             Err(reason) => return reason,
@@ -580,23 +587,39 @@ fn announce_start(tmp_path: &Path, fd_path: &Path, record: &Record, tx: &Tx) {
 
 /// Re-measure the pair and re-apply `policy` to the verdict.
 ///
-/// [`State::build`](crate::State::build) measured the `.part` when it ran, but a
-/// [`Ready`](crate::Ready) can be held for a long time before
-/// [`Ready::start`](crate::Ready::start). Resuming a `.part` that was removed or
-/// truncated in between would let the sink extend it with zeros over the missing
-/// span and still report completion, so the pair is checked again here.
+/// [`State::build`](crate::State::build) read the `.fd` and measured the
+/// `.part` when it ran, but a [`Ready`](crate::Ready) can be held for a long
+/// time before [`Ready::start`](crate::Ready::start). Two things can change in
+/// between, and both are re-derived here:
+///
+/// * The recorded progress. [`Ready::record`](crate::Ready::record) is public, so
+///   a caller can write ranges into it; the progress actually adopted is the one
+///   in the `.fd` on disk (see [`adopt_recorded_progress`]).
+/// * The `.part` on disk. Resuming one that was removed or truncated would let
+///   the sink extend it with zeros over the missing span and still report
+///   completion.
+///
+/// The re-measure is best effort: it runs before the sink is built, and the
+/// sink (`MmapFilePusher` / `StdFilePusher`) extends the `.part` to the remote
+/// size when it opens it. A truncation landing between the two is still
+/// zero-filled by that extension, so this narrows the window rather than closing
+/// it.
 ///
 /// `Ok(None)` keeps the fate `decide` produced from `build`'s outcome;
 /// `Ok(Some(resuming))` replaces it; `Err` means the run must stop (the refusal
 /// has been reported the same way `drive` reports the original one).
 async fn redecide_start(
     policy: StartPolicy,
-    record: &Record,
+    record: &mut Record,
     fd_path: Option<&Path>,
     final_path: &Path,
     tx: &Tx,
 ) -> Result<Option<bool>, TerminationReason> {
-    let Some(outcome) = reprobe_part(record, fd_path).await else {
+    let outcome = match adopt_recorded_progress(record, fd_path).await {
+        Some(outcome) => Some(outcome),
+        None => reprobe_part(record, fd_path).await,
+    };
+    let Some(outcome) = outcome else {
         return Ok(None);
     };
     let resuming = match decide(policy, &outcome) {
@@ -608,6 +631,33 @@ async fn redecide_start(
         }
     };
     Ok(Some(resuming))
+}
+
+/// Replace `record`'s progress with the ranges the `.fd` on disk records.
+///
+/// The `.fd` is the only authority for progress: [`Ready::record`] is public and
+/// `build` hands it to the caller before `start`, so ranges written into it in
+/// between would make the engine skip bytes nothing on disk holds — the sink
+/// would leave them as zeros and [`Record::is_complete`] would still call the
+/// result done. Re-reading the file closes that gap instead of trusting the
+/// in-memory copy, which normally holds the very same ranges.
+///
+/// Returns the verdict when the `.fd` can no longer be trusted: [`ResumeOutcome::Fresh`]
+/// when it is gone (nothing is recorded any more, so the pair starts over), or a
+/// [`ResumeOutcome::Mismatch`] when it exists but cannot be decoded.
+async fn adopt_recorded_progress(
+    record: &mut Record,
+    fd_path: Option<&Path>,
+) -> Option<ResumeOutcome> {
+    let fd_path = fd_path?;
+    match Record::load(fd_path).await {
+        Ok(on_disk) => {
+            record.config.downloaded_chunk = on_disk.config.downloaded_chunk;
+            None
+        }
+        Err(StateError::NotFound(_)) => Some(ResumeOutcome::Fresh),
+        Err(e) => Some(ResumeOutcome::Mismatch(e)),
+    }
 }
 
 /// The `.fd`/`.part` pair a run will use, plus the record to persist.
@@ -1377,6 +1427,67 @@ mod tests {
         assert!(
             reprobe_part(&record, None).await.is_none(),
             "a run with no `.fd` to resume has nothing to re-measure"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// Progress comes from the `.fd` alone. [`Ready::record`](crate::Ready::record)
+    /// is public, so a caller can write ranges into it after `build`; those must
+    /// not survive into the run, or the engine would skip bytes the `.part` never
+    /// held — leaving zeros that `Record::is_complete` still reports as done.
+    #[tokio::test]
+    async fn progress_is_re_adopted_from_the_fd_not_the_callers_record() {
+        let dir = std::env::temp_dir().join(format!("fd_runner_progress_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let fd = dir.join("out.fd");
+
+        let mut on_disk = Record::new(download_url(), PartialConfig::default());
+        on_disk.size = 100;
+        on_disk.etag = Some("e".into());
+        on_disk.set_progress(vec![0..64]);
+        on_disk.store(&fd).await.unwrap();
+
+        let mut record = on_disk.clone();
+        // The caller rewrites the plan between `build` and `start`.
+        record.set_progress(vec![0..100]);
+
+        assert!(
+            adopt_recorded_progress(&mut record, Some(&fd))
+                .await
+                .is_none(),
+            "an intact `.fd` keeps the resume decision"
+        );
+        assert_eq!(
+            record.progress().to_vec(),
+            vec![0..64],
+            "the caller's progress must be replaced by what the `.fd` records"
+        );
+
+        // The `.fd` removed in between: nothing is recorded any more.
+        tokio::fs::remove_file(&fd).await.unwrap();
+        assert!(
+            matches!(
+                adopt_recorded_progress(&mut record, Some(&fd)).await,
+                Some(ResumeOutcome::Fresh)
+            ),
+            "a removed `.fd` has nothing left to continue"
+        );
+
+        // An unreadable `.fd` is a mismatch, so the start policy decides.
+        tokio::fs::write(&fd, b"not toml").await.unwrap();
+        assert!(
+            matches!(
+                adopt_recorded_progress(&mut record, Some(&fd)).await,
+                Some(ResumeOutcome::Mismatch(StateError::Decode(_)))
+            ),
+            "an undecodable `.fd` must be reported, not resumed over"
+        );
+
+        assert!(
+            adopt_recorded_progress(&mut record, None).await.is_none(),
+            "a run with no `.fd` to read has nothing to re-adopt"
         );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;

@@ -35,6 +35,12 @@ pub enum QueueEvent<K> {
 /// Emit the terminal event for a task whose resolve failed, so a task that never
 /// reached a run still reports why (mirroring what an engine run emits) while
 /// keeping the "exactly one `Terminated` per task" contract.
+///
+/// Note the consequence for [`Event::PrefetchError`]: a fatal prefetch failure
+/// is published through [`PlanError::emit`] as that same event immediately
+/// before the `Terminated`, even though `build` itself returns the fatal case
+/// instead of emitting it. A queue consumer cannot read this event as
+/// "will be retried".
 pub(super) fn emit_resolve_failed(tx: &Tx, error: PlanError) {
     error.emit(tx);
     let _ = tx.send(Event::Terminated(TerminationReason::Failed));

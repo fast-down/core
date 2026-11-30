@@ -36,8 +36,10 @@ pub struct Config {
     /// Derive the output file name from the response's name and content type.
     pub parse_filename: bool,
 
-    /// Output file name. Used as-is unless [`Config::parse_filename`] also
-    /// treats it as a template.
+    /// Output file name. Used as the output name after the platform's file-name
+    /// rules are applied — invalid characters are replaced and the name is
+    /// capped at 248 characters — unless [`Config::parse_filename`] also treats
+    /// it as a template.
     ///
     /// With [`Config::parse_filename`] enabled, the template is expanded in two
     /// passes:
@@ -45,8 +47,10 @@ pub struct Config {
     /// 1. chrono `strftime` `%`-sequences against the **local** time, so
     ///    `%Y-%m-%d` becomes the current date.
     /// 2. The `{host}`, `{parent_path}`, `{file_name}`, `{file_stem}` and
-    ///    `{file_ext}` placeholders, in that order, over the already
-    ///    time-expanded string.
+    ///    `{file_ext}` placeholders, in a single pass over the already
+    ///    time-expanded string. A placeholder that arrives *inside* a
+    ///    substituted value (for example a remote file name containing
+    ///    `{file_ext}`) is left literal.
     ///
     /// Time expansion is all-or-nothing: if any `%`-sequence is invalid (`%Q`,
     /// a lone trailing `%`), the time pass is skipped and the template is kept
@@ -74,9 +78,19 @@ pub struct Config {
     pub threads: usize,
 
     /// Proxy setting. Supports https, http, and socks5 proxies.
+    ///
+    /// A proxy URL can carry `user:password@`. This value belongs to the
+    /// configuration a run persists in its `.fd` state file (see
+    /// [`Record`](crate::Record)), so those credentials are written to disk in
+    /// plain text next to the output for as long as that file exists.
     pub proxy: Proxy<String>,
 
     /// Custom request headers.
+    ///
+    /// These are part of the configuration persisted in the `.fd` state file
+    /// (see [`Record`](crate::Record)): a credential header such as
+    /// `Authorization` or `Cookie` is written there in plain text, and a later
+    /// run that passes no headers of its own resumes with the recorded ones.
     pub headers: HashMap<String, String>,
 
     /// Minimum chunk size in bytes. Recommended: `1024 * 1024`
@@ -215,6 +229,10 @@ pub struct Config {
     /// request, an irrecoverable stream error, or a stream that ends early — and
     /// once this many pile up the run is cancelled and the download is reported
     /// as incomplete.
+    ///
+    /// Only the single-stream path is bounded. A ranged (`fast_download`)
+    /// download runs several workers and has no equivalent counter, so an
+    /// unproductive source there is stopped by [`Config::stall_timeout`] alone.
     ///
     /// `0` disables the bound, leaving [`Config::stall_timeout`] as the only
     /// limit.

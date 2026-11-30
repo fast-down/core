@@ -1,4 +1,4 @@
-use reqwest::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderName};
+use reqwest::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderName, ORIGIN};
 use std::{collections::HashMap, str::FromStr};
 use url::Url;
 
@@ -23,12 +23,12 @@ pub fn build_header(headers: &HashMap<String, String>) -> (HeaderMap, Vec<String
 /// Headers for the download request, without credentials that belong to another
 /// origin.
 ///
-/// Prefetch follows redirects through a client that strips `Authorization` and
-/// `Cookie` as soon as a hop leaves the caller's origin. The download then talks
-/// to the redirect target directly (`final_url`), so rebuilding its client on
-/// that URL would make the target look like the first hop and hand it the
-/// credentials the prefetch had just dropped. Passing the URL the caller resolved
-/// keeps the same origin rule for the run.
+/// Prefetch follows redirects through a client that strips `Origin`,
+/// `Authorization` and `Cookie` as soon as a hop leaves the caller's origin. The
+/// download then talks to the redirect target directly (`final_url`), so
+/// rebuilding its client on that URL would make the target look like the first
+/// hop and hand it the resource-specific headers the prefetch had just dropped.
+/// Passing the URL the caller resolved keeps the same origin rule for the run.
 pub fn build_download_header(
     headers: &HashMap<String, String>,
     requested_url: &Url,
@@ -36,6 +36,7 @@ pub fn build_download_header(
 ) -> (HeaderMap, Vec<String>) {
     let (mut built, invalid) = build_header(headers);
     if !same_origin(requested_url, final_url) {
+        built.remove(ORIGIN);
         built.remove(AUTHORIZATION);
         built.remove(COOKIE);
     }
@@ -105,6 +106,7 @@ mod tests {
     #[test]
     fn download_headers_drop_credentials_on_another_origin() {
         let mut map = HashMap::new();
+        map.insert("Origin".to_string(), "https://app.example.com".to_string());
         map.insert("Authorization".to_string(), "Bearer token".to_string());
         map.insert("Cookie".to_string(), "session=1".to_string());
         map.insert("Accept".to_string(), "*/*".to_string());
@@ -121,6 +123,11 @@ mod tests {
             "a same-origin redirect keeps its credentials"
         );
         assert_eq!(same.get("cookie").unwrap(), "session=1");
+        assert_eq!(
+            same.get("origin").unwrap(),
+            "https://app.example.com",
+            "a same-origin redirect keeps `Origin`"
+        );
 
         for final_url in [
             "https://cdn.example.net/a.bin",     // another host
@@ -130,6 +137,10 @@ mod tests {
             let (stripped, invalid) =
                 build_download_header(&map, &url("https://dl.example.com/a.bin"), &url(final_url));
             assert_eq!(invalid.len(), 0);
+            assert!(
+                !stripped.contains_key("origin"),
+                "Origin must not follow the redirect to {final_url}"
+            );
             assert!(
                 !stripped.contains_key("authorization"),
                 "Authorization must not follow the redirect to {final_url}"
