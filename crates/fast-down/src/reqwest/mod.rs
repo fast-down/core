@@ -66,7 +66,10 @@ impl HttpRequestBuilder for RequestBuilder {
         let res = self
             .send()
             .await
-            .map_err(|e| (ReqwestResponseError::Request(e.into()), None))?;
+            // Drop the request URL before wrapping: `reqwest::Error` renders it
+            // in `Display` (and `Debug`) with its query, which a presigned
+            // download URL signs with.
+            .map_err(|e| (ReqwestResponseError::Request(e.without_url().into()), None))?;
         let status = res.status();
         if status.is_success() {
             Ok(res)
@@ -99,20 +102,32 @@ impl HttpHeaders for HeaderMap {
     }
 }
 
+/// The longest wait a server's `Retry-After` may ask for.
+///
+/// The header is untrusted input. A server answering `503` with
+/// `Retry-After: 86400` would otherwise park the retry for a day: the download
+/// engine sleeps for the returned gap, so the stall watchdog is the only thing
+/// left to end the session, and with `stall_timeout` disabled it never does.
+/// The wait is advisory, so it is clamped here, at the single point both the
+/// download and the prefetch read it through.
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
 /// Parse the `Retry-After` response header into a [`Duration`].
 ///
 /// Supports both the delta-seconds format (integer) and the HTTP-date format.
-/// Returns `None` if the header is missing or unparseable.
+/// Returns `None` if the header is missing or unparseable. The result is capped
+/// at [`MAX_RETRY_AFTER`]: the header is a hint from the server, not a bound the
+/// caller agreed to.
 #[must_use]
 pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     let retry_after = headers.get(header::RETRY_AFTER)?;
     let retry_str = retry_after.to_str().ok()?;
     if let Ok(secs) = retry_str.parse::<u64>() {
-        return Some(Duration::from_secs(secs));
+        return Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER));
     }
     let target_time = parse_http_date(retry_str).ok()?;
     let duration = target_time.duration_since(SystemTime::now()).ok()?;
-    Some(duration)
+    Some(duration.min(MAX_RETRY_AFTER))
 }
 
 /// A configured `Referer` rendered for logs, without its query or userinfo.
@@ -286,7 +301,9 @@ impl HttpRequestBuilder for ManualRedirectRequestBuilder {
             let resp = req
                 .send()
                 .await
-                .map_err(|e| (ReqwestResponseError::Request(e.into()), None))?;
+                // See `impl HttpRequestBuilder for RequestBuilder`: the URL is
+                // dropped so the error keeps no query credential.
+                .map_err(|e| (ReqwestResponseError::Request(e.without_url().into()), None))?;
 
             // DEBUG ASSERT: If reqwest auto-followed redirects, resp.url() will differ
             // from the URL we sent the request to. This means the inner Client was NOT
@@ -905,8 +922,37 @@ mod tests {
     #[test]
     fn parse_retry_after_delta_seconds() {
         let mut headers = HeaderMap::new();
-        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("120"));
-        assert_eq!(parse_retry_after(&headers), Some(Duration::from_mins(2)));
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(30)));
+    }
+
+    /// The header is untrusted input: a day-long `Retry-After` must not park the
+    /// download for a day. The engine sleeps for the returned gap, so an
+    /// unbounded value is a hang whenever `stall_timeout` is disabled.
+    #[test]
+    fn parse_retry_after_is_capped() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("86400"));
+        assert_eq!(
+            parse_retry_after(&headers),
+            Some(MAX_RETRY_AFTER),
+            "delta-seconds past the cap must be clamped"
+        );
+
+        // The HTTP-date form goes through the same clamp: a date an hour out is
+        // still a minute of waiting.
+        let future = SystemTime::now() + Duration::from_hours(1);
+        let date_str = httpdate::fmt_http_date(future);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::RETRY_AFTER,
+            HeaderValue::from_str(&date_str).unwrap(),
+        );
+        let delay = parse_retry_after(&headers).expect("a future date parses");
+        assert!(
+            delay <= MAX_RETRY_AFTER,
+            "an HTTP-date past the cap must be clamped, got {delay:?}"
+        );
     }
 
     #[test]
@@ -1014,6 +1060,9 @@ mod tests {
         assert!(matches!(err.0, ReqwestResponseError::StatusCode(_)));
     }
 
+    /// A redirect may downgrade or forbid the referrer: `no-referrer` must leave
+    /// the destination request without a `Referer`. The destination mock only
+    /// matches when none arrives, so ignoring the policy makes it 501.
     #[tokio::test]
     async fn test_smart_redirect_reads_referrer_policy() {
         let mut server = mockito::Server::new_async().await;
@@ -1024,13 +1073,15 @@ mod tests {
             .unwrap();
         let _mock_redir = server
             .mock("GET", "/src")
+            .match_header("referer", mockito::Matcher::Missing)
             .with_status(302)
             .with_header("Location", "/dst")
             .with_header("Referrer-Policy", "no-referrer")
             .create_async()
             .await;
-        let _mock_dst = server
+        let dst = server
             .mock("GET", "/dst")
+            .match_header("referer", mockito::Matcher::Missing)
             .with_status(200)
             .with_header("Content-Length", "5")
             .with_body("hello")
@@ -1044,6 +1095,7 @@ mod tests {
             .await
             .expect("redirect with Referrer-Policy should succeed");
         assert_eq!(resp.status(), StatusCode::OK);
+        dst.assert_async().await;
     }
 
     /// Every hop's `Referer` is the URL the chain started from. Computing it
@@ -1058,8 +1110,11 @@ mod tests {
             .build()
             .unwrap();
         let start = format!("{}/a", server.url());
-        let _first = server
+        // The first hop has no configured referrer, so it must send none; the
+        // later hops name the chain start instead of the hop before them.
+        let first = server
             .mock("GET", "/a")
+            .match_header("referer", mockito::Matcher::Missing)
             .with_status(302)
             .with_header("Location", "/b")
             .create_async()
@@ -1089,6 +1144,7 @@ mod tests {
             .await
             .expect("the chain must be followed");
         assert_eq!(resp.status(), StatusCode::OK);
+        first.assert_async().await;
         second.assert_async().await;
         third.assert_async().await;
     }
@@ -1198,12 +1254,15 @@ mod tests {
             .with_header("Location", &target)
             .create_async()
             .await;
-        // Matches only when the credentials are (wrongly) forwarded, so a reply
-        // of 200 means a leak and mockito's 501 "no match" means they were
-        // stripped.
-        let _dst = second
+        // The destination mock matches only when all three resource-specific
+        // headers are absent. Each one is a credential (or, for `Origin`, the
+        // requesting site), and none may survive a cross-origin hop. A leaked
+        // header leaves mockito with no match, so the 501 makes `send` fail.
+        let dst = second
             .mock("GET", "/b")
-            .match_header("authorization", "secret-token")
+            .match_header("authorization", mockito::Matcher::Missing)
+            .match_header("cookie", mockito::Matcher::Missing)
+            .match_header("origin", mockito::Matcher::Missing)
             .with_status(200)
             .with_body("ok")
             .create_async()
@@ -1212,23 +1271,19 @@ mod tests {
             client,
             None,
             Some(ReferrerPolicy::NoReferrer),
-            None,
+            Some(HeaderValue::from_static("https://origin.example")),
             Some(HeaderValue::from_static("secret-token")),
             Some(HeaderValue::from_static("cookie-value")),
             10,
         );
         let url = Url::parse(&format!("{}/a", first.url())).unwrap();
-        let (err, _) = redirect_client
+        let resp = redirect_client
             .get(url, None)
             .send()
             .await
-            .expect_err("a cross-origin redirect must not forward Authorization/Cookie");
-        assert_eq!(
-            err.status_code(),
-            Some(501),
-            "the destination only answers when Authorization arrives, and mockito \
-             replies 501 when nothing matches"
-        );
+            .expect("a cross-origin redirect must not forward Authorization/Cookie/Origin");
+        assert_eq!(resp.status(), StatusCode::OK);
+        dst.assert_async().await;
     }
 
     /// The client holds the credentials it injects on the first hop, and the

@@ -230,6 +230,17 @@ pub(crate) fn redacted_url(url: &Url) -> String {
     cleaned.to_string()
 }
 
+/// A response rendered for an error message: its URL, without userinfo or query.
+///
+/// A response's own `Debug` prints the full URL and every header value, and both
+/// routinely carry credentials (a presigned URL signs with its query, a failure
+/// may carry `Set-Cookie`). An error message ends up in a log, so it carries
+/// only the redacted URL — the same policy [`redacted_url`] applies to the URL
+/// itself, extended to the response wrapper.
+pub(crate) fn redacted_response(resp: &impl HttpResponse) -> String {
+    redacted_url(resp.url())
+}
+
 /// Errors that can occur during HTTP download operations.
 ///
 /// Maps to the various stages of an HTTP request: building, streaming chunks,
@@ -252,7 +263,11 @@ pub enum HttpError<Client: HttpClient> {
     #[error("the HTTP request did not answer within {0:?}")]
     Timeout(Duration),
     /// Reading a response body chunk failed.
-    #[error("HTTP chunk read failed: {0}\n  response: {1:?}")]
+    #[error(
+        "HTTP chunk read failed: {}\n  response: {}",
+        _0,
+        redacted_response(_1)
+    )]
     Chunk(#[source] GetChunkError<Client>, GetResponse<Client>),
     /// The current stream is unusable: the engine must drop it and rebuild the
     /// puller before retrying the same range.
@@ -268,7 +283,9 @@ pub enum HttpError<Client: HttpClient> {
     /// The field is the identity the server just reported, which is *not* the
     /// expected one: the download started from a different version.
     #[error(
-        "body mismatch: the server answered with {0:?}, not the identity the download started from\n  response: {1:?}"
+        "body mismatch: the server answered with {:?}, not the identity the download started from\n  response: {}",
+        _0,
+        redacted_response(_1)
     )]
     MismatchedBody(FileId, GetResponse<Client>),
     /// The metadata response carried a `Content-Range`, so it described a slice
@@ -278,7 +295,8 @@ pub enum HttpError<Client: HttpClient> {
     /// range anyway makes its `Content-Length` the length of that slice, which
     /// would become the download's size and truncate it.
     #[error(
-        "the metadata response carried a Content-Range ({range}) instead of the whole resource\n  response: {resp:?}"
+        "the metadata response carried a Content-Range ({range}) instead of the whole resource\n  response: {}",
+        redacted_response(resp)
     )]
     UnexpectedContentRange {
         /// The `Content-Range` value the metadata response declared.
@@ -289,7 +307,8 @@ pub enum HttpError<Client: HttpClient> {
     /// The metadata response and the range probe disagree about the resource's
     /// size, so one of them describes another version (or another resource).
     #[error(
-        "the metadata response declares {metadata} bytes but the range probe reports {probe}\n  response: {resp:?}"
+        "the metadata response declares {metadata} bytes but the range probe reports {probe}\n  response: {}",
+        redacted_response(resp)
     )]
     SizeMismatch {
         /// The size the metadata response's `Content-Length` declared.
@@ -303,7 +322,8 @@ pub enum HttpError<Client: HttpClient> {
     /// the requested offset — typically a whole-file `200` reply to a `Range`
     /// request. Writing it where the caller asked for would corrupt the output.
     #[error(
-        "server ignored the range request: expected a body starting at byte {start}\n  response: {resp:?}"
+        "server ignored the range request: expected a body starting at byte {start}\n  response: {}",
+        redacted_response(resp)
     )]
     RangeIgnored {
         /// The offset the request asked for.
@@ -317,7 +337,8 @@ pub enum HttpError<Client: HttpClient> {
     /// inside the announced span are handed over first; the response is then
     /// abandoned.
     #[error(
-        "body over-delivery: the response announced {expected} bytes but delivered more\n  response: {resp:?}"
+        "body over-delivery: the response announced {expected} bytes but delivered more\n  response: {}",
+        redacted_response(resp)
     )]
     OverDelivery {
         /// The number of bytes the response's `Content-Range` named.
@@ -337,7 +358,8 @@ pub enum HttpError<Client: HttpClient> {
     /// client is built without its decompression features for exactly this
     /// reason.
     #[error(
-        "the response body is `{encoding}`-encoded, not the resource's bytes\n  response: {resp:?}"
+        "the response body is `{encoding}`-encoded, not the resource's bytes\n  response: {}",
+        redacted_response(resp)
     )]
     ContentEncoding {
         /// The `Content-Encoding` value the response declared.
@@ -352,15 +374,21 @@ impl<Client: HttpClient> std::fmt::Debug for HttpError<Client> {
         match self {
             Self::Request(e) => f.debug_tuple("Request").field(e).finish(),
             Self::Timeout(timeout) => f.debug_tuple("Timeout").field(timeout).finish(),
-            Self::Chunk(e, r) => f.debug_tuple("Chunk").field(e).field(r).finish(),
+            Self::Chunk(e, r) => f
+                .debug_tuple("Chunk")
+                .field(e)
+                .field(&redacted_response(r))
+                .finish(),
             Self::Irrecoverable => f.write_str("Irrecoverable"),
-            Self::MismatchedBody(id, r) => {
-                f.debug_tuple("MismatchedBody").field(id).field(r).finish()
-            }
+            Self::MismatchedBody(id, r) => f
+                .debug_tuple("MismatchedBody")
+                .field(id)
+                .field(&redacted_response(r))
+                .finish(),
             Self::UnexpectedContentRange { range, resp } => f
                 .debug_struct("UnexpectedContentRange")
                 .field("range", range)
-                .field("resp", resp)
+                .field("resp", &redacted_response(resp))
                 .finish(),
             Self::SizeMismatch {
                 metadata,
@@ -370,22 +398,22 @@ impl<Client: HttpClient> std::fmt::Debug for HttpError<Client> {
                 .debug_struct("SizeMismatch")
                 .field("metadata", metadata)
                 .field("probe", probe)
-                .field("resp", resp)
+                .field("resp", &redacted_response(resp))
                 .finish(),
             Self::RangeIgnored { start, resp } => f
                 .debug_struct("RangeIgnored")
                 .field("start", start)
-                .field("resp", resp)
+                .field("resp", &redacted_response(resp))
                 .finish(),
             Self::OverDelivery { expected, resp } => f
                 .debug_struct("OverDelivery")
                 .field("expected", expected)
-                .field("resp", resp)
+                .field("resp", &redacted_response(resp))
                 .finish(),
             Self::ContentEncoding { encoding, resp } => f
                 .debug_struct("ContentEncoding")
                 .field("encoding", encoding)
-                .field("resp", resp)
+                .field("resp", &redacted_response(resp))
                 .finish(),
         }
     }
@@ -533,6 +561,64 @@ mod tests {
             std::future::ready(Ok(MockResponse::new()))
         }
     }
+    /// A response whose URL carries credentials in both the userinfo and the
+    /// query, as a presigned download URL does.
+    fn secret_response() -> MockResponse {
+        MockResponse {
+            url: Url::parse("http://user:hunter2@example.com/a.bin?X-Amz-Signature=hunter2")
+                .unwrap(),
+        }
+    }
+
+    /// A response's `Debug` prints the full URL and every header value, so an
+    /// error message that embeds it puts a presigned URL's signature and any
+    /// `Set-Cookie` into the log the caller writes. `Display` is what the
+    /// README example prints, so both renderings are checked.
+    #[test]
+    fn error_rendering_redacts_the_response_url() {
+        let errors: Vec<HttpError<MockClient>> = vec![
+            HttpError::Chunk(MockErr, secret_response()),
+            HttpError::MismatchedBody(FileId::new(None, None), secret_response()),
+            HttpError::UnexpectedContentRange {
+                range: "bytes 0-9/10".to_string(),
+                resp: secret_response(),
+            },
+            HttpError::SizeMismatch {
+                metadata: 1,
+                probe: 2,
+                resp: secret_response(),
+            },
+            HttpError::RangeIgnored {
+                start: 0,
+                resp: secret_response(),
+            },
+            HttpError::OverDelivery {
+                expected: 1,
+                resp: secret_response(),
+            },
+            HttpError::ContentEncoding {
+                encoding: "gzip".to_string(),
+                resp: secret_response(),
+            },
+        ];
+        for error in &errors {
+            let shown = error.to_string();
+            assert!(
+                !shown.contains("hunter2") && !shown.contains("X-Amz-Signature"),
+                "Display leaked a credential: {shown}"
+            );
+            assert!(
+                shown.contains("/a.bin"),
+                "the path must stay for diagnosis: {shown}"
+            );
+            let debug = format!("{error:?}");
+            assert!(
+                !debug.contains("hunter2") && !debug.contains("X-Amz-Signature"),
+                "Debug leaked a credential: {debug}"
+            );
+        }
+    }
+
     #[derive(Debug)]
     struct MockResponse {
         url: Url,

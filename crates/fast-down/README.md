@@ -172,6 +172,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // it, so seeing one does not mean the download failed. The session reports
     // failure by being cancelled instead — `is_aborted()` is what turns a
     // terminal outcome (after `Stalled`, for example) into an error.
+    //
+    // One case escapes both signals: a single-stream download whose length was
+    // never declared stops at EOF, so a body that was cut short looks exactly
+    // like a complete one and `is_aborted()` stays false. That is why the size
+    // is checked below whenever the prefetch knew it.
     while let Ok(event) = result.recv().await {
         match event {
             Event::PullError(_, error) => eprintln!("pull attempt failed: {error}"),
@@ -183,6 +188,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if result.is_aborted() {
         return Err(std::io::Error::other("download was aborted").into());
+    }
+    if info.size > 0 {
+        let written = tokio::fs::metadata("large.bin").await?.len();
+        if written != info.size {
+            return Err(std::io::Error::other(format!(
+                "the download ended after {written} of {} bytes",
+                info.size
+            ))
+            .into());
+        }
     }
     Ok(())
 }

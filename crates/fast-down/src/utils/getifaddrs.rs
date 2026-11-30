@@ -15,10 +15,13 @@ pub fn get_available_local_ips() -> std::io::Result<Vec<InterfaceInfo>> {
     let mut ips = Vec::new();
     let interfaces = getifaddrs()?;
     for interface in interfaces {
-        // Windows names an adapter `ethernet_<LUID>` and keeps the vendor's
-        // friendly name ("VMware Network Adapter VMnet1", "Hyper-V Virtual
-        // Ethernet Adapter") only in `description`. Filtering by `name` alone
-        // therefore never recognized a virtual adapter there.
+        // Windows names an adapter `ethernet_<LUID>` and puts its vendor text
+        // ("VMware Network Adapter VMnet1", "Hyper-V Virtual Ethernet Adapter")
+        // in `description`, so filtering by `name` alone never recognized a
+        // virtual adapter there. That field is the adapter's *connection name*
+        // (getifaddrs reads `FriendlyName`), which a user can rename, so this
+        // filter is best-effort: a virtual adapter renamed without a keyword is
+        // not recognized.
         #[cfg(windows)]
         let description = Some(interface.description.as_str());
         #[cfg(not(windows))]
@@ -40,7 +43,10 @@ pub fn get_available_local_ips() -> std::io::Result<Vec<InterfaceInfo>> {
 }
 
 /// Whether an interface is virtual, judging by its OS name and, where the
-/// platform provides one, its friendly description.
+/// platform provides one, its adapter description.
+///
+/// On Windows that description is the connection name, which the user can
+/// change, so this is a best-effort filter rather than a reliable classification.
 fn is_virtual_interface(name: &str, description: Option<&str>) -> bool {
     is_virtual_name(name) || description.is_some_and(is_virtual_name)
 }

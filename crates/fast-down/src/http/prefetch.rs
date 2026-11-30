@@ -305,8 +305,13 @@ async fn is_support_range<Client: HttpClient>(
                 // only for every range pull to fail with `ContentEncoding`,
                 // which the engine treats as retryable: the file would stall
                 // until the stall watchdog instead of degrading to one stream.
+                //
+                // The connection is abandoned, so the drain is only the byte the
+                // probe asked for: a coded `200` here is the whole resource, and
+                // reading 64 KiB of it before dropping it is the one case where
+                // the probe pays for data it throws away.
                 if content_encoding(resp.headers()).is_some() {
-                    discard_body(&mut resp, None, deadline).await;
+                    discard_body(&mut resp, Some(1), deadline).await;
                     return ProbeAnswer::Unsupported;
                 }
                 let range = zero_range_answer(resp.headers());
@@ -370,6 +375,13 @@ async fn discard_body<R: HttpResponse>(
             match resp.chunk().await {
                 Ok(Some(chunk)) => {
                     let len = chunk.len() as u64;
+                    if len == 0 {
+                        // An empty chunk is no progress: the loop would spin
+                        // forever, and with the probe budget disabled nothing
+                        // would end it. The drain only saves a connection, so
+                        // give that up instead.
+                        return;
+                    }
                     if len > remaining {
                         // Over-delivery: the connection cannot be reused.
                         return;
@@ -396,9 +408,12 @@ async fn discard_body<R: HttpResponse>(
 
 /// The `bytes 0-0/<size>` value a probe response carries, if any.
 ///
-/// Uses the same `ContentRange` parser as the downloader: a value the
-/// downloader reads an offset from must also count as range support here, or a
-/// large file silently degrades to a single stream.
+/// Uses the same [`ContentRange`] parser as the downloader but asks a narrower
+/// question: only the literal one-byte `0-0` answer to the probe's own
+/// `bytes=0-0` request counts as range support. A `bytes 0-5/<size>` value shows
+/// the server did not honour the requested end, so it must not open the fast
+/// path even though the downloader reads offset 0 from it. That difference is
+/// deliberate; `both_content_range_call_sites_read_the_same_offset` pins it.
 pub(super) fn zero_range_answer(headers: &impl HttpHeaders) -> Option<ContentRange> {
     headers
         .get("content-range")
@@ -553,6 +568,8 @@ mod tests {
         metadata_range: Option<&'static str>,
         /// The complete length the probe's `Content-Range` names.
         probe_complete: u64,
+        /// Chunks the probe response's body hands out before ending.
+        probe_body_chunks: usize,
         /// Body chunks read off the responses handed to the caller.
         body_reads: Arc<AtomicUsize>,
     }
@@ -568,6 +585,7 @@ mod tests {
                 probe_encoding: None,
                 metadata_range: None,
                 probe_complete: 1024,
+                probe_body_chunks: 1,
                 body_reads: Arc::new(AtomicUsize::new(0)),
             }
         }
@@ -603,6 +621,13 @@ mod tests {
         /// than the metadata response does.
         fn probe_complete(mut self, complete: u64) -> Self {
             self.probe_complete = complete;
+            self
+        }
+
+        /// Give the probe response a body of `chunks` one-byte chunks, so how
+        /// much of it the drain reads is observable.
+        fn long_probe_body(mut self, chunks: usize) -> Self {
+            self.probe_body_chunks = chunks;
             self
         }
 
@@ -664,11 +689,10 @@ mod tests {
                     headers.insert("content-encoding".to_string(), encoding.to_string());
                 }
             }
-            Ok(FixtureResponse::new(
-                self.url,
-                MapHeaders(headers),
-                self.fixture.body_reads,
-            ))
+            Ok(
+                FixtureResponse::new(self.url, MapHeaders(headers), self.fixture.body_reads)
+                    .with_chunk_count(self.fixture.probe_body_chunks),
+            )
         }
     }
 
@@ -701,6 +725,12 @@ mod tests {
                 chunks_left: 1,
                 body_reads,
             }
+        }
+
+        /// Hand out `chunks` one-byte chunks before ending the body.
+        fn with_chunk_count(mut self, chunks: usize) -> Self {
+            self.chunks_left = chunks;
+            self
         }
     }
 
@@ -847,6 +877,27 @@ mod tests {
         );
     }
 
+    /// The coded answer is discarded either way, so the drain must not read more
+    /// than the byte the probe asked for: a `200 + gzip` here is the whole
+    /// resource, and reading 64 KiB of it is the probe re-downloading the file
+    /// it throws away.
+    #[tokio::test]
+    async fn a_coded_probe_answer_is_drained_at_most_one_byte() {
+        let client = ProbeFixture::new(0, true)
+            .coded_probe("gzip")
+            .long_probe_body(100);
+        let url = Url::parse("http://example.com/file.bin").unwrap();
+
+        let (info, _resp) = prefetch_within(&client, url, options()).await.unwrap();
+
+        assert_eq!(info.range_probe, RangeProbe::Unsupported);
+        assert_eq!(
+            client.body_reads(),
+            2,
+            "one byte of the coded body plus the confirming poll, not the 64 KiB cap"
+        );
+    }
+
     #[tokio::test]
     async fn chunked_metadata_takes_its_size_from_the_range_probe() {
         // A chunked metadata response carries no `Content-Length`, so the size
@@ -960,10 +1011,12 @@ mod tests {
     }
 
     /// A probe answer whose body is many times the byte that was asked for, so
-    /// how much the drain reads is observable.
+    /// how much the drain reads is observable. `chunk_len` is the size of every
+    /// chunk it hands out.
     #[derive(Debug)]
     struct LongProbeBody {
         chunks_left: usize,
+        chunk_len: usize,
         reads: Arc<AtomicUsize>,
         headers: MapHeaders,
     }
@@ -990,20 +1043,63 @@ mod tests {
                 None
             } else {
                 self.chunks_left -= 1;
-                Some(bytes::Bytes::from(vec![b'x'; 1024]))
+                Some(bytes::Bytes::from(vec![b'x'; self.chunk_len]))
             };
             std::future::ready(Ok(next))
         }
     }
 
-    /// The probe asks for exactly one byte. A server that ignores the `Range`
-    /// end and answers with the whole resource must not make the prefetch
-    /// download it while discarding the body.
+    /// The announced span is the drain's budget: reading it exactly and then
+    /// polling once more is what tells the backend the body is complete, which
+    /// is what returns the connection to the pool. Both halves are asserted by
+    /// the read count, so deleting the confirming poll or failing to decrement
+    /// the budget turns this red.
     #[tokio::test]
-    async fn the_probe_drain_stops_at_the_announced_span() {
+    async fn the_probe_drain_reads_the_announced_span_and_confirms_the_end() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut resp = LongProbeBody {
+            chunks_left: 1,
+            chunk_len: 1,
+            reads: reads.clone(),
+            headers: MapHeaders(HashMap::new()),
+        };
+        discard_body(&mut resp, Some(1), None).await;
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            2,
+            "one byte of the announced span plus one confirming poll"
+        );
+
+        // A longer body with a wider span: the budget, not the body, bounds it.
         let reads = Arc::new(AtomicUsize::new(0));
         let mut resp = LongProbeBody {
             chunks_left: usize::MAX,
+            chunk_len: 1,
+            reads: reads.clone(),
+            headers: MapHeaders(HashMap::new()),
+        };
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            discard_body(&mut resp, Some(3), None),
+        )
+        .await
+        .expect("the announced span must bound the drain");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            4,
+            "three span bytes plus one confirming poll"
+        );
+    }
+
+    /// A chunk that crosses the budget is over-delivery: the connection cannot
+    /// be reused, so the drain stops at the first such chunk, even when its
+    /// length would have covered the remaining span and more.
+    #[tokio::test]
+    async fn the_probe_drain_abandons_an_over_delivering_body() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut resp = LongProbeBody {
+            chunks_left: usize::MAX,
+            chunk_len: 1024,
             reads: reads.clone(),
             headers: MapHeaders(HashMap::new()),
         };
@@ -1011,14 +1107,43 @@ mod tests {
         assert_eq!(
             reads.load(Ordering::SeqCst),
             1,
-            "a `bytes 0-0` answer announces one byte; the drain must stop there"
+            "a 1024-byte chunk for a one-byte span is abandoned after one read"
         );
+    }
 
-        // An answer with no usable span is still bounded instead of reading an
-        // endless body.
+    /// An empty chunk makes no progress. The drain would loop without ever
+    /// reducing its budget, and with the probe budget disabled nothing would end
+    /// it; it has to give up the connection instead.
+    #[tokio::test]
+    async fn an_empty_probe_chunk_ends_the_drain() {
         let reads = Arc::new(AtomicUsize::new(0));
         let mut resp = LongProbeBody {
             chunks_left: usize::MAX,
+            chunk_len: 0,
+            reads: reads.clone(),
+            headers: MapHeaders(HashMap::new()),
+        };
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            discard_body(&mut resp, Some(1), None),
+        )
+        .await
+        .expect("the drain must not spin on an empty chunk");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "the first empty chunk is where the drain gives up"
+        );
+    }
+
+    /// An answer with no usable span is still bounded instead of reading an
+    /// endless body: the 64 KiB cap plus one poll shows the body did not end.
+    #[tokio::test]
+    async fn the_probe_drain_caps_an_unknown_span() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut resp = LongProbeBody {
+            chunks_left: usize::MAX,
+            chunk_len: 1024,
             reads: reads.clone(),
             headers: MapHeaders(HashMap::new()),
         };

@@ -11,20 +11,35 @@ use std::ops::Deref;
 /// Supports no proxy, system-configured proxy, or a custom proxy URL.
 /// The `Custom` variant is unconstrained but is typically used with string-like types.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Proxy<T> {
     /// Never use a proxy.
     No,
     /// Use the platform-configured system proxy.
     ///
-    /// Reading the platform settings (and the proxy environment variables) is
-    /// provided by the `reqwest` `system-proxy` feature, which the `fast-puller`
-    /// feature enables. Without it this variant builds a client that connects
-    /// directly.
+    /// Reading the platform settings is provided by the `reqwest`
+    /// `system-proxy` feature, which the `fast-puller` feature enables. Without
+    /// that feature the client still honours the proxy environment variables
+    /// (`HTTP_PROXY` / `HTTPS_PROXY`), because `reqwest` reads them by default;
+    /// only [`Proxy::No`] guarantees a direct connection.
     #[default]
     System,
     /// Use the given custom proxy URL.
     Custom(T),
+}
+
+impl<T> std::fmt::Debug for Proxy<T> {
+    /// A custom proxy is a URL, which routinely embeds `user:password@`. The
+    /// value is not printed: a caller that derives `Debug` on a struct holding
+    /// one (a merged config, a download record) would otherwise put the proxy
+    /// credential into every log line that prints it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::No => f.write_str("No"),
+            Self::System => f.write_str("System"),
+            Self::Custom(_) => f.write_str("Custom(<redacted>)"),
+        }
+    }
 }
 
 impl<T> Proxy<T> {
@@ -99,5 +114,21 @@ mod tests {
         let p = Proxy::Custom(3);
         let q = p; // Proxy is Copy
         assert_eq!(p, q);
+    }
+
+    /// A custom proxy URL embeds `user:password@`, and the api crate derives
+    /// `Debug` on structs that hold one, so the value must not be printable.
+    #[test]
+    fn debug_does_not_print_the_custom_value() {
+        assert_eq!(format!("{:?}", Proxy::<&str>::No), "No");
+        assert_eq!(format!("{:?}", Proxy::<&str>::System), "System");
+
+        let proxy = Proxy::Custom("http://user:hunter2@127.0.0.1:1080");
+        let shown = format!("{proxy:?}");
+        assert!(
+            !shown.contains("hunter2") && !shown.contains("user"),
+            "Debug leaked the proxy credential: {shown}"
+        );
+        assert_eq!(shown, "Custom(<redacted>)");
     }
 }

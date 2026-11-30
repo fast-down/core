@@ -126,10 +126,16 @@ impl<Client: HttpClient> Puller for HttpPuller<Client> {
         // None`) and a finite ranged slice (`Some(0..end)`): the prefetched body
         // starts at 0, so it already contains the requested prefix. A slice with
         // `start > 0` cannot be served from a response rooted at 0, so it issues
-        // its own ranged request. The download engine caps any overshoot to the
-        // task's end, so no per-chunk slicing is needed here.
+        // its own ranged request.
+        //
+        // The slot is emptied either way. Leaving an unusable response there
+        // would pin its unread body — and the connection it holds — until the
+        // session ends: the slot is shared by every clone of this puller and
+        // nothing empties it again. Dropping it costs a connection; keeping it
+        // costs one for hours.
+        let prefetched = self.resp.as_ref().and_then(|m| m.lock().take());
         let reused = if range.is_none_or(|r| r.start == 0) {
-            self.resp.as_ref().and_then(|m| m.lock().take())
+            prefetched
         } else {
             None
         };
@@ -196,10 +202,21 @@ impl<Client: HttpClient> Puller for HttpPuller<Client> {
         // cannot prove where the body starts, so it is refused. Reading it as
         // "no header" would let a request rooted at 0 accept a body of unknown
         // origin and write it at offset 0.
-        let raw_content_range = current.headers().get("content-range").ok();
+        //
+        // A blank value is not a header at all: the prefetch normalizes the same
+        // header that way, and disagreeing here would refuse, on every attempt,
+        // a response the prefetch already accepted. The unsatisfied form
+        // `bytes */<size>` parses but names no body offset (only a `416` may
+        // answer with it), so it proves nothing about this body either.
+        let raw_content_range = current
+            .headers()
+            .get("content-range")
+            .ok()
+            .filter(|raw| !raw.trim().is_empty());
         let content_range = raw_content_range.as_deref().and_then(ContentRange::parse);
         let requested_start = range.map_or(0, |r| r.start);
-        if raw_content_range.is_some() && content_range.is_none() {
+        let answered_start = content_range.and_then(ContentRange::first_byte);
+        if raw_content_range.is_some() && answered_start.is_none() {
             return Err((
                 HttpError::RangeIgnored {
                     start: requested_start,
@@ -208,7 +225,6 @@ impl<Client: HttpClient> Puller for HttpPuller<Client> {
                 None,
             ));
         }
-        let answered_start = content_range.and_then(ContentRange::first_byte);
         let mut current = reject_wrong_start(current, requested_start, answered_start)?;
 
         // The absolute offsets this attempt must deliver. A finite range names its
@@ -766,6 +782,33 @@ mod tests {
         );
     }
 
+    /// A prefetched response can only serve a pull rooted at 0. A resume range
+    /// must still empty the slot: otherwise the unread body and its connection
+    /// stay pinned for the whole session, because every clone of the puller
+    /// shares the slot and nothing else empties it.
+    #[tokio::test]
+    async fn a_mid_file_pull_empties_the_prefetched_response_slot() {
+        let slot = Arc::new(parking_lot::Mutex::new(Some(EndingResponse::new(
+            100,
+            Some("bytes 0-99/100"),
+            None,
+        ))));
+        let mut puller = HttpPuller::new(
+            Arc::new(Url::parse("http://localhost").unwrap()),
+            EndingClient::new(100, Some("bytes 5000-5099/6000")),
+            Some(slot.clone()),
+            FileId::new(None, None),
+        );
+        let range = 5000..5100;
+        let _stream = Puller::pull(&mut puller, Some(&range))
+            .await
+            .expect("a mid-file range issues its own request");
+        assert!(
+            slot.lock().is_none(),
+            "the prefetched response cannot serve this range and must be dropped, not pinned"
+        );
+    }
+
     // Resume-range test: verifies that after a mid-stream chunk error the retry
     // request starts from the advanced offset, not the original range.start.
     static RESUME_RANGE_START: AtomicU64 = AtomicU64::new(0);
@@ -1305,6 +1348,57 @@ mod tests {
         assert!(
             matches!(err, HttpError::RangeIgnored { start: 0, .. }),
             "expected RangeIgnored at 0 for a malformed header, got {err:?}"
+        );
+    }
+
+    /// A blank `Content-Range` is not a header: the prefetch already treats an
+    /// empty value as absent, and the downloader must read it the same way.
+    /// Refusing it here would reject, on every attempt, a `200` the prefetch
+    /// accepted — a download that used to work would never make progress.
+    #[tokio::test]
+    async fn a_blank_content_range_is_read_as_absent() {
+        let url = Url::parse("http://localhost").unwrap();
+        let mut puller = HttpPuller::new(
+            Arc::new(url),
+            EndingClient::new(100, Some("")),
+            None,
+            FileId::new(None, None),
+        );
+        let range = 0..100;
+        let mut stream = Puller::pull(&mut puller, Some(&range))
+            .await
+            .expect("a blank Content-Range says nothing, so a 0-rooted body is accepted");
+        let mut total = 0;
+        loop {
+            match stream.try_next().await {
+                Ok(Some(chunk)) => total += chunk.len(),
+                Ok(None) => break,
+                Err(e) => panic!("a blank Content-Range must not fail the pull, got {e:?}"),
+            }
+        }
+        assert_eq!(total, 100);
+    }
+
+    /// `bytes */<size>` names no body offset: it answers an unsatisfiable range
+    /// (`416`) and cannot prove the body starts at 0 just because it parses.
+    #[tokio::test]
+    async fn an_unsatisfied_content_range_is_not_a_body_proof() {
+        let url = Url::parse("http://localhost").unwrap();
+        let mut puller = HttpPuller::new(
+            Arc::new(url),
+            EndingClient::new(100, Some("bytes */1000")),
+            None,
+            FileId::new(None, None),
+        );
+        let range = 0..100;
+        let err = Puller::pull(&mut puller, Some(&range))
+            .await
+            .err()
+            .expect("bytes */N names no offset, so the body's start is unknown")
+            .0;
+        assert!(
+            matches!(err, HttpError::RangeIgnored { start: 0, .. }),
+            "expected RangeIgnored at 0 for an unsatisfied range, got {err:?}"
         );
     }
 
