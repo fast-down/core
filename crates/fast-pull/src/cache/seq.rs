@@ -20,11 +20,12 @@ use super::util::rebuffer_tail;
 ///
 /// A failed eviction is retried before the next chunk is accepted: that chunk is
 /// handed back to the caller instead of being buffered, so a sink that keeps
-/// failing cannot grow the cache past the high watermark. The retry happens
-/// whatever the buffered size is, because an eviction that fails halfway leaves
-/// fewer bytes buffered than it started with (only the unwritten tail is put
-/// back), which would otherwise drop the cache below the watermark and let the
-/// next push through.
+/// failing cannot grow the cache to more than the high watermark plus the chunk
+/// being accepted (a single chunk larger than the watermark is buffered whole,
+/// so it is its own bound). The retry happens whatever the buffered size is,
+/// because an eviction that fails halfway leaves fewer bytes buffered than it
+/// started with (only the unwritten tail is put back), which would otherwise
+/// drop the cache below the watermark and let the next push through.
 #[derive(Debug)]
 pub struct CacheSeqPusher<P> {
     inner: P,
@@ -34,7 +35,8 @@ pub struct CacheSeqPusher<P> {
     low_watermark: usize,
     /// Set when an eviction failed part-way, cleared once one succeeds. While
     /// set, every push retries the eviction first, so a sink that keeps failing
-    /// after writing a prefix cannot grow the cache past the high watermark.
+    /// after writing a prefix cannot grow the cache past the high watermark plus
+    /// the chunk being accepted.
     stuck: bool,
 }
 
@@ -332,5 +334,20 @@ mod tests {
         assert_eq!(p.cache_size, 8, "the retried eviction persisted one byte");
 
         assert!(p.flush().is_err(), "the sink never accepts a full chunk");
+    }
+
+    #[test]
+    fn an_oversized_chunk_is_its_own_cache_bound() {
+        // A chunk larger than the watermark cannot be kept below it: it is
+        // buffered whole, so the documented bound is the watermark plus the
+        // chunk, and a failing sink leaves the cache at that chunk's size.
+        let mut p = CacheSeqPusher::new(FailingSink, 10, 0);
+        let (_, held) = p.push(&(0..30), bb(&"A".repeat(30))).unwrap_err();
+        assert!(held.is_empty(), "the accepted chunk is held internally");
+        assert_eq!(p.cache_size, 30, "the oversized chunk is the bound");
+
+        let (_, ret) = p.push(&(30..40), bb(&"B".repeat(10))).unwrap_err();
+        assert_eq!(ret.len(), 10, "the next chunk must not be buffered");
+        assert_eq!(p.cache_size, 30, "only the retained chunk is buffered");
     }
 }

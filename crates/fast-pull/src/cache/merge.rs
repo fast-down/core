@@ -17,11 +17,12 @@ use super::util::{rebuffer_tail, runs_longest_first};
 ///
 /// A failed eviction is retried before the next chunk is accepted: that chunk is
 /// handed back to the caller instead of being buffered, so a sink that keeps
-/// failing cannot grow the cache past the high watermark. The retry happens
-/// whatever the buffered size is, because an eviction that fails halfway leaves
-/// fewer bytes buffered than it started with (only the unwritten tail is put
-/// back), which would otherwise drop the cache below the watermark and let the
-/// next push through.
+/// failing cannot grow the cache to more than the high watermark plus the chunk
+/// being accepted (a single chunk larger than the watermark is buffered whole,
+/// so it is its own bound). The retry happens whatever the buffered size is,
+/// because an eviction that fails halfway leaves fewer bytes buffered than it
+/// started with (only the unwritten tail is put back), which would otherwise
+/// drop the cache below the watermark and let the next push through.
 #[derive(Debug)]
 pub struct CacheMergePusher<P> {
     inner: P,
@@ -31,7 +32,8 @@ pub struct CacheMergePusher<P> {
     low_watermark: usize,
     /// Set when an eviction failed part-way, cleared once one succeeds. While
     /// set, every push retries the eviction first, so a sink that keeps failing
-    /// after writing a prefix cannot grow the cache past the high watermark.
+    /// after writing a prefix cannot grow the cache past the high watermark plus
+    /// the chunk being accepted.
     stuck: bool,
 }
 
