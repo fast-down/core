@@ -370,6 +370,13 @@ async fn discard_body<R: HttpResponse>(
             match resp.chunk().await {
                 Ok(Some(chunk)) => {
                     let len = chunk.len() as u64;
+                    if len == 0 {
+                        // An empty chunk is no progress: the loop would spin
+                        // forever, and with the probe budget disabled nothing
+                        // would end it. The drain only saves a connection, so
+                        // give that up instead.
+                        return;
+                    }
                     if len > remaining {
                         // Over-delivery: the connection cannot be reused.
                         return;
@@ -960,10 +967,12 @@ mod tests {
     }
 
     /// A probe answer whose body is many times the byte that was asked for, so
-    /// how much the drain reads is observable.
+    /// how much the drain reads is observable. `chunk_len` is the size of every
+    /// chunk it hands out.
     #[derive(Debug)]
     struct LongProbeBody {
         chunks_left: usize,
+        chunk_len: usize,
         reads: Arc<AtomicUsize>,
         headers: MapHeaders,
     }
@@ -990,7 +999,7 @@ mod tests {
                 None
             } else {
                 self.chunks_left -= 1;
-                Some(bytes::Bytes::from(vec![b'x'; 1024]))
+                Some(bytes::Bytes::from(vec![b'x'; self.chunk_len]))
             };
             std::future::ready(Ok(next))
         }
@@ -1004,6 +1013,7 @@ mod tests {
         let reads = Arc::new(AtomicUsize::new(0));
         let mut resp = LongProbeBody {
             chunks_left: usize::MAX,
+            chunk_len: 1024,
             reads: reads.clone(),
             headers: MapHeaders(HashMap::new()),
         };
@@ -1019,6 +1029,7 @@ mod tests {
         let reads = Arc::new(AtomicUsize::new(0));
         let mut resp = LongProbeBody {
             chunks_left: usize::MAX,
+            chunk_len: 1024,
             reads: reads.clone(),
             headers: MapHeaders(HashMap::new()),
         };
@@ -1027,6 +1038,31 @@ mod tests {
             reads.load(Ordering::SeqCst),
             65,
             "64 chunks fill the 64 KiB cap and one more poll shows the body did not end there"
+        );
+    }
+
+    /// An empty chunk makes no progress. The drain would loop without ever
+    /// reducing its budget, and with the probe budget disabled nothing would end
+    /// it; it has to give up the connection instead.
+    #[tokio::test]
+    async fn an_empty_probe_chunk_ends_the_drain() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut resp = LongProbeBody {
+            chunks_left: usize::MAX,
+            chunk_len: 0,
+            reads: reads.clone(),
+            headers: MapHeaders(HashMap::new()),
+        };
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            discard_body(&mut resp, Some(1), None),
+        )
+        .await
+        .expect("the drain must not spin on an empty chunk");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "the first empty chunk is where the drain gives up"
         );
     }
 
