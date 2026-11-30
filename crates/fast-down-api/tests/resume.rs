@@ -1749,11 +1749,19 @@ async fn test_progress_elapsed_persisted_across_resume() {
 /// killed (here: its task is aborted, so the final flush never runs) must still
 /// leave an `elapsed` reflecting the time it was active, otherwise a later
 /// resume treats the lost time as free and reports a deflated `avg_bps`.
+/// The periodic persist must advance the recorded active time while the run is
+/// still in flight: a process that dies loses everything it did not write, so the
+/// snapshot is the only thing that survives.
+///
+/// A kill cannot be simulated here (`RunHandle` has no abort that joins the run,
+/// and the run itself is a detached task), so the `.fd` is polled *during* the
+/// transfer — that value can only have come from a periodic snapshot — and the
+/// run is then cancelled so it does not outlive the test.
 #[tokio::test]
 async fn test_elapsed_persisted_on_kill() {
     let dir = temp_dir("elapsed_kill");
     // Throttled enough that the 5 MiB transfer is still in flight (and thus
-    // partial) when the run is aborted below; it only needs to outlast the
+    // partial) when the snapshot below is observed; it only needs to outlast the
     // persist cadence, not to be slow.
     let (_server, url) =
         start_server_throttled(original_bytes(), "orig", "LM-A", true, Some(200)).await;
@@ -1762,7 +1770,7 @@ async fn test_elapsed_persisted_on_kill() {
 
     let (tx, rx) = create_channel();
     let ctx = Ctx::new();
-    // Never cancel: the run must be aborted mid-flight, not ended gracefully.
+    let cancel = ctx.clone();
     let handle = tokio::spawn(async move {
         if let Ok(ready) = State::new(Url::parse(&url).expect("valid url"), make_config(&dir))
             .build(&tx)
@@ -1775,35 +1783,43 @@ async fn test_elapsed_persisted_on_kill() {
     // Wait until a persist tick (PERSIST_GAP = 1s) past the initial immediate
     // one has snapshot a non-zero elapsed. Poll instead of sleeping a fixed
     // interval so concurrent test load cannot make the wait miss the tick.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let snapshot = loop {
         if let Ok(record) = Record::load(&fd).await
             && record.elapsed >= Duration::from_secs(1)
         {
-            break;
+            break record;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
             "the periodic snapshot never recorded an advanced elapsed"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    handle.abort();
-    let _ = handle.await;
-    drop(rx);
-
-    let record = Record::load(&fd).await.expect("a periodic .fd snapshot");
+    };
     // The elapsed clock must be advancing, not stuck at the pre-run value (zero).
     assert!(
-        record.elapsed >= Duration::from_secs(1),
+        snapshot.elapsed >= Duration::from_secs(1),
         "a killed run must persist its active time on periodic snapshots, got {:?}",
-        record.elapsed
+        snapshot.elapsed
     );
-    // And it must still be partial (the run was aborted, not completed).
+    // And the snapshot must have been taken mid-transfer, not by a finished run.
     assert!(
-        record.downloaded() < FILE_SIZE as u64,
-        "the run should have been interrupted mid-download ({} bytes)",
-        record.downloaded()
+        snapshot.downloaded() < FILE_SIZE as u64,
+        "the run should still be in flight when the snapshot is read ({} bytes)",
+        snapshot.downloaded()
+    );
+
+    // Finish the run instead of leaving it writing to the temp dir.
+    cancel.cancel();
+    let _ = handle.await;
+    let events = drain(rx).await;
+    assert!(
+        matches!(
+            events.last(),
+            Some(Event::Terminated(TerminationReason::Cancelled))
+        ),
+        "the cancelled run must end as Cancelled, got {:?}",
+        events.last()
     );
 }
 
