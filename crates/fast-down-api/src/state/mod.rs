@@ -115,7 +115,11 @@ impl State {
     /// A pinned `fd_path` is probed exactly; otherwise the stems
     /// `claim_pair` would walk are tried (`<final>.fd`,
     /// `name (1).fd`, …), so a pair an interrupted run claimed on a later stem is
-    /// found again instead of being left behind. When a `.fd` is found, its
+    /// found again instead of being left behind. The walk stops after a few empty
+    /// stems past the last hit (`PROBE_GAP_STEMS`), so it is a prefix search, not
+    /// an exhaustive one: a `.fd` further out than that gap is not found, and
+    /// [`ResumeOutcome::Fresh`] only says nothing was found, not that the
+    /// directory holds no state. When a `.fd` is found, its
     /// recorded `filename` and `parse_filename` decide the output name; the
     /// caller's values only fill fields the record left unset. The directory
     /// always comes from the `.fd`'s own location, so the pair can never be

@@ -17,6 +17,10 @@ pub enum ResumeOutcome {
     /// Nothing to continue from: `start` downloads the whole file, reusing a
     /// known pair location (a `.fd`, or a lone `.part`) when there is one and
     /// claiming a free `.fd`/`.part` pair otherwise.
+    ///
+    /// This reports what the probe found, not what the directory holds: the
+    /// search stops a few stems past the last hit, so a pair on a much later stem
+    /// is still possible.
     Fresh,
     /// A validated `.fd` with a usable `.part`: `start` continues from the
     /// recorded progress.
