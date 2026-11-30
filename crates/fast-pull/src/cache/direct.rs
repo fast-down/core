@@ -254,8 +254,9 @@ mod tests {
         p.push(&(200..220), bb(&"C".repeat(20))).unwrap();
 
         let pushes = sink.pushes.lock().unwrap();
-        // runA is flushed; runB and runC are retained because the cache is already
-        // at/below the low watermark after runA.
+        // runA and runB are flushed: the longest-first pass drains runA, is still
+        // above the low watermark, and drains runB, after which the buffered size
+        // (20) is <= 30 and runC stays behind.
         assert_eq!(pushes.len(), 2);
         assert_eq!(pushes[0].0, 0..60);
         assert_eq!(pushes[1].0, 100..120);

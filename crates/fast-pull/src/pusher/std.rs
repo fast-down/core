@@ -264,11 +264,12 @@ mod tests {
         pusher.flush().unwrap();
     }
 
-    /// The regression the `seek(0)` in `new` exists for: a pre-allocated file
+    /// The regression `new`'s unknown cursor guards against: a pre-allocated file
     /// (zero-filled by the allocator's fallback, which uses the same handle)
-    /// leaves the OS cursor at `size`. Without the reset, the first chunk, whose
-    /// range starts at 0, would be appended and the file would become `2 * size`
-    /// bytes with a zero prefix.
+    /// leaves the OS cursor at `size`. `new` does not trust it (`p` starts as
+    /// `None`), so the first write seeks to its own offset. Had `p` started as
+    /// `Some(0)`, this chunk (whose range starts at 0) would be appended and the
+    /// file would become `2 * size` bytes with a zero prefix.
     #[tokio::test]
     async fn test_new_resets_cursor_left_at_end_by_preallocation() {
         let temp_file = NamedTempFile::new().unwrap();
@@ -282,8 +283,8 @@ mod tests {
         let mut pusher = StdFilePusher::new(tokio::fs::File::from(std_file), 16, false)
             .await
             .unwrap();
-        // A single chunk for the whole file: `p == 0` and `start == 0`, so
-        // without the seek in `new` no seek happens before this write.
+        // A single chunk for the whole file. `p` starts as `None`, so this write
+        // seeks to 0 instead of continuing from the pre-allocated file's end.
         pusher.push(&(0..16), Bytes::from(data.clone())).unwrap();
         pusher.flush().unwrap();
 
