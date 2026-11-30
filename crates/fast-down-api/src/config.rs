@@ -45,8 +45,10 @@ pub struct Config {
     /// 1. chrono `strftime` `%`-sequences against the **local** time, so
     ///    `%Y-%m-%d` becomes the current date.
     /// 2. The `{host}`, `{parent_path}`, `{file_name}`, `{file_stem}` and
-    ///    `{file_ext}` placeholders, in that order, over the already
-    ///    time-expanded string.
+    ///    `{file_ext}` placeholders, in a single pass over the already
+    ///    time-expanded string. A placeholder that arrives *inside* a
+    ///    substituted value (for example a remote file name containing
+    ///    `{file_ext}`) is left literal.
     ///
     /// Time expansion is all-or-nothing: if any `%`-sequence is invalid (`%Q`,
     /// a lone trailing `%`), the time pass is skipped and the template is kept
