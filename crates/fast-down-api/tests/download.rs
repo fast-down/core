@@ -1910,6 +1910,68 @@ async fn a_filename_equal_to_the_fd_name_is_refused() {
     );
 }
 
+/// A caller `filename` equal to the pinned `.fd`'s name does not by itself make
+/// the output the state file: the record's own name wins, so the plan resolves a
+/// different output and must not be refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_name_overrides_a_colliding_caller_filename() {
+    let payload: Vec<u8> = (0..4096usize).map(|i| (i % 251) as u8).collect();
+    let (_server, url) = start_server(payload.clone(), "v1", true).await;
+    let dir = temp_dir("record_name_collision");
+    let (_base, info) = probe(&url, &dir).await;
+    let progress = payload.len() as u64 / 2;
+    // Canonicalize: `gen_path` canonicalizes the save dir, and the collision
+    // check must compare like spellings.
+    let canonical = std::fs::canonicalize(&dir).expect("canonicalize temp dir");
+    let fd = canonical.join("state.fd");
+    let part = fd.with_extension("part");
+
+    let mut record = Record::new(
+        Url::parse(&url).unwrap(),
+        PartialConfig {
+            filename: Some("video.mp4".to_string()),
+            parse_filename: Some(false),
+            ..make_config(&dir)
+        },
+    );
+    record.size = info.size;
+    record.last_modified = info.file_id.last_modified.clone();
+    record.etag = Some("v1".into());
+    record.set_progress(vec![0..progress]);
+    record.store(&fd).await.expect("seed .fd");
+    tokio::fs::write(&part, &payload[..progress as usize])
+        .await
+        .expect("seed .part");
+
+    // The caller says "save it as the state file"; the record says otherwise.
+    let mut cfg = make_config(&dir);
+    cfg.filename = Some("state.fd".to_string());
+    cfg.parse_filename = Some(false);
+
+    let (tx, rx) = create_channel();
+    let ctx = Ctx::new();
+    let ready = State::at_path(Url::parse(&url).unwrap(), fd.clone(), cfg)
+        .build(&tx)
+        .await
+        .expect("the record's name must win over the caller's colliding one");
+    assert!(
+        matches!(&ready.outcome, ResumeOutcome::Resumable),
+        "precondition: the seeded pair resumes, got {:?}",
+        ready.outcome
+    );
+    assert!(
+        ready.final_path.ends_with("video.mp4"),
+        "the record's name decides the output, got {:?}",
+        ready.final_path
+    );
+    let out_path = ready.final_path.clone();
+
+    let drain = tokio::spawn(run_to_end(rx));
+    let _handle = ready.start(StartMode::Auto, tx, &ctx);
+    assert_eq!(drain.await.unwrap(), TerminationReason::Completed);
+    assert_eq!(std::fs::read(&out_path).unwrap(), payload);
+}
+
 /// A `filename` equal to the `.part`'s name makes `finalize` rename the partial
 /// file onto itself, so the run ends with no output at all. The colliding name
 /// is known before the probe, so the refusal must not cost a round trip.

@@ -128,8 +128,11 @@ impl State {
     /// `save_dir` on a new download and a `.fd` that names its own `.part` are
     /// local mistakes and are reported before any request is sent. A `.fd` path
     /// that collides with its `.part` or with the output — for example a pinned
-    /// `out.part`, or a `filename` equal to the `.fd`'s name — is refused as
-    /// [`PlanError::BadStatePath`]. An unanswered range probe in front of an
+    /// `out.part` — is refused as [`PlanError::BadStatePath`]. The output is
+    /// checked against the name the record itself carries, so a caller `filename`
+    /// that equals the `.fd`'s name only collides when no state file overrides
+    /// it; otherwise the record's name decides and the plan is accepted. An
+    /// unanswered range probe in front of an
     /// existing `.fd` becomes a [`ResumeOutcome::Mismatch`] carrying
     /// [`StateError::RangeProbeUnknown`], which the start policy decides on:
     /// nothing is replaced unless the caller asks for it.
@@ -181,10 +184,15 @@ impl State {
             if path_key(fd) == path_key(&tmp) {
                 return Err(PlanError::BadStatePath(fd.clone()));
             }
-            // An explicit, non-template `filename` fixes the output as well, so
-            // all three pairs can be checked before the probe. A template leaves
-            // it to `plan_output`, once the response has named the file.
-            if let Some(Ok(resolved)) = crate::utils::gen_path_from_name(url, &config)
+            // An explicit, non-template `filename` fixes the output as well, but
+            // only while no `.fd` can override it: a record's name wins over the
+            // caller's, so a caller filename equal to the `.fd` may still resolve
+            // a different output and be perfectly legal. `plan_output` re-checks
+            // the triple once the name layer is known; the pre-probe check is kept
+            // for the common case where no state file exists at all, so a plain
+            // configuration mistake still costs no round trip.
+            if tokio::fs::metadata(fd).await.is_err()
+                && let Some(Ok(resolved)) = crate::utils::gen_path_from_name(url, &config)
                 && !crate::utils::paths_are_distinct(fd, &tmp, &resolved)
             {
                 return Err(PlanError::BadStatePath(fd.clone()));
