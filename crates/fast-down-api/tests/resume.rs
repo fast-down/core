@@ -788,6 +788,156 @@ async fn test_file_changed_resume_reports_error() {
     );
 }
 
+/// The remote **shrank** between the interrupted run and the resume. The
+/// recorded ranges describe bytes that no longer exist, and the `.part` is still
+/// longer than the new file, so `download()` must fall back to a whole-file
+/// download of the shorter content instead of splicing the two files together.
+#[tokio::test]
+async fn test_file_shrunk_download_falls_back() {
+    let dir = temp_dir("file_shrunk_download");
+    let (server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
+
+    let cancel = CancellationToken::new();
+    partial_download_via_cancel(&url, &dir, cancel).await;
+
+    let shrunk = vec![0xBB; FILE_SIZE / 2];
+    server.set_content(shrunk.clone(), "new", "LM-B").await;
+
+    let cfg = make_config(&dir);
+    let (tx, rx) = create_channel();
+    let dl_cancel = CancellationToken::new();
+    download(Url::parse(&url).expect("valid url"), cfg, tx, dl_cancel);
+    let events = drain(rx).await;
+
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Resumed { .. })),
+        "a changed size must not resume, got {events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::ResumeError(_))),
+        "download() must fall back silently, got {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Renamed(_))),
+        "download() must complete after the fallback, got {events:?}"
+    );
+
+    let final_path = dir.join("out.bin");
+    let got = tokio::fs::read(&final_path)
+        .await
+        .expect("final file should exist");
+    assert_eq!(
+        got, shrunk,
+        "the output must be the new, shorter content, not a splice of both files"
+    );
+}
+
+/// The remote **grew** between the interrupted run and the resume. The recorded
+/// ranges still address the prefix of the new file, so a resume would look
+/// plausible and leave the old bytes in place: `download()` must refetch the
+/// whole file instead.
+#[tokio::test]
+async fn test_file_grown_download_falls_back() {
+    let dir = temp_dir("file_grown_download");
+    let (server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
+
+    let cancel = CancellationToken::new();
+    partial_download_via_cancel(&url, &dir, cancel).await;
+
+    let grown = vec![0xBB; FILE_SIZE + FILE_SIZE / 2];
+    server.set_content(grown.clone(), "new", "LM-B").await;
+
+    let cfg = make_config(&dir);
+    let (tx, rx) = create_channel();
+    let dl_cancel = CancellationToken::new();
+    download(Url::parse(&url).expect("valid url"), cfg, tx, dl_cancel);
+    let events = drain(rx).await;
+
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Resumed { .. })),
+        "a changed size must not resume, got {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Renamed(_))),
+        "download() must complete after the fallback, got {events:?}"
+    );
+
+    let final_path = dir.join("out.bin");
+    let got = tokio::fs::read(&final_path)
+        .await
+        .expect("final file should exist");
+    assert_eq!(
+        got, grown,
+        "the output must be the new content, not the recorded bytes plus the rest"
+    );
+}
+
+/// A `Forced` start continues across an identity change only while the size still
+/// matches. A shrunk remote is not force-safe: continuing would splice the old
+/// bytes into a shorter file, so the run refuses and leaves both partial files
+/// exactly as they were.
+#[tokio::test]
+async fn a_forced_resume_refuses_a_shrunk_remote() {
+    let dir = temp_dir("file_shrunk_forced");
+    let (server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
+
+    let cancel = CancellationToken::new();
+    partial_download_via_cancel(&url, &dir, cancel).await;
+
+    let final_path = dir.join("out.bin");
+    let fd = final_path.with_added_extension("fd");
+    let part = final_path.with_added_extension("part");
+    let fd_before = tokio::fs::read(&fd).await.expect("read seeded .fd");
+    let part_before = tokio::fs::read(&part).await.expect("read seeded .part");
+
+    server
+        .set_content(vec![0xBB; FILE_SIZE / 2], "new", "LM-B")
+        .await;
+
+    let (tx, rx) = create_channel();
+    let ctx = Ctx::new();
+    let ready = State::at_path(
+        Url::parse(&url).expect("valid url"),
+        fd.clone(),
+        make_config(&dir),
+    )
+    .build(&tx)
+    .await
+    .expect("build");
+    assert!(
+        matches!(
+            ready.outcome,
+            fast_down_api::ResumeOutcome::Mismatch(StateError::FileChanged { .. })
+        ),
+        "precondition: a changed size is a mismatch, got {:?}",
+        ready.outcome
+    );
+
+    let handle = ready.start(StartMode::Forced, tx, &ctx);
+    let events = drain(rx).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::ResumeError(StateError::FileChanged { .. }))),
+        "a forced resume of a shrunk remote must refuse, got {events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Resumed { .. })),
+        "nothing may be announced as resumed, got {events:?}"
+    );
+    assert_eq!(handle.await, TerminationReason::Failed);
+    assert_eq!(
+        tokio::fs::read(&fd).await.expect("read .fd"),
+        fd_before,
+        "a refused forced resume must not rewrite the .fd"
+    );
+    assert_eq!(
+        tokio::fs::read(&part).await.expect("read .part"),
+        part_before,
+        "a refused forced resume must not touch the .part"
+    );
+}
+
 /// Case 3: `resume()` with no `.fd` state file reports `StateError::Open`.
 #[tokio::test]
 async fn test_resume_no_state_file() {
