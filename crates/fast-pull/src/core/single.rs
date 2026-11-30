@@ -92,6 +92,18 @@ fn note_unproductive_attempt(
     false
 }
 
+/// Sleep for `delay`, or stop as soon as the pull is cancelled.
+///
+/// Returns `false` when the token fired. A bare `sleep` here would make the
+/// cancellation wait for the whole retry gap, which the server can drive (a
+/// `Retry-After` may name minutes) even though the token is already cancelled.
+async fn sleep_or_cancel(token: &CancellationToken, delay: Duration) -> bool {
+    tokio::select! {
+        () = tokio::time::sleep(delay) => true,
+        () = token.cancelled() => false,
+    }
+}
+
 /// Start a single-threaded sequential download.
 ///
 /// The puller fetches the entire file sequentially, chunk by chunk.
@@ -276,7 +288,9 @@ pub fn download_single<R: Puller, W: Pusher>(
                         retry_gap.unwrap_or(options.retry_gap)
                     }
                 };
-                tokio::time::sleep(gap).await;
+                if !sleep_or_cancel(&pull_token, gap).await {
+                    return;
+                }
                 // Rebuild the puller so the next attempt leaves the failed client and
                 // source IP behind, then restart the download on it. This path exists
                 // for servers without Range support, so there is no cursor to resume
@@ -320,7 +334,9 @@ pub fn download_single<R: Puller, W: Pusher>(
                             // `max_unproductive_attempts == 0` (retry forever) that
                             // loop is bounded only by the stall watchdog, which
                             // every delivered prefix keeps at bay.
-                            tokio::time::sleep(options.retry_gap).await;
+                            if !sleep_or_cancel(&pull_token, options.retry_gap).await {
+                                return;
+                            }
                             puller = puller.clone();
                             continue 'redownload;
                         }
@@ -329,7 +345,11 @@ pub fn download_single<R: Puller, W: Pusher>(
                     Err((e, retry_gap)) => {
                         let is_irrecoverable = e.is_irrecoverable();
                         let _ = tx.send(Event::PullError(ID, e));
-                        tokio::time::sleep(retry_gap.unwrap_or(options.retry_gap)).await;
+                        if !sleep_or_cancel(&pull_token, retry_gap.unwrap_or(options.retry_gap))
+                            .await
+                        {
+                            return;
+                        }
                         if is_irrecoverable {
                             // The error left this stream unusable, so the attempt
                             // is abandoned: drop it and restart on a rebuilt puller
@@ -1457,6 +1477,51 @@ mod tests {
             3,
             "the bound must end the session at the configured number of attempts"
         );
+    }
+
+    /// A pull request that always fails with a long server-driven retry gap.
+    #[derive(Clone)]
+    struct SlowRetryPuller;
+
+    impl crate::Puller for SlowRetryPuller {
+        type Error = RecoverableErr;
+        fn pull(
+            &mut self,
+            _range: Option<&crate::ProgressEntry>,
+        ) -> impl Future<
+            Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
+        > + Send {
+            type EmptyStream = stream::Empty<crate::PullResult<Bytes, RecoverableErr>>;
+            std::future::ready(Err::<EmptyStream, _>((
+                RecoverableErr,
+                Some(Duration::from_secs(30)),
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn abort_does_not_wait_out_a_server_retry_gap() {
+        // The gap comes from the server (`Retry-After`), so a cancelled session
+        // must not sit it out: the sleep has to race the pull token.
+        let result = download_single(
+            SlowRetryPuller,
+            MemPusher::with_capacity(0),
+            DownloadOptions {
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 16,
+                stall_timeout: Duration::from_secs(60),
+                max_unproductive_attempts: 3,
+            },
+        );
+        // Let the first pull fail and enter the 30 s gap.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        result.abort();
+        timeout(Duration::from_secs(2), async {
+            while result.event_chain().recv().await.is_ok() {}
+        })
+        .await
+        .expect("abort must end the session instead of waiting out the retry gap");
+        assert!(result.is_aborted());
     }
 
     #[tokio::test]
