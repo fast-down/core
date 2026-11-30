@@ -203,6 +203,16 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
                             let written = len_before_push.saturating_sub(bytes.len());
                             data = bytes;
                             spin.start += written as u64;
+                            // An empty remainder means the sink took the whole
+                            // chunk (a decorator may be holding it for its next
+                            // flush), which the contract counts as written. The
+                            // chunk is done: re-pushing nothing would only report
+                            // a zero-width `Pushing` and call `push` with an empty
+                            // buffer, which a sink is not required to accept.
+                            if data.is_empty() {
+                                clock.beat();
+                                break;
+                            }
                         }
                     }
                     std::thread::park_timeout(options.retry_gap);
@@ -1074,6 +1084,52 @@ mod tests {
         );
         drain(&result).await;
         assert_eq!(&**receive.lock(), mock_data);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_multi_empty_remainder_is_treated_as_written() {
+        // A sink may report the whole chunk as accepted with an empty remainder
+        // while keeping it for its next flush. The engine counts that chunk as
+        // written and must not call the sink again with a zero-width range.
+        let mock_data = build_mock_data(3 * 1024);
+        let puller = MockPuller::new(&mock_data);
+        let sink = crate::testkit::EmptyRemainderSink::new();
+        let ranges = sink.ranges.clone();
+        let receive = sink.data.clone();
+        #[allow(clippy::single_range_in_vec_init)]
+        let download_chunks = [0..mock_data.len() as u64];
+        let result = download_multi(
+            puller,
+            sink,
+            DownloadOptions {
+                concurrent: 4,
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 64,
+                download_chunks: download_chunks.iter().cloned(),
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout: Duration::from_secs(60),
+                min_chunk_size: 1,
+                max_speculative: 1,
+            },
+        );
+        let mut push_errors = 0;
+        timeout(Duration::from_secs(10), async {
+            while let Ok(event) = result.event_chain().recv().await {
+                if matches!(event, Event::PushError(..)) {
+                    push_errors += 1;
+                }
+            }
+        })
+        .await
+        .expect("the session must end");
+        assert_eq!(push_errors, 1, "only the first push reports the failure");
+        let ranges = ranges.lock().unwrap();
+        assert!(
+            ranges.iter().all(|r| r.start < r.end),
+            "a zero-width retry must not reach the sink: {ranges:?}"
+        );
+        drop(ranges);
+        assert_eq!(&**receive.lock().unwrap(), mock_data);
     }
 
     #[tokio::test(flavor = "multi_thread")]

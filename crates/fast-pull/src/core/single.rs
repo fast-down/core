@@ -206,6 +206,16 @@ pub fn download_single<R: Puller, W: Pusher>(
                             let written = len_before_push.saturating_sub(bytes.len());
                             data = bytes;
                             spin.start += written as u64;
+                            // An empty remainder means the sink took the whole
+                            // chunk (a decorator may be holding it for its next
+                            // flush), which the contract counts as written. The
+                            // chunk is done: re-pushing nothing would only report
+                            // a zero-width `Pushing` and call `push` with an empty
+                            // buffer, which a sink is not required to accept.
+                            if data.is_empty() {
+                                clock.beat();
+                                break;
+                            }
                         }
                     }
                     std::thread::park_timeout(options.retry_gap);
@@ -900,6 +910,46 @@ mod tests {
         );
         while result.event_chain().recv().await.is_ok() {}
         assert_eq!(&**receive.lock(), mock_data);
+    }
+
+    #[tokio::test]
+    async fn test_single_empty_remainder_is_treated_as_written() {
+        // A sink may report the whole chunk as accepted with an empty remainder
+        // while keeping it for its next flush. The engine counts that chunk as
+        // written and must not call the sink again with a zero-width range.
+        let mock_data = build_mock_data(1024);
+        let puller = MockPuller::new(&mock_data);
+        let sink = crate::testkit::EmptyRemainderSink::new();
+        let ranges = sink.ranges.clone();
+        let receive = sink.data.clone();
+        let result = download_single(
+            puller,
+            sink,
+            DownloadOptions {
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 64,
+                stall_timeout: Duration::from_secs(60),
+                max_unproductive_attempts: 3,
+            },
+        );
+        let mut push_errors = 0;
+        timeout(Duration::from_secs(10), async {
+            while let Ok(event) = result.event_chain().recv().await {
+                if matches!(event, Event::PushError(..)) {
+                    push_errors += 1;
+                }
+            }
+        })
+        .await
+        .expect("the session must end");
+        assert_eq!(push_errors, 1, "only the first push reports the failure");
+        let ranges = ranges.lock().unwrap();
+        assert!(
+            ranges.iter().all(|r| r.start < r.end),
+            "a zero-width retry must not reach the sink: {ranges:?}"
+        );
+        drop(ranges);
+        assert_eq!(&**receive.lock().unwrap(), mock_data);
     }
 
     #[tokio::test]
