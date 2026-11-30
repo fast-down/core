@@ -1005,11 +1005,53 @@ mod tests {
         }
     }
 
-    /// The probe asks for exactly one byte. A server that ignores the `Range`
-    /// end and answers with the whole resource must not make the prefetch
-    /// download it while discarding the body.
+    /// The announced span is the drain's budget: reading it exactly and then
+    /// polling once more is what tells the backend the body is complete, which
+    /// is what returns the connection to the pool. Both halves are asserted by
+    /// the read count, so deleting the confirming poll or failing to decrement
+    /// the budget turns this red.
     #[tokio::test]
-    async fn the_probe_drain_stops_at_the_announced_span() {
+    async fn the_probe_drain_reads_the_announced_span_and_confirms_the_end() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut resp = LongProbeBody {
+            chunks_left: 1,
+            chunk_len: 1,
+            reads: reads.clone(),
+            headers: MapHeaders(HashMap::new()),
+        };
+        discard_body(&mut resp, Some(1), None).await;
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            2,
+            "one byte of the announced span plus one confirming poll"
+        );
+
+        // A longer body with a wider span: the budget, not the body, bounds it.
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut resp = LongProbeBody {
+            chunks_left: usize::MAX,
+            chunk_len: 1,
+            reads: reads.clone(),
+            headers: MapHeaders(HashMap::new()),
+        };
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            discard_body(&mut resp, Some(3), None),
+        )
+        .await
+        .expect("the announced span must bound the drain");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            4,
+            "three span bytes plus one confirming poll"
+        );
+    }
+
+    /// A chunk that crosses the budget is over-delivery: the connection cannot
+    /// be reused, so the drain stops at the first such chunk, even when its
+    /// length would have covered the remaining span and more.
+    #[tokio::test]
+    async fn the_probe_drain_abandons_an_over_delivering_body() {
         let reads = Arc::new(AtomicUsize::new(0));
         let mut resp = LongProbeBody {
             chunks_left: usize::MAX,
@@ -1021,23 +1063,7 @@ mod tests {
         assert_eq!(
             reads.load(Ordering::SeqCst),
             1,
-            "a `bytes 0-0` answer announces one byte; the drain must stop there"
-        );
-
-        // An answer with no usable span is still bounded instead of reading an
-        // endless body.
-        let reads = Arc::new(AtomicUsize::new(0));
-        let mut resp = LongProbeBody {
-            chunks_left: usize::MAX,
-            chunk_len: 1024,
-            reads: reads.clone(),
-            headers: MapHeaders(HashMap::new()),
-        };
-        discard_body(&mut resp, None, None).await;
-        assert_eq!(
-            reads.load(Ordering::SeqCst),
-            65,
-            "64 chunks fill the 64 KiB cap and one more poll shows the body did not end there"
+            "a 1024-byte chunk for a one-byte span is abandoned after one read"
         );
     }
 
@@ -1063,6 +1089,25 @@ mod tests {
             reads.load(Ordering::SeqCst),
             1,
             "the first empty chunk is where the drain gives up"
+        );
+    }
+
+    /// An answer with no usable span is still bounded instead of reading an
+    /// endless body: the 64 KiB cap plus one poll shows the body did not end.
+    #[tokio::test]
+    async fn the_probe_drain_caps_an_unknown_span() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut resp = LongProbeBody {
+            chunks_left: usize::MAX,
+            chunk_len: 1024,
+            reads: reads.clone(),
+            headers: MapHeaders(HashMap::new()),
+        };
+        discard_body(&mut resp, None, None).await;
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            65,
+            "64 chunks fill the 64 KiB cap and one more poll shows the body did not end there"
         );
     }
 
