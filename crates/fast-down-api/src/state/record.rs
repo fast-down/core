@@ -65,7 +65,13 @@ impl Record {
                 StateError::Open(e)
             }
         })?;
-        Ok(toml::from_slice(&bytes)?)
+        let mut record: Self = toml::from_slice(&bytes)?;
+        // A `.fd` written by this crate is already canonical; a hand-edited or
+        // older one may hold touching or unsorted ranges. Every in-memory
+        // `merge_progress` afterwards assumes the canonical shape, so normalize
+        // once at the boundary instead of repairing it on every merge.
+        record.canonicalize_progress();
+        Ok(record)
     }
 
     /// The identity headers this record was saved with.
@@ -182,6 +188,32 @@ impl Record {
     /// Replace the recorded progress with `progress`.
     pub fn set_progress(&mut self, progress: Vec<ProgressEntry>) {
         self.config.downloaded_chunk = Some(progress);
+        self.canonicalize_progress();
+    }
+
+    /// Coalesce the recorded ranges into the canonical shape
+    /// [`Merge::merge_progress`](fast_down::Merge::merge_progress) requires:
+    /// sorted by `start`, ordered, and with no touching neighbours.
+    ///
+    /// A `.fd` written by this crate already has that shape. Hand-edited or
+    /// older files may not; every later in-memory merge assumes it, so the
+    /// conversion happens once at the boundary (`load`, `set_progress`).
+    fn canonicalize_progress(&mut self) {
+        let Some(mut ranges) = self.config.downloaded_chunk.take() else {
+            return;
+        };
+        ranges.sort_unstable_by_key(|range| (range.start, range.end));
+        let mut merged: Vec<ProgressEntry> = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            if range.start >= range.end {
+                continue;
+            }
+            match merged.last_mut() {
+                Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+                _ => merged.push(range),
+            }
+        }
+        self.config.downloaded_chunk = (!merged.is_empty()).then_some(merged);
     }
 
     /// Drop any recorded progress: the download will start from byte zero.
@@ -609,5 +641,38 @@ mod tests {
             other => panic!("a failed stat must not be read as {other:?}"),
         }
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn load_coalesces_touching_and_unsorted_ranges() {
+        let dir = std::env::temp_dir().join(format!("fd_record_canon_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fd = dir.join("x.fd");
+
+        let mut record = Record::new(url(), PartialConfig::default());
+        // A hand-edited file: unsorted and touching.
+        record.config.downloaded_chunk = Some(vec![50..100, 0..50]);
+        let text = toml::to_string(&record).unwrap();
+        tokio::fs::write(&fd, text).await.unwrap();
+
+        let loaded = Record::load(&fd).await.unwrap();
+        assert_eq!(
+            loaded.progress().to_vec(),
+            vec![0..100],
+            "load must hand the rest of the crate a canonical list"
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn set_progress_canonicalizes() {
+        let mut record = Record::new(url(), PartialConfig::default());
+        record.set_progress(vec![10..20, 0..10, 20..30, 40..40]);
+        assert_eq!(
+            record.progress().to_vec(),
+            vec![0..30],
+            "touching and empty ranges must collapse on the way in"
+        );
     }
 }

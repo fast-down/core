@@ -6,36 +6,40 @@ use crate::ProgressEntry;
 ///
 /// Used to consolidate downloaded ranges and remove redundant gaps.
 pub trait Merge {
-    /// Merge `new` into the existing (sorted) progress list, coalescing overlaps
-    /// so the list stays sorted and gap-free where ranges touch.
+    /// Merge `new` into the existing progress list, coalescing overlaps and
+    /// touching ranges so the result is one canonical run per downloaded span.
     ///
     /// # Preconditions
     ///
     /// Every entry must satisfy `start <= end`, the list must be **sorted by
-    /// `start`**, and no two entries may overlap: `w[0].end <= w[1].start` for
-    /// every adjacent pair. A list that is only sorted by `start` (say
-    /// `[5..3, 8..10]` or overlapping entries) satisfies a weaker reading of
-    /// "sorted and non-overlapping" but breaks `partition_point` below, which
-    /// then inserts at the wrong index and leaves overlapping entries behind.
-    /// This holds automatically for lists built exclusively through this method;
-    /// it is checked by a `debug_assert` for hand-built lists.
+    /// `start`**, and adjacent entries must **not touch**: `w[0].end <
+    /// w[1].start` for every pair. A caller holding touching or overlapping
+    /// entries must coalesce them first (fold them through this method, or
+    /// canonicalize them where they are read); this method does not repair such
+    /// a list. Lists built exclusively through this method satisfy the
+    /// precondition; it is checked by a `debug_assert`.
     fn merge_progress(&mut self, new: ProgressEntry);
 }
 
 impl Merge for Vec<ProgressEntry> {
     fn merge_progress(&mut self, new: ProgressEntry) {
         debug_assert!(
-            self.iter().all(|r| r.start <= r.end)
-                && self.windows(2).all(|w| w[0].end <= w[1].start),
+            self.iter().all(|r| r.start <= r.end) && self.windows(2).all(|w| w[0].end < w[1].start),
             "merge_progress requires every entry ordered (start <= end) and the list \
-             sorted and non-overlapping; merge the entries first"
+             sorted with separated (non-touching) entries; coalesce the entries first"
         );
         if new.start >= new.end {
             return;
         }
-        let mut i = self.partition_point(|x| x.end < new.start);
+        let i = self.partition_point(|x| x.end < new.start);
         if i == self.len() {
             self.push(new);
+            return;
+        }
+        // `new` is already covered by a single entry. With canonical input its
+        // neighbours do not touch it either, so leaving the list alone keeps it
+        // canonical.
+        if self[i].start <= new.start && self[i].end >= new.end {
             return;
         }
         let mut current_merge = new;
@@ -48,16 +52,6 @@ impl Merge for Vec<ProgressEntry> {
             current_merge.start = current_merge.start.min(entry.start);
             current_merge.end = current_merge.end.max(entry.end);
             j += 1;
-        }
-        // Absorb the entries before the first one the forward scan touched. A
-        // list passed in by a caller is allowed to have touching neighbours
-        // (`w[0].end <= w[1].start`), and the forward scan starts at the first
-        // entry that overlaps `new`, so without this pass `[0..50, 50..100]`
-        // would keep two entries for a range that is one contiguous run.
-        while i > 0 && self[i - 1].end >= current_merge.start {
-            i -= 1;
-            current_merge.start = current_merge.start.min(self[i].start);
-            current_merge.end = current_merge.end.max(self[i].end);
         }
         if j > i {
             self.drain(i..j);
@@ -329,33 +323,28 @@ mod tests {
     }
 
     #[test]
-    fn merge_accepts_touching_entries() {
+    fn merge_contained_range_keeps_the_list_canonical() {
         #![allow(clippy::single_range_in_vec_init)]
-        // `merge_progress` itself never leaves touching entries behind, but a
-        // hand-built list containing them still satisfies the "sorted and
-        // non-overlapping" precondition and merges correctly.
-        let mut v = vec![0..10, 10..20];
-        v.merge_progress(5..15);
-        assert_eq!(v, vec![0..20]);
+        let mut v = vec![0..100];
+        v.merge_progress(60..70);
+        assert_eq!(v, vec![0..100]);
     }
 
     #[test]
-    fn merge_absorbs_a_touching_neighbour_behind_the_insertion_point() {
-        #![allow(clippy::single_range_in_vec_init)]
-        // The insertion point is the first entry that overlaps `new`, so a
-        // contained range used to leave the touching neighbour before it as a
-        // separate entry. Both sides must collapse into one run.
+    #[cfg_attr(debug_assertions, should_panic)]
+    #[allow(clippy::should_panic_without_expect)]
+    fn merge_rejects_touching_input() {
+        // Touching neighbours violate the precondition; a caller has to
+        // coalesce them first instead of relying on the merge to repair them.
         let mut v = vec![0..50, 50..100];
         v.merge_progress(60..70);
-        assert_eq!(v, vec![0..100]);
+    }
 
-        let mut w = vec![0..50, 50..100];
-        w.merge_progress(10..20);
-        assert_eq!(w, vec![0..100]);
-
-        // A range inserted between two touching entries also joins both.
-        let mut u = vec![0..50, 50..100];
-        u.merge_progress(25..75);
-        assert_eq!(u, vec![0..100]);
+    #[test]
+    fn merge_absorbs_a_spanning_range_across_entries() {
+        #![allow(clippy::single_range_in_vec_init)]
+        let mut v = vec![0..50, 100..150];
+        v.merge_progress(25..125);
+        assert_eq!(v, vec![0..150]);
     }
 }
