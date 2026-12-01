@@ -384,13 +384,13 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn hostile_retry_after_does_not_park_the_build_for_an_hour() {
-        // `Retry-After: 3600` on a 503 is a single header away from parking
-        // `State::build` (and its queue slot) for an hour, because nothing can
-        // interrupt the future it is awaiting. The retry must happen, and the
-        // wait must be the documented ceiling instead of the server's hour.
-        let (addr, hits) = retry_after_server("3600").await;
+    #[tokio::test]
+    async fn a_retry_after_is_honoured_without_parking_the_build() {
+        // A `Retry-After` delays the build and the wait cannot be interrupted,
+        // so it must be honoured but bounded. The header is small here so the
+        // test runs in real time; the ceiling is pinned by
+        // `retry_wait_caps_the_server_header`.
+        let (addr, hits) = retry_after_server("1").await;
         let url = Url::parse(&format!("http://{addr}/blocked")).unwrap();
         let config = Config {
             proxy: Proxy::No,
@@ -427,15 +427,20 @@ mod tests {
             ),
             other => panic!("the exhausting attempt is returned, got {other:?}"),
         }
-        // The paused clock advances to the *next* pending timer when the
-        // runtime goes idle, so `waited` is not the slept duration: it can
-        // undershoot (nightly measured 27s for a 60s sleep) and can be pushed
-        // past the ceiling by other timers (macOS stable measured 86s). What
-        // must not happen is an hour — the raw header would make this ~3600s —
-        // and the ceiling itself is pinned by `retry_wait_caps_the_server_header`.
+        // The clock is not paused: a paused runtime advances to the next
+        // pending timer whenever it goes idle, which can fire the connect
+        // timeout while the retried request is still in flight and abort it
+        // locally, so the retry would never reach the server. That is what made
+        // this test fail on slower runners. `retry_gap` is ZERO here, so the
+        // wait can only come from the header; the ceiling itself is pinned by
+        // `retry_wait_caps_the_server_header`.
         assert!(
-            waited < Duration::from_secs(600),
-            "one retry must not wait the server's hour, waited {waited:?}"
+            waited >= Duration::from_secs(1),
+            "the retry must honour the server's Retry-After, waited {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_secs(60),
+            "one retry must not turn a synthetic header into a long wait, waited {waited:?}"
         );
     }
 }
