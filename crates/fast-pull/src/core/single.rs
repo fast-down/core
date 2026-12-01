@@ -92,18 +92,6 @@ fn note_unproductive_attempt(
     false
 }
 
-/// Sleep for `delay`, or stop as soon as the pull is cancelled.
-///
-/// Returns `false` when the token fired. A bare `sleep` here would make the
-/// cancellation wait for the whole retry gap, which the server can drive (a
-/// `Retry-After` may name minutes) even though the token is already cancelled.
-async fn sleep_or_cancel(token: &CancellationToken, delay: Duration) -> bool {
-    tokio::select! {
-        () = tokio::time::sleep(delay) => true,
-        () = token.cancelled() => false,
-    }
-}
-
 /// Start a single-threaded sequential download.
 ///
 /// The puller fetches the entire file sequentially, chunk by chunk.
@@ -288,9 +276,7 @@ pub fn download_single<R: Puller, W: Pusher>(
                         retry_gap.unwrap_or(options.retry_gap)
                     }
                 };
-                if !sleep_or_cancel(&pull_token, gap).await {
-                    return;
-                }
+                tokio::time::sleep(gap).await;
                 // Rebuild the puller so the next attempt leaves the failed client and
                 // source IP behind, then restart the download on it. This path exists
                 // for servers without Range support, so there is no cursor to resume
@@ -334,9 +320,7 @@ pub fn download_single<R: Puller, W: Pusher>(
                             // `max_unproductive_attempts == 0` (retry forever) that
                             // loop is bounded only by the stall watchdog, which
                             // every delivered prefix keeps at bay.
-                            if !sleep_or_cancel(&pull_token, options.retry_gap).await {
-                                return;
-                            }
+                            tokio::time::sleep(options.retry_gap).await;
                             puller = puller.clone();
                             continue 'redownload;
                         }
@@ -345,11 +329,7 @@ pub fn download_single<R: Puller, W: Pusher>(
                     Err((e, retry_gap)) => {
                         let is_irrecoverable = e.is_irrecoverable();
                         let _ = tx.send(Event::PullError(ID, e));
-                        if !sleep_or_cancel(&pull_token, retry_gap.unwrap_or(options.retry_gap))
-                            .await
-                        {
-                            return;
-                        }
+                        tokio::time::sleep(retry_gap.unwrap_or(options.retry_gap)).await;
                         if is_irrecoverable {
                             // The error left this stream unusable, so the attempt
                             // is abandoned: drop it and restart on a rebuilt puller
