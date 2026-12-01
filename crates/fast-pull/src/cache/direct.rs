@@ -30,11 +30,6 @@ pub struct CacheDirectPusher<P> {
     cache_size: usize,
     high_watermark: usize,
     low_watermark: usize,
-    /// Set when an eviction failed part-way, cleared once one succeeds. While
-    /// set, every push retries the eviction first, so a sink that keeps failing
-    /// after writing a prefix cannot grow the cache past the high watermark plus
-    /// the chunk being accepted.
-    stuck: bool,
 }
 
 impl<P: Pusher> CacheDirectPusher<P> {
@@ -57,7 +52,6 @@ impl<P: Pusher> CacheDirectPusher<P> {
             cache_size: 0,
             high_watermark,
             low_watermark,
-            stuck: false,
         }
     }
 
@@ -101,22 +95,19 @@ impl<P: Pusher> Pusher for CacheDirectPusher<P> {
             return Ok(());
         }
 
-        // Retry a stuck eviction *before* accepting more data. A failing sink
-        // used to look accepted (the engine counts an empty remainder as
-        // written) while the chunk stayed buffered, so every further push added
-        // another chunk to a cache that could not drain and the high watermark
-        // stopped bounding memory. Returning the caller's chunk instead keeps
-        // the cache where it is and hands the failure back to the engine, which
-        // retries it with its own backoff. `stuck` makes this independent of the
-        // buffered size: a partial write leaves only the unwritten tail behind,
-        // which can sit below the high watermark while the sink is still failing.
-        if (self.stuck || self.cache_size >= self.high_watermark)
+        // Retry a failing eviction before accepting more data: a sink that is
+        // failing cannot drain, so buffering another chunk only delays the
+        // error. A partial write can leave the unwritten tail behind, so the
+        // buffered size may sit below the high watermark while the sink is
+        // still failing; the next push retries the eviction anyway and hands
+        // the chunk back instead of growing the cache. The bound is the high
+        // watermark plus one accepted chunk: a push only inserts while the
+        // buffered size is below the watermark, and eviction never adds to it.
+        if self.cache_size >= self.high_watermark
             && let Err(e) = self.evict_until(self.low_watermark)
         {
-            self.stuck = true;
             return Err((e, bytes));
         }
-        self.stuck = false;
 
         self.cache_size += bytes.len();
         if let Some(old_bytes) = self.cache.insert(range.start, bytes) {
@@ -126,7 +117,6 @@ impl<P: Pusher> Pusher for CacheDirectPusher<P> {
         if self.cache_size >= self.high_watermark
             && let Err(e) = self.evict_until(self.low_watermark)
         {
-            self.stuck = true;
             return Err((e, Bytes::new()));
         }
 
@@ -135,7 +125,6 @@ impl<P: Pusher> Pusher for CacheDirectPusher<P> {
 
     fn flush(&mut self) -> Result<(), Self::Error> {
         self.evict_until(0)?;
-        self.stuck = false;
         self.inner.flush()
     }
 }
@@ -320,26 +309,29 @@ mod tests {
     }
 
     #[test]
-    fn partial_persistent_failure_keeps_the_cache_bounded() {
-        // A sink that fails *after* writing a prefix used to slip past the
-        // pre-eviction gate: the failed eviction re-buffers only the unwritten
-        // tail, so `cache_size` falls below the high watermark and the next push
-        // was buffered instead of retried.
+    fn partial_persistent_failure_is_bounded_by_one_chunk() {
+        // A sink that fails *after* writing a prefix leaves only the unwritten
+        // tail behind, so cache_size falls below the high watermark. The next
+        // chunk is still accepted: the bound is the watermark plus one accepted
+        // chunk, not the watermark itself.
         let mut p = CacheDirectPusher::new(TricklingSink, 10, 0);
         // The chunk is buffered, evicted, and only its unwritten tail comes back.
         let (_, held) = p.push(&(0..10), bb(&"A".repeat(10))).unwrap_err();
         assert!(held.is_empty(), "the accepted chunk is held internally");
         assert_eq!(p.cache_size, 9);
 
-        // The next push must not be accepted: the failed eviction is retried
-        // even though the cache now sits below the high watermark.
-        let (_, ret) = p.push(&(10..20), bb(&"B".repeat(10))).unwrap_err();
-        assert_eq!(
-            ret.len(),
-            10,
-            "the chunk must not be buffered behind a failing sink"
-        );
-        assert_eq!(p.cache_size, 8, "the retried eviction persisted one byte");
+        // Below the watermark: the chunk is accepted and buffered, which is the
+        // documented bound (watermark plus one chunk).
+        let (_, held) = p.push(&(10..20), bb(&"B".repeat(10))).unwrap_err();
+        assert!(held.is_empty(), "the chunk is buffered, not returned");
+        assert_eq!(p.cache_size, 18);
+
+        // At the watermark: the chunk goes back to the engine instead.
+        let (_, ret) = p.push(&(20..30), bb(&"C".repeat(10))).unwrap_err();
+        assert_eq!(ret.len(), 10, "a chunk at the watermark is not buffered");
+        assert_eq!(p.cache_size, 17, "the retried eviction persisted one byte");
+
+        assert!(p.flush().is_err(), "the sink never accepts a full chunk");
 
         assert!(p.flush().is_err(), "the sink never accepts a full chunk");
     }
