@@ -1,6 +1,7 @@
 //! Single-threaded sequential download.
 
-use crate::core::{PUSH_POLL, PanicGuard, ProgressClock, flush_sink, spawn_stall_watch};
+use crate::core::write::{Received, run as run_write};
+use crate::core::{PUSH_POLL, PanicGuard, ProgressClock, spawn_stall_watch};
 use crate::{
     DownloadResult, Event, ProgressEntry, Puller, PullerError, Pusher, multi::TokioExecutor,
 };
@@ -175,62 +176,15 @@ pub fn download_single<R: Puller, W: Pusher>(
         let clock = clock.clone();
         move || {
             let _ = push_thread.set(std::thread::current());
-            loop {
-                // Wake periodically instead of blocking in `recv()` forever:
-                // cancellation must not depend on the pull side dropping its
-                // sender before `recv` can observe the token.
-                if token.is_cancelled() {
-                    return;
-                }
-                let (mut spin, mut data) = match rx_push.recv_timeout(PUSH_POLL) {
-                    Ok(item) => item,
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => break,
-                };
-                loop {
-                    if token.is_cancelled() {
-                        return;
-                    }
-                    let _ = tx.send(Event::Pushing(ID, spin.clone()));
-                    let len_before_push = data.len();
-                    match pusher.push(&spin, data) {
-                        Ok(()) => {
-                            // A completed write is direct evidence that the
-                            // session is moving, and unlike the listener it is
-                            // available from every sink: `set_listener` may be
-                            // the default no-op.
-                            clock.beat();
-                            break;
-                        }
-                        Err((err, bytes)) => {
-                            let _ = tx.send(Event::PushError(ID, spin.clone(), err));
-                            let written = len_before_push.saturating_sub(bytes.len());
-                            data = bytes;
-                            spin.start += written as u64;
-                            // An empty remainder means the sink took the whole
-                            // chunk (a decorator may be holding it for its next
-                            // flush), which the contract counts as written. The
-                            // chunk is done: re-pushing nothing would only report
-                            // a zero-width `Pushing` and call `push` with an empty
-                            // buffer, which a sink is not required to accept.
-                            //
-                            // Beat: the stall watchdog is defined as "no accepted
-                            // chunk and no completed write for the whole window"
-                            // (see `spawn_stall_watch`), not "no successful push".
-                            // This chunk was accepted, so the pipeline is moving.
-                            if data.is_empty() {
-                                clock.beat();
-                                break;
-                            }
-                        }
-                    }
-                    std::thread::park_timeout(options.retry_gap);
-                }
-            }
-            // Every pulled chunk has been handled; only the flush is left.
-            flush_sink(
-                &mut pusher,
+            run_write(
+                pusher,
+                || match rx_push.recv_timeout(PUSH_POLL) {
+                    Ok((spin, data)) => Received::Item((ID, spin, data)),
+                    Err(RecvTimeoutError::Timeout) => Received::Timeout,
+                    Err(RecvTimeoutError::Disconnected) => Received::Closed,
+                },
                 &tx,
+                &clock,
                 &token,
                 &watch_stop,
                 options.retry_gap,
