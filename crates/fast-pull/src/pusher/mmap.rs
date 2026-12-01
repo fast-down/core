@@ -30,13 +30,16 @@ impl MmapFilePusher {
     /// 2. Returns an error if `MmapMut::map_mut` fails.
     pub async fn new(file: &tokio::fs::File, size: u64, sync_all: bool) -> std::io::Result<Self> {
         file.set_len(size).await?;
-        // Map from an independent handle owned by the blocking closure: the
-        // caller's `file` can be dropped if the build future is cancelled while
-        // the mapping task is still queued, and a descriptor passed by value
-        // could then be closed (or reused for an unrelated file) before the
-        // mapping runs.
-        let file = file.try_clone().await?;
-        let std_file = file.into_std().await;
+        // Map from a descriptor the blocking closure owns: the caller's `file`
+        // can be dropped if the build future is cancelled while the mapping task
+        // is still queued, and a descriptor borrowed from it could then be
+        // closed (or reused for an unrelated file) before the mapping runs.
+        // Duplicating only the descriptor keeps that ownership transfer to one
+        // `dup`, instead of routing a whole `File` through the blocking pool
+        // twice (`try_clone().await` + `into_std().await`). The mapping keeps its
+        // own reference to the file object, so the handle is needed only until
+        // `map_mut` returns.
+        let std_file = dup_file(file)?;
         let mmap = tokio::task::spawn_blocking(move || unsafe {
             // SAFETY: the file is owned by this closure and stays open for the
             // call; the returned mapping holds its own reference to the object.
@@ -51,6 +54,34 @@ impl MmapFilePusher {
         })
     }
 }
+
+/// Duplicate `file`'s descriptor into an owned [`std::fs::File`].
+///
+/// `try_clone_to_owned` creates a *new* descriptor with a single owner, so
+/// dropping it can neither close the caller's handle nor race a descriptor
+/// number that was reused after the caller dropped theirs. The borrow keeps the
+/// source valid for the duration of the duplicate.
+fn dup_file(file: &tokio::fs::File) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        Ok(std::fs::File::from(file.as_fd().try_clone_to_owned()?))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle;
+        Ok(std::fs::File::from(file.as_handle().try_clone_to_owned()?))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "a memory-mapped pusher needs a Unix or Windows descriptor",
+        ))
+    }
+}
+
 impl Pusher for MmapFilePusher {
     type Error = std::io::Error;
 
