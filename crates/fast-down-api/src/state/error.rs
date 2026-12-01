@@ -59,7 +59,7 @@ pub enum StateError {
     /// run refuses and keeps the state, so a later retry can resume from it
     /// instead of downloading the file again.
     #[error(
-        "the .part could not be read ({kind:?}), so its recorded progress cannot be \
+        "the .part could not be read ({error}), so its recorded progress cannot be \
          verified: {}",
         path.display()
     )]
@@ -67,7 +67,7 @@ pub enum StateError {
         /// Path of the `.part` that could not be measured.
         path: PathBuf,
         /// Why the metadata call failed.
-        kind: std::io::ErrorKind,
+        error: std::io::Error,
     },
     /// The server does not support ranged requests, so resume is impossible.
     #[error("server does not support resumable (range) requests")]
@@ -220,7 +220,7 @@ mod tests {
         assert!(
             !StateError::PartUnreadable {
                 path: std::path::PathBuf::from("out.part"),
-                kind: std::io::ErrorKind::PermissionDenied,
+                error: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
             }
             .force_safe(),
             "an unmeasurable .part cannot be proven to hold the recorded bytes"

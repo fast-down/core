@@ -539,7 +539,7 @@ async fn classify(
         // Report the truncation (over a possible identity change) so a `Forced`
         // policy, which accepts a same-size identity change, cannot force a
         // resume over the missing bytes.
-        PartState::Short { actual, recorded } => {
+        Ok(PartState::Short { actual, recorded }) => {
             return (
                 old,
                 ResumeOutcome::Mismatch(StateError::Truncated {
@@ -553,10 +553,10 @@ async fn classify(
         // overwrite the `.fd`, discarding progress that is probably still valid
         // after a transient failure; the run keeps the old record instead and
         // lets the start policy decide.
-        PartState::Unreadable { kind } => {
+        Err(error) => {
             return (
                 old,
-                ResumeOutcome::Mismatch(StateError::PartUnreadable { path: tmp, kind }),
+                ResumeOutcome::Mismatch(StateError::PartUnreadable { path: tmp, error }),
             );
         }
         // Nothing to continue: the `.part` is gone, or no progress is recorded
@@ -566,10 +566,10 @@ async fn classify(
         // change or an unanswered probe must not turn "nothing to resume" into a
         // refusal, and a `Forced` resume of a missing `.part` would otherwise
         // reach a sink that never creates the file.
-        PartState::Missing | PartState::Empty => {
+        Ok(PartState::Missing | PartState::Empty) => {
             return (fresh_record(), ResumeOutcome::Fresh);
         }
-        PartState::Ready => {}
+        Ok(PartState::Ready) => {}
     }
 
     // The probe never answered, so whether this server can resume is unknown: it
@@ -987,8 +987,8 @@ mod tests {
         )
         .await;
         match outcome {
-            ResumeOutcome::Mismatch(StateError::PartUnreadable { kind, .. }) => assert_ne!(
-                kind,
+            ResumeOutcome::Mismatch(StateError::PartUnreadable { error, .. }) => assert_ne!(
+                error.kind(),
                 std::io::ErrorKind::NotFound,
                 "`NotFound` alone is `Missing`, not `PartUnreadable`"
             ),

@@ -132,8 +132,8 @@ impl Record {
     /// for any other reason (permissions, a network share that went away, a
     /// transient sharing violation) says nothing about the file: it may still
     /// hold every recorded byte, so reporting `Missing` would replace the pair
-    /// and overwrite the `.fd`'s progress. Those failures are
-    /// [`PartState::Unreadable`] instead, which callers must treat as "cannot be
+    /// and overwrite the `.fd`'s progress. Those failures are returned as the
+    /// underlying [`std::io::Error`], which callers must treat as "cannot be
     /// verified" rather than "nothing to continue".
     ///
     /// [`PartState::Empty`] is "nothing recorded": either the file holds no
@@ -141,29 +141,31 @@ impl Record {
     /// without a recorded range a resume would keep a 0% task alive — so a
     /// non-empty `.part` with an empty record is `Empty` too, and the download
     /// starts clean over it.
-    pub async fn part_state(&self, tmp_path: &Path) -> PartState {
+    ///
+    /// # Errors
+    /// Returns the metadata failure when the path cannot be inspected for a
+    /// reason other than absence.
+    pub async fn part_state(&self, tmp_path: &Path) -> std::io::Result<PartState> {
         let meta = match tokio::fs::metadata(tmp_path).await {
             Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PartState::Missing,
-            Err(e) => {
-                return PartState::Unreadable { kind: e.kind() };
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PartState::Missing),
+            Err(e) => return Err(e),
         };
         // A directory (or another non-regular file) is a definite answer, not a
         // measurement failure: there is no `.part` to continue.
         if !meta.is_file() {
-            return PartState::Missing;
+            return Ok(PartState::Missing);
         }
         let actual = meta.len();
         let recorded = self.recorded_end();
-        if recorded == 0 {
+        Ok(if recorded == 0 {
             // Nothing was persisted, so no byte in the `.part` is accounted for.
             PartState::Empty
         } else if actual < recorded {
             PartState::Short { actual, recorded }
         } else {
             PartState::Ready
-        }
+        })
     }
 
     /// The `.fd` state of a freshly-started download, written before any bytes
@@ -323,18 +325,6 @@ pub enum PartState {
     /// when the file itself holds bytes (a run that stopped before recording
     /// its first range left them behind, unaccounted for).
     Empty,
-    /// The file could not be measured, so whether its progress is safe to
-    /// continue cannot be decided.
-    ///
-    /// Unlike [`PartState::Missing`] this says nothing about the file: it may be
-    /// there with every recorded byte (a permission problem, a network share
-    /// that went away, a transient sharing violation). Replacing the pair on it
-    /// would discard progress that is probably still valid, so nothing is
-    /// cleared until the state can be measured.
-    Unreadable {
-        /// Why the metadata call failed; never [`std::io::ErrorKind::NotFound`].
-        kind: std::io::ErrorKind,
-    },
 }
 
 #[cfg(test)]
@@ -591,14 +581,14 @@ mod tests {
         let mut record = record_with(100, "e");
         record.config.downloaded_chunk = Some(vec![0..50]);
 
-        assert_eq!(record.part_state(&part).await, PartState::Missing);
+        assert_eq!(record.part_state(&part).await.unwrap(), PartState::Missing);
 
         // Zero bytes with zero recorded progress is the leftover of a run that
         // stopped before its first byte, not a resumable pair.
         tokio::fs::write(&part, Vec::new()).await.unwrap();
         record.config.downloaded_chunk = None;
         assert_eq!(
-            record.part_state(&part).await,
+            record.part_state(&part).await.unwrap(),
             PartState::Empty,
             "an empty .part has nothing to continue"
         );
@@ -606,7 +596,7 @@ mod tests {
 
         tokio::fs::write(&part, vec![0u8; 10]).await.unwrap();
         assert_eq!(
-            record.part_state(&part).await,
+            record.part_state(&part).await.unwrap(),
             PartState::Short {
                 actual: 10,
                 recorded: 50
@@ -614,15 +604,15 @@ mod tests {
         );
 
         tokio::fs::write(&part, vec![0u8; 50]).await.unwrap();
-        assert_eq!(record.part_state(&part).await, PartState::Ready);
+        assert_eq!(record.part_state(&part).await.unwrap(), PartState::Ready);
 
         tokio::fs::write(&part, vec![0u8; 80]).await.unwrap();
-        assert_eq!(record.part_state(&part).await, PartState::Ready);
+        assert_eq!(record.part_state(&part).await.unwrap(), PartState::Ready);
 
         tokio::fs::remove_file(&part).await.unwrap();
         tokio::fs::create_dir_all(&part).await.unwrap();
         assert_eq!(
-            record.part_state(&part).await,
+            record.part_state(&part).await.unwrap(),
             PartState::Missing,
             "a directory is not a usable .part"
         );
@@ -632,14 +622,15 @@ mod tests {
         // pair would overwrite the `.fd` with an empty record. A name the OS
         // refuses to look up is a portable way to produce such a failure.
         let unreadable = dir.join("bad\u{0}name.part");
-        match record.part_state(&unreadable).await {
-            PartState::Unreadable { kind } => assert_ne!(
-                kind,
-                std::io::ErrorKind::NotFound,
-                "`NotFound` alone means the file is really gone"
-            ),
-            other => panic!("a failed stat must not be read as {other:?}"),
-        }
+        let error = record
+            .part_state(&unreadable)
+            .await
+            .expect_err("a failed stat must not be read as a state");
+        assert_ne!(
+            error.kind(),
+            std::io::ErrorKind::NotFound,
+            "`NotFound` alone means the file is really gone"
+        );
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

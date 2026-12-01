@@ -541,21 +541,24 @@ fn report_refusal(outcome: ResumeOutcome, fd_path: Option<PathBuf>, final_path: 
 async fn reprobe_part(record: &Record, fd_path: Option<&Path>) -> Option<ResumeOutcome> {
     let fd_path = fd_path?;
     let tmp = crate::utils::part_path(fd_path);
-    match record.part_state(&tmp).await {
+    let part = match record.part_state(&tmp).await {
+        Ok(part) => part,
+        // The file cannot be measured, so its progress cannot be verified.
+        // Reading that as "nothing left to continue" would start over and
+        // overwrite a `.fd` whose progress is probably still valid.
+        Err(error) => {
+            return Some(ResumeOutcome::Mismatch(StateError::PartUnreadable {
+                path: tmp,
+                error,
+            }));
+        }
+    };
+    match part {
         PartState::Ready => None,
         PartState::Short { actual, recorded } => {
             Some(ResumeOutcome::Mismatch(StateError::Truncated {
                 actual_size: actual,
                 recorded_size: recorded,
-            }))
-        }
-        // The file cannot be measured, so its progress cannot be verified.
-        // Reading that as "nothing left to continue" would start over and
-        // overwrite a `.fd` whose progress is probably still valid.
-        PartState::Unreadable { kind } => {
-            Some(ResumeOutcome::Mismatch(StateError::PartUnreadable {
-                path: tmp,
-                kind,
             }))
         }
         // A resumed run has recorded progress, so this is the `.part` removed in
