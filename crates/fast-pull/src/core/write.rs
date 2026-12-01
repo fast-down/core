@@ -21,92 +21,111 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 /// One chunk on its way to the sink.
-pub(crate) type WriteItem = (WorkerId, ProgressEntry, Bytes);
+pub type WriteItem = (WorkerId, ProgressEntry, Bytes);
 
 /// What a non-blocking receive found.
-pub(crate) enum Received {
+pub enum Received {
     /// A chunk to write.
     Item(WriteItem),
-    /// Nothing yet; the driver wakes again after [`PUSH_POLL`] to observe
-    /// cancellation.
+    /// Nothing yet; the driver wakes again after the engine's poll interval to
+    /// observe cancellation.
     Timeout,
     /// Every engine-side sender is gone: the session pulled everything.
     Closed,
 }
 
-/// Write every chunk `recv` yields, then flush the sink.
-///
-/// Returns early on cancellation, leaving the sink unflushed so a cancelled
-/// download cannot be finalised. A session is done when the event channel
-/// disconnects, which the caller observes by draining it.
-pub(crate) fn run<E1, E2, W, F>(
-    mut pusher: W,
-    mut recv: F,
-    tx: &MTx<mpmc::List<Event<E1, E2>>>,
-    clock: &ProgressClock,
-    token: &CancellationToken,
-    watch_stop: &CancellationToken,
-    retry_gap: Duration,
-    stall_timeout: Duration,
-) where
-    W: Pusher<Error = E2>,
-    F: FnMut() -> Received,
+/// Everything a write driver needs besides the sink and its chunks.
+pub struct Ctx<'a, E1, E2>
+where
     E1: Send + Unpin + 'static,
     E2: Send + Unpin + 'static,
 {
-    loop {
-        if token.is_cancelled() {
-            return;
-        }
-        let (id, mut spin, mut data) = match recv() {
-            Received::Item(item) => item,
-            Received::Timeout => continue,
-            Received::Closed => break,
-        };
+    /// The session's event channel.
+    pub tx: &'a MTx<mpmc::List<Event<E1, E2>>>,
+    /// Last-progress clock the stall watchdog reads.
+    pub clock: &'a ProgressClock,
+    /// Session cancellation.
+    pub token: &'a CancellationToken,
+    /// Stall watchdog stop signal, cancelled once the final flush begins.
+    pub watch_stop: &'a CancellationToken,
+    /// Delay before retrying a rejected chunk.
+    pub retry_gap: Duration,
+    /// Give-up window for the final flush.
+    pub stall_timeout: Duration,
+}
+
+impl<E1, E2> Ctx<'_, E1, E2>
+where
+    E1: Send + Unpin + 'static,
+    E2: Send + Unpin + 'static,
+{
+    /// Write every chunk `recv` yields, then flush the sink.
+    ///
+    /// Returns early on cancellation, leaving the sink unflushed so a cancelled
+    /// download cannot be finalised. A session is done when the event channel
+    /// disconnects, which the caller observes by draining it.
+    pub fn run<W, F>(&self, mut pusher: W, mut recv: F)
+    where
+        W: Pusher<Error = E2>,
+        F: FnMut() -> Received,
+    {
         loop {
-            if token.is_cancelled() {
+            if self.token.is_cancelled() {
                 return;
             }
-            let _ = tx.send(Event::Pushing(id, spin.clone()));
-            let len_before_push = data.len();
-            match pusher.push(&spin, data) {
-                Ok(()) => {
-                    // A completed write is direct evidence that the session is
-                    // moving, and unlike the listener it is available from every
-                    // sink: `set_listener` may be the default no-op.
-                    clock.beat();
-                    break;
+            let (id, mut spin, mut data) = match recv() {
+                Received::Item(item) => item,
+                Received::Timeout => continue,
+                Received::Closed => break,
+            };
+            loop {
+                if self.token.is_cancelled() {
+                    return;
                 }
-                Err((err, bytes)) => {
-                    let _ = tx.send(Event::PushError(id, spin.clone(), err));
-                    let written = len_before_push.saturating_sub(bytes.len());
-                    data = bytes;
-                    spin.start += written as u64;
-                    // An empty remainder means the sink took the whole chunk: a
-                    // decorator may be holding it for its next flush, and the
-                    // contract counts that as written. Pushing nothing would only
-                    // report a zero-width range and call `push` with an empty
-                    // buffer, which a sink is not required to accept.
-                    //
-                    // Beat: the stall watchdog counts an accepted chunk or a
-                    // completed write as progress, not a successful push, so this
-                    // chunk moved the pipeline even though nothing was written.
-                    if data.is_empty() {
-                        clock.beat();
+                let _ = self.tx.send(Event::Pushing(id, spin.clone()));
+                let len_before_push = data.len();
+                match pusher.push(&spin, data) {
+                    Ok(()) => {
+                        // A completed write is direct evidence that the session
+                        // is moving, and unlike the listener it is available
+                        // from every sink: `set_listener` may be the default
+                        // no-op.
+                        self.clock.beat();
                         break;
                     }
+                    Err((err, bytes)) => {
+                        let _ = self.tx.send(Event::PushError(id, spin.clone(), err));
+                        let written = len_before_push.saturating_sub(bytes.len());
+                        data = bytes;
+                        spin.start += written as u64;
+                        // An empty remainder means the sink took the whole
+                        // chunk: a decorator may be holding it for its next
+                        // flush, and the contract counts that as written.
+                        // Pushing nothing would only report a zero-width range
+                        // and call `push` with an empty buffer, which a sink is
+                        // not required to accept.
+                        //
+                        // Beat: the stall watchdog counts an accepted chunk or a
+                        // completed write as progress, not a successful push, so
+                        // this chunk moved the pipeline even though nothing was
+                        // written.
+                        if data.is_empty() {
+                            self.clock.beat();
+                            break;
+                        }
+                    }
                 }
+                std::thread::park_timeout(self.retry_gap);
             }
-            std::thread::park_timeout(retry_gap);
         }
+        // Every pulled chunk has been handled; only the flush is left.
+        flush_sink(
+            &mut pusher,
+            self.tx,
+            self.token,
+            self.watch_stop,
+            self.retry_gap,
+            self.stall_timeout,
+        );
     }
-    // Every pulled chunk has been handled; only the flush is left.
-    flush_sink(
-        &mut pusher,
-        tx,
-        token,
-        watch_stop,
-        retry_gap,
-        stall_timeout,
-    );
 }

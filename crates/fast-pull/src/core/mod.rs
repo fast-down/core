@@ -19,10 +19,10 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 mod force_send;
-mod write;
 pub mod mock;
 pub mod multi;
 pub mod single;
+mod write;
 
 /// How often a blocked write driver wakes up to observe cancellation.
 // `core` is glob-re-exported by `lib.rs`, so `pub` here would publish this

@@ -1,6 +1,6 @@
 //! Single-threaded sequential download.
 
-use crate::core::write::{Received, run as run_write};
+use crate::core::write::{self, Received};
 use crate::core::{PUSH_POLL, PanicGuard, ProgressClock, spawn_stall_watch};
 use crate::{
     DownloadResult, Event, ProgressEntry, Puller, PullerError, Pusher, multi::TokioExecutor,
@@ -176,20 +176,19 @@ pub fn download_single<R: Puller, W: Pusher>(
         let clock = clock.clone();
         move || {
             let _ = push_thread.set(std::thread::current());
-            run_write(
-                pusher,
-                || match rx_push.recv_timeout(PUSH_POLL) {
-                    Ok((spin, data)) => Received::Item((ID, spin, data)),
-                    Err(RecvTimeoutError::Timeout) => Received::Timeout,
-                    Err(RecvTimeoutError::Disconnected) => Received::Closed,
-                },
-                &tx,
-                &clock,
-                &token,
-                &watch_stop,
-                options.retry_gap,
-                options.stall_timeout,
-            );
+            write::Ctx {
+                tx: &tx,
+                clock: &clock,
+                token: &token,
+                watch_stop: &watch_stop,
+                retry_gap: options.retry_gap,
+                stall_timeout: options.stall_timeout,
+            }
+            .run(pusher, || match rx_push.recv_timeout(PUSH_POLL) {
+                Ok((spin, data)) => Received::Item((ID, spin, data)),
+                Err(RecvTimeoutError::Timeout) => Received::Timeout,
+                Err(RecvTimeoutError::Disconnected) => Received::Closed,
+            });
         }
     });
 
