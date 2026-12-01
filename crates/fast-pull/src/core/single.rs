@@ -213,6 +213,11 @@ pub fn download_single<R: Puller, W: Pusher>(
                             // chunk is done: re-pushing nothing would only report
                             // a zero-width `Pushing` and call `push` with an empty
                             // buffer, which a sink is not required to accept.
+                            //
+                            // Beat: the stall watchdog is defined as "no accepted
+                            // chunk and no completed write for the whole window"
+                            // (see `spawn_stall_watch`), not "no successful push".
+                            // This chunk was accepted, so the pipeline is moving.
                             if data.is_empty() {
                                 clock.beat();
                                 break;
