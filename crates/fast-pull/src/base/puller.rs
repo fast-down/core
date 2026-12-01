@@ -51,6 +51,15 @@ pub trait Puller: Send + Sync + Clone + 'static {
         &mut self,
         range: Option<&ProgressEntry>,
     ) -> impl Future<Output = PullResult<impl PullStream<Self::Error>, Self::Error>> + Send;
+
+    /// Release a response the implementation prefetched and will not reuse.
+    ///
+    /// [`download_multi`](crate::multi::download_multi) calls this after it has
+    /// looked at the first task: when no task starts at offset 0, the prefetched
+    /// response cannot serve any of them, and leaving it in place would pin its
+    /// unread body and connection for the whole session. The default is a no-op;
+    /// `download_single` never calls it (it always starts at 0).
+    fn discard_prefetched(&mut self) {}
 }
 
 /// Extension trait for pull errors, distinguishing recoverable failures from ones

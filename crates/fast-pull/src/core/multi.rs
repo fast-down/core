@@ -138,7 +138,7 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
 /// simply carry no work.
 #[allow(clippy::too_many_lines)]
 pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
-    puller: R,
+    mut puller: R,
     mut pusher: W,
     options: DownloadOptions<I>,
 ) -> DownloadResult<TokioExecutor<R, W::Error>, R::Error, W::Error> {
@@ -263,6 +263,16 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
     });
 
     let min_chunk_size = Arc::new(AtomicU64::new(options.min_chunk_size.max(1)));
+    // A prefetched response is rooted at 0, so only a task that starts there
+    // can consume it. If the list begins later (a resume with the prefix already
+    // on disk), no worker ever will, and leaving it in the shared slot would pin
+    // its unread body and connection until the session ends. Peek before the
+    // tasks are moved into the queue; the iterator yields ascending gaps, so the
+    // first one decides whether a 0-start task exists.
+    let mut tasks = options.download_chunks.peekable();
+    if tasks.peek().is_none_or(|range| range.start != 0) {
+        puller.discard_prefetched();
+    }
     let rt = tokio::runtime::Handle::current();
     let executor: TokioExecutor<R, W::Error> = TokioExecutor {
         token: token.clone(),
@@ -277,7 +287,7 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
         max_speculative: options.max_speculative,
         rt,
     };
-    let task_queue = TaskQueue::new(options.download_chunks);
+    let task_queue = TaskQueue::new(tasks);
     let _ = task_queue.set_threads(options.concurrent, options.min_chunk_size, Some(&executor));
     spawn_stall_watch(&tx, token.clone(), watch_stop, clock, options.stall_timeout);
 
@@ -2151,6 +2161,78 @@ mod tests {
         assert!(
             result.is_aborted(),
             "a panicking pull must report the session as aborted, not completed"
+        );
+    }
+
+    /// A puller that records whether the engine released its prefetched response.
+    #[derive(Clone)]
+    struct DiscardProbe {
+        inner: MockPuller,
+        discarded: Arc<AtomicBool>,
+    }
+
+    impl crate::Puller for DiscardProbe {
+        type Error = std::convert::Infallible;
+        fn pull(
+            &mut self,
+            range: Option<&ProgressEntry>,
+        ) -> impl std::future::Future<
+            Output = PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
+        > + Send {
+            self.inner.pull(range)
+        }
+        fn discard_prefetched(&mut self) {
+            self.discarded.store(true, Ordering::SeqCst);
+        }
+    }
+
+    async fn run_discard_probe(chunks: &[ProgressEntry], len: usize) -> bool {
+        let data = build_mock_data(len);
+        let discarded = Arc::new(AtomicBool::new(false));
+        let puller = DiscardProbe {
+            inner: MockPuller::new(&data),
+            discarded: discarded.clone(),
+        };
+        let pusher = MemPusher::with_capacity(len);
+        let result = download_multi(
+            puller,
+            pusher,
+            DownloadOptions {
+                concurrent: 2,
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 64,
+                download_chunks: chunks.iter().cloned(),
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout: Duration::from_secs(60),
+                min_chunk_size: 1,
+                max_speculative: 1,
+            },
+        );
+        timeout(Duration::from_secs(5), async {
+            while result.event_chain().recv().await.is_ok() {}
+        })
+        .await
+        .expect("the session must end");
+        discarded.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::single_range_in_vec_init)]
+    async fn a_task_list_starting_later_releases_the_prefetched_response() {
+        // No task starts at 0, so no worker can consume the prefetched
+        // response; the engine must drop it instead of pinning it.
+        assert!(
+            run_discard_probe(&[100..200], 256).await,
+            "a list without a 0-start task must discard the prefetched response"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::single_range_in_vec_init)]
+    async fn a_task_list_starting_at_zero_keeps_the_prefetched_response() {
+        assert!(
+            !run_discard_probe(&[0..200], 256).await,
+            "a 0-start task may consume the prefetched response; it must be kept"
         );
     }
 }

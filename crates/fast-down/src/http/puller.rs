@@ -128,14 +128,13 @@ impl<Client: HttpClient> Puller for HttpPuller<Client> {
         // `start > 0` cannot be served from a response rooted at 0, so it issues
         // its own ranged request.
         //
-        // The slot is emptied either way. Leaving an unusable response there
-        // would pin its unread body — and the connection it holds — until the
-        // session ends: the slot is shared by every clone of this puller and
-        // nothing empties it again. Dropping it costs a connection; keeping it
-        // costs one for hours.
-        let prefetched = self.resp.as_ref().and_then(|m| m.lock().take());
+        // The slot is left untouched for a slice that cannot use it: another
+        // worker may still ask for the range rooted at 0, and only that request
+        // can consume the response. `download_multi` calls `discard_prefetched`
+        // before it starts the workers when no task begins at 0, so an unusable
+        // response is not pinned for the whole session.
         let reused = if range.is_none_or(|r| r.start == 0) {
-            prefetched
+            self.resp.as_ref().and_then(|m| m.lock().take())
         } else {
             None
         };
@@ -340,6 +339,14 @@ impl<Client: HttpClient> Puller for HttpPuller<Client> {
                 }
             }
         }))
+    }
+
+    fn discard_prefetched(&mut self) {
+        if let Some(resp) = &self.resp {
+            // Dropping the value releases the unread body and the connection it
+            // holds; every clone shares this slot, so one call clears it for all.
+            let _ = resp.lock().take();
+        }
     }
 }
 
@@ -782,12 +789,12 @@ mod tests {
         );
     }
 
-    /// A prefetched response can only serve a pull rooted at 0. A resume range
-    /// must still empty the slot: otherwise the unread body and its connection
-    /// stay pinned for the whole session, because every clone of the puller
-    /// shares the slot and nothing else empties it.
+    /// A prefetched response can only serve a pull rooted at 0. A mid-file pull
+    /// leaves it in the slot: another worker may still ask for the range rooted
+    /// at 0. `download_multi` discards it up front when no task starts at 0, so
+    /// the unused response does not stay pinned for the session.
     #[tokio::test]
-    async fn a_mid_file_pull_empties_the_prefetched_response_slot() {
+    async fn a_mid_file_pull_keeps_the_prefetched_response_for_a_zero_range() {
         let slot = Arc::new(parking_lot::Mutex::new(Some(EndingResponse::new(
             100,
             Some("bytes 0-99/100"),
@@ -800,12 +807,19 @@ mod tests {
             FileId::new(None, None),
         );
         let range = 5000..5100;
-        let _stream = Puller::pull(&mut puller, Some(&range))
+        let stream = Puller::pull(&mut puller, Some(&range))
             .await
             .expect("a mid-file range issues its own request");
+        drop(stream);
+        assert!(
+            slot.lock().is_some(),
+            "a mid-file range cannot use the response, but a later 0-start task can"
+        );
+
+        puller.discard_prefetched();
         assert!(
             slot.lock().is_none(),
-            "the prefetched response cannot serve this range and must be dropped, not pinned"
+            "discard_prefetched must release the unused response"
         );
     }
 
