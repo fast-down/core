@@ -398,9 +398,9 @@ impl PartialConfig {
     /// it normalized and de-duplicated.
     ///
     /// A hand-built `downloaded_chunk` must already be canonical: sorted by
-    /// `start`, ordered, with no touching neighbours. [`Record::load`] and
-    /// [`Record::set_progress`] normalize a stored list; this method does not
-    /// repair one.
+    /// `start`, ordered, with no touching neighbours. [`Record::load`](crate::Record::load)
+    /// and [`Record::set_progress`](crate::Record::set_progress) normalize a
+    /// stored list; this method does not repair one.
     ///
     /// This only edits the value it is called on: [`State::build`](crate::State)
     /// strips caller-supplied progress, so it cannot seed a download. Progress is
