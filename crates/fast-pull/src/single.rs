@@ -1,10 +1,20 @@
-//! Single-threaded sequential download.
+//! Top-level download orchestration: session handle plus single- and
+//! multi-threaded entry points.
+//!
+//! [`download_single`] runs a sequential pull, while
+//! [`download_multi`](crate::multi::download_multi) splits the work across
+//! concurrent workers with work-stealing. Both return a [`DownloadResult`], a
+//! cheaply cloneable handle that keeps the session alive until the last clone is
+//! dropped (or [`DownloadResult::abort`] is called).
+//!
+//! This module is the single-threaded, sequential entry point: one pull task
+//! feeds the write driver in order.
 
-use crate::core::clock::ProgressClock;
-use crate::core::engine;
-use crate::core::panic::PanicGuard;
-use crate::core::watch::spawn_stall_watch;
-use crate::core::write::{self, PUSH_POLL, Received};
+use crate::engine;
+use crate::engine::write::{self, PUSH_POLL, Received};
+use crate::session::clock::ProgressClock;
+use crate::session::panic::PanicGuard;
+use crate::session::watch::spawn_stall_watch;
 use crate::{DownloadResult, Event, ProgressEntry, Puller, Pusher, multi::TokioExecutor};
 use bytes::Bytes;
 use core::time::Duration;

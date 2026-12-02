@@ -14,8 +14,10 @@
 //! impossible. Each mode's `attempt` owns its stream for exactly one request
 //! and reports what to do next only after that borrow has ended.
 
-use crate::core::clock::ProgressClock;
+pub mod write;
+
 use crate::multi::TokioHandle;
+use crate::session::clock::ProgressClock;
 use crate::{Event, ProgressEntry, PullStream, Puller, PullerError, WorkerId};
 use bytes::Bytes;
 use core::time::Duration;

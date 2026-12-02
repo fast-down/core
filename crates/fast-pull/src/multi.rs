@@ -1,10 +1,10 @@
 //! Multi-threaded concurrent download with work-stealing.
 
-use crate::core::clock::ProgressClock;
-use crate::core::engine;
-use crate::core::panic::PanicGuard;
-use crate::core::watch::spawn_stall_watch;
-use crate::core::write::{self, PUSH_POLL, Received};
+use crate::engine;
+use crate::engine::write::{self, PUSH_POLL, Received};
+use crate::session::clock::ProgressClock;
+use crate::session::panic::PanicGuard;
+use crate::session::watch::spawn_stall_watch;
 use crate::{DownloadResult, Event, ProgressEntry, Puller, Pusher, WorkerId};
 use bytes::Bytes;
 use core::{
@@ -272,7 +272,7 @@ impl Handle for TokioHandle {
 /// The executor outlives the workers — [`DownloadResult::set_threads`] uses it
 /// to grow the pool mid-session — so it must not own anything that keeps a
 /// finished session alive. It therefore reaches the session's channels through
-/// a [`WeakTx`](crossfire::WeakTx): once every worker is gone the upgrade fails
+/// a [`WeakTx`]: once every worker is gone the upgrade fails
 /// and no further worker can be spawned.
 pub struct TokioExecutor<R, WE>
 where

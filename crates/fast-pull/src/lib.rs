@@ -2,12 +2,16 @@
 
 mod base;
 mod cache;
-mod core;
+mod engine;
 pub mod mock;
+pub mod multi;
 mod pusher;
+mod session;
+pub mod single;
 #[cfg(test)]
 mod testkit;
+mod util;
 pub use base::*;
 pub use cache::*;
-pub use core::*;
 pub use pusher::*;
+pub use session::DownloadResult;

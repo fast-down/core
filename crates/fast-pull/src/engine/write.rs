@@ -13,7 +13,7 @@
 //! may be holding it until its next flush), which the contract counts as
 //! written.
 
-use crate::core::clock::ProgressClock;
+use crate::session::clock::ProgressClock;
 use crate::{Event, ProgressEntry, Pusher, WorkerId};
 use bytes::Bytes;
 use crossfire::{MTx, mpmc};

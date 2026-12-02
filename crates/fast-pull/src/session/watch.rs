@@ -1,7 +1,7 @@
 //! The session's stall watchdog.
 
 use crate::Event;
-use crate::core::clock::ProgressClock;
+use crate::session::clock::ProgressClock;
 use crossfire::mpmc;
 use std::sync::Arc;
 use std::time::Duration;

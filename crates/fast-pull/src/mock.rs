@@ -1,4 +1,4 @@
-//! A deterministic in-memory [`Puller`](crate::Puller) for tests, plus a helper
+//! A deterministic in-memory [`Puller`] for tests, plus a helper
 //! to build mock payloads.
 
 use crate::{ProgressEntry, PullResult, PullStream, Puller};

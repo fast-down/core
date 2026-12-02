@@ -1,7 +1,7 @@
 //! The cheaply cloneable session handle and the shared state it points at.
 
 use crate::Event;
-use crate::core::force_send::ForceSend;
+use crate::util::ForceSend;
 use crossfire::{MAsyncRx, mpmc};
 use fast_steal::{Executor, TaskQueue};
 use std::fmt;
