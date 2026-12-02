@@ -182,17 +182,25 @@ struct TaskInner {
     alive: Arc<AtomicBool>,
 }
 
-/// Error returned when a task range invariant is violated (`start > end`), or
-/// when [`safe_add_start`](Task::safe_add_start) cannot make forward progress.
+/// What one call to [`Task::safe_add_start`] got out of the range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Claim {
+    /// Claimed this slice; work may still remain after it.
+    Span(Range<u64>),
+    /// Claimed this slice, which consumed the rest of the range.
+    Last(Range<u64>),
+    /// Nothing was claimable: the cursor is already at the end, or `start`
+    /// ran ahead of it.
+    Exhausted,
+}
+
+/// Error returned when a task range invariant is violated (`start > end`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RangeError;
 
 impl fmt::Display for RangeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "range error: start > end, no forward progress, or a start ahead of the cursor"
-        )
+        f.write_str("range error: start > end")
     }
 }
 
@@ -266,20 +274,26 @@ impl Task {
         (self.inner.state.load(Ordering::Acquire) >> 64) as u64
     }
     /// Atomically advances `start` to `min(start + bias, end)`, but only if that
-    /// makes forward progress; then returns the slice that was claimed.
+    /// makes forward progress; then reports the slice that was claimed.
     ///
-    /// `start` must be a cursor value the caller actually observed via
-    /// [`get`](Task::get); a `start` that runs *ahead*
-    /// of the task's real cursor is rejected, because honouring it would skip
-    /// work no worker ever executed. A *stale* `start` is still accepted, but the
-    /// returned span then begins at the real cursor and is shorter than `bias` —
-    /// always consume the returned span, never assume `start..start + bias`.
+    /// Returns [`Claim::Last`] when the claimed slice consumed the rest of the
+    /// range and [`Claim::Span`] when work still remains after it. Whether the
+    /// end was reached is decided inside the compare-and-swap that produced the
+    /// slice, so it describes the end *as of that claim* without a second load
+    /// that another worker could have overtaken. Later splits only shrink `end`
+    /// to a value not below `span.end`, so a `Last` claim stays the last one.
     ///
-    /// # Errors
-    /// Returns [`RangeError`] when `start + bias` would not exceed the current
-    /// `start` (no progress, a non-positive bias), or when
-    /// `start` runs ahead of the task's cursor.
-    pub fn safe_add_start(&self, start: u64, bias: u64) -> Result<Range<u64>, RangeError> {
+    /// Returns [`Claim::Exhausted`] when there is nothing to claim. `start` must
+    /// be a cursor value the caller actually observed via [`get`](Task::get); a
+    /// `start` that runs *ahead* of the task's real cursor is refused because
+    /// honouring it would skip work no worker ever executed, and a `start` that
+    /// would not move the cursor (no progress, a zero bias) is refused for the
+    /// same reason — neither is an error, the caller simply has nothing to do.
+    /// A *stale* `start` is still accepted, but the returned span then begins at
+    /// the real cursor and is shorter than `bias` — always consume the reported
+    /// span, never assume `start..start + bias`.
+    #[must_use]
+    pub fn safe_add_start(&self, start: u64, bias: u64) -> Claim {
         let new_start = start.saturating_add(bias);
         let mut old_state = self.inner.state.load(Ordering::Acquire);
         loop {
@@ -287,13 +301,14 @@ impl Task {
             if start > range.start {
                 // The caller's cursor runs ahead of reality: accepting it would
                 // jump over `range.start..start`, silently discarding work.
-                break Err(RangeError);
+                break Claim::Exhausted;
             }
             let new_start = new_start.min(range.end);
             if new_start <= range.start {
-                break Err(RangeError);
+                break Claim::Exhausted;
             }
             let span = range.start..new_start;
+            let last = new_start == range.end;
             range.start = new_start;
             let new_state = Self::pack(range);
             match self.inner.state.compare_exchange_weak(
@@ -302,7 +317,8 @@ impl Task {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => break Ok(span),
+                Ok(_) if last => break Claim::Last(span),
+                Ok(_) => break Claim::Span(span),
                 Err(x) => old_state = x,
             }
         }
@@ -499,16 +515,16 @@ mod tests {
     fn test_safe_add_start_no_progress() {
         let task = Task::new(10..20);
         // bias 0 -> start does not advance
-        assert_eq!(task.safe_add_start(10, 0), Err(RangeError));
+        assert_eq!(task.safe_add_start(10, 0), Claim::Exhausted);
         // bias would not exceed current start
-        assert_eq!(task.safe_add_start(8, 2), Err(RangeError));
+        assert_eq!(task.safe_add_start(8, 2), Claim::Exhausted);
     }
 
     #[test]
     fn test_safe_add_start_claims_span() {
         let task = Task::new(10..20);
-        let span = task.safe_add_start(10, 5).unwrap();
-        assert_eq!(span, 10..15);
+        let claim = task.safe_add_start(10, 5);
+        assert_eq!(claim, Claim::Span(10..15));
         assert_eq!(task.start(), 15);
         assert_eq!(task.remain(), 5);
     }
@@ -516,8 +532,8 @@ mod tests {
     #[test]
     fn test_safe_add_start_capped_at_end() {
         let task = Task::new(10..12);
-        let span = task.safe_add_start(10, 100).unwrap();
-        assert_eq!(span, 10..12);
+        let claim = task.safe_add_start(10, 100);
+        assert_eq!(claim, Claim::Last(10..12));
         assert_eq!(task.remain(), 0);
     }
 
@@ -629,8 +645,9 @@ mod tests {
                     if s >= 2_000 {
                         break;
                     }
-                    if t.safe_add_start(s, 1).is_err() {
-                        // Lost the CAS race; loop and retry (exercises the err path).
+                    if matches!(t.safe_add_start(s, 1), Claim::Exhausted) {
+                        // Lost the race or the range is done; loop and retry
+                        // (exercises the exhausted path).
                     }
                 }
             }));
@@ -696,14 +713,8 @@ mod tests {
     fn range_error_display_and_error_impl() {
         use std::{error::Error, format, string::ToString};
         let e = RangeError;
-        assert_eq!(
-            e.to_string(),
-            "range error: start > end, no forward progress, or a start ahead of the cursor"
-        );
-        assert_eq!(
-            format!("{e}"),
-            "range error: start > end, no forward progress, or a start ahead of the cursor"
-        );
+        assert_eq!(e.to_string(), "range error: start > end");
+        assert_eq!(format!("{e}"), "range error: start > end");
         let as_dyn: &dyn Error = &e;
         assert!(as_dyn.source().is_none());
     }
@@ -757,15 +768,15 @@ mod tests {
     #[test]
     fn safe_add_start_saturates_on_u64_overflow() {
         let task = Task::new(0..u64::MAX);
-        let span = task.safe_add_start(0, u64::MAX).unwrap();
-        assert_eq!(span, 0..u64::MAX);
+        let claim = task.safe_add_start(0, u64::MAX);
+        assert_eq!(claim, Claim::Last(0..u64::MAX));
         assert_eq!(task.get(), u64::MAX..u64::MAX);
         assert_eq!(task.remain(), 0);
 
         // Saturation at a non-zero cursor still clamps at `end`, never beyond.
         let task = Task::new((u64::MAX - 5)..u64::MAX);
-        let span = task.safe_add_start(u64::MAX - 5, u64::MAX).unwrap();
-        assert_eq!(span, (u64::MAX - 5)..u64::MAX);
+        let claim = task.safe_add_start(u64::MAX - 5, u64::MAX);
+        assert_eq!(claim, Claim::Last((u64::MAX - 5)..u64::MAX));
         assert_eq!(task.remain(), 0);
     }
 
@@ -775,17 +786,17 @@ mod tests {
     fn safe_add_start_rejects_caller_start_ahead_of_cursor() {
         let task = Task::new(0..100);
         // Caller asks to advance 1 step "from 50", but the cursor is at 0.
-        assert_eq!(task.safe_add_start(50, 1), Err(RangeError));
+        assert_eq!(task.safe_add_start(50, 1), Claim::Exhausted);
         assert_eq!(task.get(), 0..100, "a rejected call must not mutate state");
         // Even a start beyond `end` is refused rather than clamped by `min`.
-        assert_eq!(task.safe_add_start(500, 1), Err(RangeError));
+        assert_eq!(task.safe_add_start(500, 1), Claim::Exhausted);
         assert_eq!(task.get(), 0..100);
         // One step ahead is still ahead.
-        task.safe_add_start(0, 10).unwrap(); // cursor -> 10
-        assert_eq!(task.safe_add_start(11, 1), Err(RangeError));
+        assert_eq!(task.safe_add_start(0, 10), Claim::Span(0..10)); // cursor -> 10
+        assert_eq!(task.safe_add_start(11, 1), Claim::Exhausted);
         assert_eq!(task.get(), 10..100);
         // ...while the exact cursor keeps working.
-        assert_eq!(task.safe_add_start(10, 1), Ok(10..11));
+        assert_eq!(task.safe_add_start(10, 1), Claim::Span(10..11));
     }
 
     /// The mirror case, which *is* the intended usage: a caller whose `start`
@@ -796,11 +807,11 @@ mod tests {
     #[test]
     fn safe_add_start_span_shrinks_when_caller_start_is_stale() {
         let task = Task::new(0..100);
-        task.safe_add_start(0, 5).unwrap(); // cursor -> 5
-        let span = task.safe_add_start(3, 5).unwrap(); // stale 3, target 8
+        assert_eq!(task.safe_add_start(0, 5), Claim::Span(0..5)); // cursor -> 5
+        let claim = task.safe_add_start(3, 5); // stale 3, target 8
         assert_eq!(
-            span,
-            5..8,
+            claim,
+            Claim::Span(5..8),
             "span must start at the real cursor, not the stale one"
         );
         assert_eq!(task.start(), 8);

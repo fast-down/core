@@ -5,11 +5,13 @@
 //! `fast-steal` provides a `no_std`-compatible building block for work-stealing
 //! schedulers.
 //!
-//! The crate is built around three public types:
+//! The crate is built around these public types:
 //! - [`Task`] / [`ArmedTask`] — a cancellable unit of work tracking a
 //!   `start..end` range, advanced without locks on targets with native 128-bit
 //!   atomics. A worker owns the `ArmedTask` handed to it by [`Executor::execute`];
-//!   every other reference is a [`Task`] handle to the same unit.
+//!   every other reference is a [`Task`] handle to the same unit. Each call to
+//!   `safe_add_start` reports a [`Claim`]: the slice it took, whether that slice
+//!   consumed the rest of the range, or that nothing was left to claim.
 //! - [`TaskQueue`] — a concurrent queue that hands out work and steals sub-ranges
 //!   from busy workers.
 //! - [`Executor`] / [`Handle`] — traits you implement to plug the queue into any
@@ -30,5 +32,5 @@ mod task;
 mod task_queue;
 
 pub use executor::{Executor, Handle};
-pub use task::{ArmedTask, RangeError, Task};
+pub use task::{ArmedTask, Claim, RangeError, Task};
 pub use task_queue::{StealOutcome, TaskQueue};

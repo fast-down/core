@@ -130,7 +130,7 @@ mod tests {
     //! implementors of [`Executor`] / [`Handle`], which the trait signatures
     //! alone cannot express.
     extern crate std;
-    use crate::{ArmedTask, Executor, Handle, StealOutcome, Task, TaskQueue};
+    use crate::{ArmedTask, Claim, Executor, Handle, StealOutcome, Task, TaskQueue};
     use core::cell::{Cell, RefCell};
     use std::vec::Vec;
 
@@ -179,8 +179,11 @@ mod tests {
                 .expect("worker still holds its task");
             let range = task.get();
             assert!(range.start < range.end, "worker {id} had no work to drain");
-            task.safe_add_start(range.start, range.end - range.start)
-                .expect("range invariant holds");
+            assert_eq!(
+                task.safe_add_start(range.start, range.end - range.start),
+                Claim::Last(range),
+                "draining claims the whole range"
+            );
             task
         }
     }

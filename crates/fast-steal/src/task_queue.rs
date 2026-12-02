@@ -180,8 +180,8 @@ impl<H: Handle> TaskQueue<H> {
     /// [`ArmedTask::handle`](crate::ArmedTask::handle)) is accepted but wrong:
     /// the next [`steal`](TaskQueue::steal) or growth `take`s the cursor's whole
     /// remainder for another worker, emptying it underneath its live owner,
-    /// whose next [`safe_add_start`](Task::safe_add_start) then fails with
-    /// [`RangeError`](crate::RangeError).
+    /// whose next [`safe_add_start`](Task::safe_add_start) then reports
+    /// [`Claim::Exhausted`](crate::Claim::Exhausted).
     #[must_use]
     pub fn add(&self, task: Task) -> bool {
         let mut guard = self.inner.lock();
@@ -510,7 +510,7 @@ impl<H: Handle> TaskQueue<H> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     extern crate std;
-    use crate::{ArmedTask, Executor, Handle, StealOutcome, Task, TaskQueue};
+    use crate::{ArmedTask, Claim, Executor, Handle, StealOutcome, Task, TaskQueue};
     use std::{
         collections::{HashMap, HashSet},
         sync::{
@@ -574,7 +574,7 @@ mod tests {
                     let res = fib_fast(i);
                     // Another (speculative) worker may have claimed `i` first; its
                     // claim wins and this duplicate result is simply dropped.
-                    if task.safe_add_start(i, 1).is_ok() {
+                    if !matches!(task.safe_add_start(i, 1), Claim::Exhausted) {
                         tx.send((i, res)).unwrap();
                     }
                 }
@@ -729,7 +729,7 @@ mod tests {
                         tokio::task::yield_now().await;
                         let i = task.start();
                         let res = i;
-                        if task.safe_add_start(i, 1).is_err() {
+                        if matches!(task.safe_add_start(i, 1), Claim::Exhausted) {
                             continue;
                         }
                         tx.send((id, i, res)).unwrap();
@@ -1132,8 +1132,11 @@ mod tests {
             let task = self.take_value_of(id);
             let range = task.get();
             assert!(range.start < range.end, "worker {id} had no work to drain");
-            task.safe_add_start(range.start, range.end - range.start)
-                .expect("range invariant holds");
+            assert_eq!(
+                task.safe_add_start(range.start, range.end - range.start),
+                Claim::Last(range.clone()),
+                "draining claims the whole range"
+            );
             assert_eq!(task.get(), range.end..range.end, "worker {id} not drained");
             task
         }
@@ -2143,7 +2146,11 @@ mod tests {
 
         // Worker 1 has claimed 100..103 and has not published it yet.
         let t1 = ex.take_value_of(1);
-        assert_eq!(t1.safe_add_start(100, 3).unwrap(), 100..103);
+        assert_eq!(
+            t1.safe_add_start(100, 3),
+            Claim::Span(100..103),
+            "the claim stops short of the range's end"
+        );
         assert_eq!(t1.get(), 103..120);
 
         // Shrinking to one worker requests the abort of worker 1 and reclaims

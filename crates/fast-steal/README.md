@@ -27,7 +27,7 @@ Exactly one lock backend must be enabled; with both, `std` wins.
 
 ```rust,no_run
 extern crate std;
-use fast_steal::{ArmedTask, Executor, Handle, StealOutcome, TaskQueue};
+use fast_steal::{ArmedTask, Claim, Executor, Handle, StealOutcome, TaskQueue};
 use std::{
     collections::HashMap,
     sync::atomic::{AtomicUsize, Ordering},
@@ -100,10 +100,11 @@ impl Executor for TokioExecutor {
                 }
                 let i = current.start;
                 let res = fib(i);
-                // `safe_add_start` is what makes speculative sharing safe:
-                // if another worker already claimed `i`, this fails and we
-                // simply drop our (duplicate) result instead of sending it.
-                if task.safe_add_start(i, 1).is_ok() {
+                // `safe_add_start` is what makes speculative sharing safe: if
+                // another worker already claimed `i`, it reports `Exhausted`
+                // and we simply drop our (duplicate) result instead of
+                // sending it.
+                if !matches!(task.safe_add_start(i, 1), Claim::Exhausted) {
                     println!("task: {i} = {res}");
                     tx.send((i, res)).unwrap();
                 } else {
