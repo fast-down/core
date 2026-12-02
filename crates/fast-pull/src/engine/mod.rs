@@ -24,7 +24,7 @@ use crate::{Event, ProgressEntry, PullStream, Puller, PullerError, WorkerId};
 use bytes::Bytes;
 use core::time::Duration;
 use crossfire::{AsyncTx, MAsyncTx, MTx, mpmc, mpsc, spsc};
-use fast_steal::{ArmedTask, StealOutcome, TaskQueue};
+use fast_steal::{ArmedTask, Claim, StealOutcome, TaskQueue};
 use futures::TryStreamExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -573,11 +573,15 @@ where
                     continue;
                 }
                 let len = chunk.len() as u64;
-                let Ok(span) = ctx.task.safe_add_start(start, len) else {
-                    start += len;
-                    continue;
+                let (span, last) = match ctx.task.safe_add_start(start, len) {
+                    Claim::Span(span) => (span, false),
+                    Claim::Last(span) => (span, true),
+                    Claim::Exhausted => {
+                        start += len;
+                        continue;
+                    }
                 };
-                if span.end >= ctx.task.get().end {
+                if last {
                     ctx.task_queue.cancel_task(ctx.task, &ctx.id);
                 }
                 #[allow(clippy::cast_possible_truncation)]
@@ -587,9 +591,10 @@ where
                 let _ = ctx.tx.send(Event::PullProgress(ctx.id, span.clone()));
                 ctx.clock.beat();
                 let _ = ctx.tx_push.send((ctx.id, span, chunk)).await;
-                if start >= ctx.task.get().end {
-                    // The range is complete: re-read the cursor at the top of
-                    // the worker loop so a steal is picked up.
+                if last {
+                    // The claim consumed the range's end, so the range is
+                    // complete: re-read the cursor at the top of the worker loop
+                    // so a steal is picked up.
                     return StreamExit::Claim { rebuild: false };
                 }
             }
