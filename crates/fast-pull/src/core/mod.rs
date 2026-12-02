@@ -8,6 +8,7 @@
 //! dropped (or [`DownloadResult::abort`] is called).
 
 mod clock;
+mod engine;
 mod force_send;
 mod panic;
 mod result;

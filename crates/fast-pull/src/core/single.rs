@@ -1,16 +1,14 @@
 //! Single-threaded sequential download.
 
 use crate::core::clock::ProgressClock;
+use crate::core::engine;
 use crate::core::panic::PanicGuard;
 use crate::core::watch::spawn_stall_watch;
 use crate::core::write::{self, PUSH_POLL, Received};
-use crate::{
-    DownloadResult, Event, ProgressEntry, Puller, PullerError, Pusher, multi::TokioExecutor,
-};
+use crate::{DownloadResult, Event, ProgressEntry, Puller, Pusher, multi::TokioExecutor};
 use bytes::Bytes;
 use core::time::Duration;
 use crossfire::{RecvTimeoutError, mpmc, spsc};
-use futures::TryStreamExt;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -67,50 +65,6 @@ pub struct DownloadOptions {
     pub max_unproductive_attempts: u32,
 }
 
-/// Consecutive restarts that failed to get further than the best attempt.
-///
-/// An attempt is productive only when it reaches past the furthest byte any
-/// earlier attempt reached; everything else counts against `max`, whichever way
-/// the attempt ended: a failed `pull` request, an irrecoverable stream error, or
-/// a stream that ended early after a previous attempt had written further.
-struct Attempts {
-    furthest: u64,
-    unproductive: u32,
-    max: u32,
-}
-
-impl Attempts {
-    const fn new(max: u32) -> Self {
-        Self {
-            furthest: 0,
-            unproductive: 0,
-            max,
-        }
-    }
-
-    /// The furthest byte any attempt has reached.
-    const fn furthest(&self) -> u64 {
-        self.furthest
-    }
-
-    /// Record a finished attempt and report whether the session must give up.
-    ///
-    /// Cancels `token` when the bound is hit, so the caller only has to return.
-    fn note(&mut self, downloaded: u64, token: &CancellationToken) -> bool {
-        if downloaded > self.furthest {
-            self.furthest = downloaded;
-            self.unproductive = 0;
-            return false;
-        }
-        self.unproductive = self.unproductive.saturating_add(1);
-        if self.max != 0 && self.unproductive >= self.max {
-            token.cancel();
-            return true;
-        }
-        false
-    }
-}
-
 /// Start a single-threaded sequential download.
 ///
 /// The puller fetches the entire file sequentially, chunk by chunk.
@@ -119,8 +73,8 @@ impl Attempts {
 /// # Completion
 ///
 /// The end of the pull stream — `Ok(None)` from `try_next` — normally ends the
-/// download: the pull task breaks out of its redownload loop and the push driver
-/// flushes whatever it was given, so an empty source is a completed download.
+/// download: the pull task stops claiming and the push driver flushes whatever
+/// it was given, so an empty source is a completed download.
 /// The one exception is a stream that ends *before* the furthest byte an earlier
 /// attempt reached: the sink then still holds stale bytes past the end, which the
 /// new attempt did not overwrite. Reporting success would rename a corrupt file,
@@ -158,7 +112,7 @@ impl Attempts {
 /// driver runs on `spawn_blocking`. All of those panic outside a runtime.
 #[allow(clippy::too_many_lines)]
 pub fn download_single<R: Puller, W: Pusher>(
-    mut puller: R,
+    puller: R,
     mut pusher: W,
     options: DownloadOptions,
 ) -> DownloadResult<TokioExecutor<R, W::Error>, R::Error, W::Error> {
@@ -218,105 +172,22 @@ pub fn download_single<R: Puller, W: Pusher>(
         // An attempt that fails irrecoverably restarts from byte 0, so a puller
         // that always delivers the same prefix and then fails would repeat
         // forever: every delivered chunk beats the stall watchdog, which
-        // therefore never fires. Count the attempts that fail to get further
-        // than the best one so far and end the session once they pile up.
-        // `max_unproductive_attempts` of `0` keeps the old retry-forever
-        // behaviour and leaves the stall watchdog as the only bound.
-        let mut attempts = Attempts::new(options.max_unproductive_attempts);
-        'redownload: loop {
-            let _ = tx.send(Event::Pulling(ID));
-            let mut downloaded: u64 = 0;
-            let mut stream = 'attempt: {
-                // The `select!`-free equivalent of the concurrent worker: the pull
-                // result may borrow `puller` through the stream it returns, so it is
-                // consumed in its own scope and the rebinding below still compiles.
-                let gap = match puller.pull(None).await {
-                    Ok(t) => break 'attempt t,
-                    Err((e, retry_gap)) => {
-                        let _ = tx.send(Event::PullError(ID, e));
-                        // A request that never produced a stream is a restart
-                        // that made no progress; without counting it here a
-                        // puller that always fails would only be stopped by the
-                        // stall watchdog (and never with `stall_timeout` off).
-                        if attempts.note(downloaded, &pull_token) {
-                            return;
-                        }
-                        retry_gap.unwrap_or(options.retry_gap)
-                    }
-                };
-                tokio::time::sleep(gap).await;
-                // Rebuild the puller so the next attempt leaves the failed client and
-                // source IP behind, then restart the download on it. This path exists
-                // for servers without Range support, so there is no cursor to resume
-                // from: every attempt starts at byte 0.
-                puller = puller.clone();
-                continue 'redownload;
-            };
-            loop {
-                match stream.try_next().await {
-                    Ok(Some(chunk)) => {
-                        if chunk.is_empty() {
-                            continue;
-                        }
-                        let len = chunk.len() as u64;
-                        let span = downloaded..(downloaded + len);
-                        let _ = tx.send(Event::PullProgress(ID, span.clone()));
-                        pull_clock.beat();
-                        let _ = tx_push.send((span, chunk)).await;
-                        downloaded += len;
-                    }
-                    Ok(None) => {
-                        // The stream ended, but an earlier attempt got further:
-                        // the sink still holds bytes past `downloaded` that this
-                        // attempt never overwrote, so they may not match the
-                        // source any more. Treat it as a restart without progress
-                        // instead of reporting a corrupt file as complete.
-                        if downloaded < attempts.furthest() {
-                            if attempts.note(downloaded, &pull_token) {
-                                return;
-                            }
-                            drop(stream);
-                            // Pace the restart like the error paths: a source that
-                            // keeps ending its stream early would otherwise be
-                            // re-requested at round-trip speed, and with
-                            // `max_unproductive_attempts == 0` (retry forever) that
-                            // loop is bounded only by the stall watchdog, which
-                            // every delivered prefix keeps at bay.
-                            tokio::time::sleep(options.retry_gap).await;
-                            puller = puller.clone();
-                            continue 'redownload;
-                        }
-                        break 'redownload;
-                    }
-                    Err((e, retry_gap)) => {
-                        let is_irrecoverable = e.is_irrecoverable();
-                        let _ = tx.send(Event::PullError(ID, e));
-                        tokio::time::sleep(retry_gap.unwrap_or(options.retry_gap)).await;
-                        if is_irrecoverable {
-                            // The error left this stream unusable, so the attempt
-                            // is abandoned: drop it and restart on a rebuilt puller
-                            // (fresh client, next local source IP) instead of
-                            // reusing the one that just failed. Like a recoverable
-                            // error this only re-requests the range after the
-                            // backoff; it does not end the session unless the
-                            // restarts stop making progress (above).
-                            if attempts.note(downloaded, &pull_token) {
-                                // Nothing was gained by restarting, so the next
-                                // attempt would repeat the same prefix again.
-                                // Cancel the session instead; the caller sees
-                                // `is_aborted()` and the API reports the
-                                // download as incomplete.
-                                return;
-                            }
-                            drop(stream);
-                            puller = puller.clone();
-                            continue 'redownload;
-                        }
-                    }
-                }
-            }
-        }
-        let _ = tx.send(Event::Finished(ID));
+        // therefore never fires. `Sequential` counts the attempts that fail to
+        // get further than the best one so far and ends the session once they
+        // pile up; `max_unproductive_attempts` of `0` keeps the old
+        // retry-forever behaviour and leaves the stall watchdog as the only
+        // bound.
+        let mut mode = engine::Mode::Sequential(engine::Sequential {
+            puller,
+            tx,
+            tx_push,
+            clock: pull_clock,
+            token: pull_token,
+            retry_gap: options.retry_gap,
+            attempts: engine::Attempts::new(options.max_unproductive_attempts),
+            downloaded: 0,
+        });
+        engine::drive(&mut mode).await;
     });
 
     tokio::spawn({

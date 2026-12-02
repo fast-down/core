@@ -1,35 +1,20 @@
 //! Multi-threaded concurrent download with work-stealing.
 
 use crate::core::clock::ProgressClock;
+use crate::core::engine;
 use crate::core::panic::PanicGuard;
 use crate::core::watch::spawn_stall_watch;
 use crate::core::write::{self, PUSH_POLL, Received};
-use crate::{
-    DownloadResult, Event, ProgressEntry, PullStream, Puller, PullerError, Pusher, WorkerId,
-};
+use crate::{DownloadResult, Event, ProgressEntry, Puller, Pusher, WorkerId};
 use bytes::Bytes;
 use core::{
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 use crossfire::{MAsyncTx, MTx, RecvTimeoutError, WeakTx, mpmc, mpsc};
-use fast_steal::{ArmedTask, Executor, Handle, StealOutcome, TaskQueue};
-use futures::TryStreamExt;
+use fast_steal::{ArmedTask, Executor, Handle, TaskQueue};
 use std::sync::{Arc, OnceLock};
 use tokio_util::sync::CancellationToken;
-
-/// Whether a worker leaving the loop with `outcome` completed its range and
-/// should report [`Event::Finished`].
-///
-/// Only [`StealOutcome::NoWork`] means "ran out of work": the queue deregisters
-/// a worker that finds nothing to steal. [`StealOutcome::Unregistered`] means the
-/// registration is gone (a `set_threads` shrink reclaimed the range, or
-/// `Handle::is_self` misidentified the worker) — that range is *not* complete,
-/// it is waiting in the queue for another worker, so reporting it as finished
-/// would claim bytes this worker never pulled.
-const fn reports_finished(outcome: StealOutcome) -> bool {
-    matches!(outcome, StealOutcome::NoWork)
-}
 
 /// Options for a multi-threaded concurrent download.
 ///
@@ -319,174 +304,6 @@ where
     /// does not need the calling thread to be inside a runtime context.
     rt: tokio::runtime::Handle,
 }
-/// One step of a worker's life: what it is doing right now.
-///
-/// [`TokioExecutor::execute`] drives this with a single flat loop, and every arm
-/// performs at most one await, so cancellation and the retry policy can be read
-/// in one place instead of following `continue` labels through nested loops.
-///
-/// The pull stream is deliberately **not** a state: it borrows the puller
-/// (`Puller::pull` takes `&mut self`), so holding it across a state transition
-/// would make rebuilding the puller between attempts impossible. It therefore
-/// lives only inside [`run_stream`], which owns it for exactly one attempt.
-enum WorkerState {
-    /// Read the cursor, steal fresh work, or finish.
-    Claim,
-    /// Issue the request for the range this snapshot described.
-    Request(ProgressEntry),
-    /// Wait out `gap`, then (when `rebuild`) replace the puller before claiming
-    /// again.
-    Backoff { gap: Duration, rebuild: bool },
-    /// The worker is leaving; nothing else is reported.
-    Done,
-}
-
-/// What a worker has to do once its streaming phase ends.
-enum StreamExit {
-    /// Re-read the cursor, which may steal fresh work or finish the range.
-    Claim {
-        /// Whether the attempt failed (error or stall) and the next request
-        /// needs a fresh puller — new client, next local source IP — instead of
-        /// the one that just failed.
-        rebuild: bool,
-    },
-    /// The session was cancelled.
-    Cancelled,
-}
-
-/// What one request attempt produced, once the puller's borrow has ended.
-enum RequestOutcome {
-    /// A stream ran; continue from the step it reports.
-    Continue(StreamExit),
-    /// The request itself failed or stalled: back off for `gap`, then rebuild
-    /// the puller before claiming again.
-    Retry { gap: Duration },
-}
-
-/// The worker side of a streaming phase, borrowed for its duration.
-struct StreamCtx<'a, E: 'static, WE: 'static> {
-    /// The armed task the stream is filling.
-    task: &'a ArmedTask,
-    /// Queue the completed range is deregistered from.
-    task_queue: &'a TaskQueue<TokioHandle>,
-    /// This worker's id, used in events and in queue calls.
-    id: usize,
-    /// Session event channel.
-    tx: &'a MTx<mpmc::List<Event<E, WE>>>,
-    /// Pull → push queue.
-    tx_push: &'a MAsyncTx<mpsc::Array<(WorkerId, ProgressEntry, Bytes)>>,
-    /// Progress clock, beaten for every accepted chunk.
-    clock: &'a ProgressClock,
-    /// Worker-local cancellation token.
-    worker_token: &'a CancellationToken,
-    /// Maximum time to wait for the next chunk.
-    pull_timeout: Duration,
-    /// Backoff for a clean end of the stream.
-    cfg_retry_gap: Duration,
-}
-
-/// Drain `stream` into the push queue until the range is complete, the stream
-/// ends, the pull timeout fires, or the session is cancelled.
-///
-/// The stream borrows the puller, so this owns it for one attempt and reports
-/// what the worker loop should do next instead of jumping back into it.
-async fn run_stream<S, E, WE>(
-    mut stream: S,
-    mut start: u64,
-    ctx: &StreamCtx<'_, E, WE>,
-) -> StreamExit
-where
-    S: PullStream<E>,
-    E: PullerError,
-    WE: Send + Unpin + 'static,
-{
-    loop {
-        let t = tokio::select! {
-            () = ctx.worker_token.cancelled() => return StreamExit::Cancelled,
-            // Same guard as the request: a zero timeout means "wait for the
-            // chunk indefinitely".
-            () = tokio::time::sleep(ctx.pull_timeout), if !ctx.pull_timeout.is_zero() => {
-                let _ = ctx.tx.send(Event::PullTimeout(ctx.id));
-                // The attempt is abandoned, so its client is stale: rebuild it
-                // rather than retry the wedged path on the same one.
-                return StreamExit::Claim { rebuild: true };
-            },
-            t = stream.try_next() => t,
-        };
-        match t {
-            Ok(Some(mut chunk)) => {
-                if chunk.is_empty() {
-                    continue;
-                }
-                let len = chunk.len() as u64;
-                let Ok(span) = ctx.task.safe_add_start(start, len) else {
-                    start += len;
-                    continue;
-                };
-                if span.end >= ctx.task.get().end {
-                    ctx.task_queue.cancel_task(ctx.task, &ctx.id);
-                }
-                #[allow(clippy::cast_possible_truncation)]
-                let slice_span = (span.start - start) as usize..(span.end - start) as usize;
-                chunk = chunk.slice(slice_span);
-                start = span.end;
-                let _ = ctx.tx.send(Event::PullProgress(ctx.id, span.clone()));
-                ctx.clock.beat();
-                let _ = ctx.tx_push.send((ctx.id, span, chunk)).await;
-                if start >= ctx.task.get().end {
-                    // The range is complete: re-read the cursor at the top of
-                    // the worker loop so a steal is picked up.
-                    return StreamExit::Claim { rebuild: false };
-                }
-            }
-            Ok(None) => {
-                // The stream ended without finishing the range, so the worker
-                // re-requests it (unlike `single`, where `Ok(None)` ends the
-                // download). Back off before retrying, like the error paths: a
-                // server that keeps answering with an empty body would otherwise
-                // be hit once per request round trip. A zero gap still yields,
-                // because an immediately-ready stream would leave the stall
-                // watchdog — and cancellation — no chance to run on a
-                // single-threaded runtime.
-                drop(stream);
-                if ctx.cfg_retry_gap.is_zero() {
-                    tokio::select! {
-                        () = ctx.worker_token.cancelled() => return StreamExit::Cancelled,
-                        () = tokio::task::yield_now() => {}
-                    }
-                } else {
-                    tokio::select! {
-                        () = ctx.worker_token.cancelled() => return StreamExit::Cancelled,
-                        () = tokio::time::sleep(ctx.cfg_retry_gap) => {}
-                    }
-                }
-                // A *clean* end is not a failure of the client, so the puller is
-                // kept: `pull` issues a fresh request anyway. Rebuilding here
-                // would cost a new TLS/connection pool per empty body and rotate
-                // the local source address for a non-failure. Only the error
-                // paths rebuild.
-                return StreamExit::Claim { rebuild: false };
-            }
-            Err((e, retry_gap)) => {
-                let is_irrecoverable = e.is_irrecoverable();
-                let _ = ctx.tx.send(Event::PullError(ctx.id, e));
-                tokio::select! {
-                    () = ctx.worker_token.cancelled() => return StreamExit::Cancelled,
-                    () = tokio::time::sleep(retry_gap.unwrap_or(ctx.cfg_retry_gap)) => {}
-                };
-                if is_irrecoverable {
-                    // Nothing left in this stream: the attempt is abandoned.
-                    // Rebuild the puller so the retry leaves the current client
-                    // and source IP behind. As with a recoverable error this
-                    // only re-requests the range; it does not end the session.
-                    return StreamExit::Claim { rebuild: true };
-                }
-                // A recoverable error leaves the stream usable: keep reading it
-                // instead of requesting the range again.
-            }
-        }
-    }
-}
 
 impl<R, WE> Executor for TokioExecutor<R, WE>
 where
@@ -494,8 +311,7 @@ where
     WE: Send + Unpin + 'static,
 {
     type Handle = TokioHandle;
-    #[allow(clippy::too_many_lines)]
-    fn execute(&self, mut task: ArmedTask, task_queue: TaskQueue<Self::Handle>) -> Self::Handle {
+    fn execute(&self, task: ArmedTask, task_queue: TaskQueue<Self::Handle>) -> Self::Handle {
         let id = self.id.fetch_add(1, Ordering::SeqCst);
         let token = self.token.child_token();
 
@@ -505,7 +321,7 @@ where
             return TokioHandle { id, token };
         };
 
-        let mut puller = self.puller.clone();
+        let puller = self.puller.clone();
         let min_chunk_size = self.min_chunk_size.clone();
         let pull_timeout = self.pull_timeout;
         let cfg_retry_gap = self.retry_gap;
@@ -524,141 +340,22 @@ where
         // would panic *after* the queue already took the range out of `waiting`.
         self.rt.spawn(async move {
             let _panic_guard = PanicGuard(panic_token);
-            let mut state = WorkerState::Claim;
-            'worker: loop {
-                state = match state {
-                    WorkerState::Done => break,
-                    WorkerState::Claim => {
-                        if worker_token.is_cancelled() {
-                            break 'worker;
-                        }
-                        // One load for both bounds: `start` and `end` move
-                        // independently under a steal, so reading them separately
-                        // can mix two snapshots.
-                        let current = task.get();
-                        if current.start >= current.end {
-                            let current_min = min_chunk_size.load(Ordering::Relaxed);
-                            let outcome =
-                                task_queue.steal(&id, &mut task, current_min, max_speculative);
-                            if outcome == StealOutcome::Refilled {
-                                WorkerState::Claim
-                            } else {
-                                // Only this exit means the worker ran out of work.
-                                // Every other one (abort, a shrink that reclaimed
-                                // the range, a twin that drained it) left through
-                                // another arm and must not report a completed
-                                // range. In particular `Unregistered` is not "no
-                                // work": the range it was working on went back to
-                                // `waiting` and is still being downloaded by
-                                // another worker.
-                                if reports_finished(outcome) {
-                                    let _ = tx.send(Event::Finished(id));
-                                }
-                                WorkerState::Done
-                            }
-                        } else {
-                            let _ = tx.send(Event::Pulling(id));
-                            // `current` is the single snapshot: the streaming
-                            // phase derives `start` from it and the request is
-                            // bounded by it, so a steal that moves the cursor
-                            // between two loads cannot produce a range mixing an
-                            // older start with a newer end.
-                            WorkerState::Request(current)
-                        }
-                    }
-                    WorkerState::Request(current) => {
-                        // The `select!` result may borrow `puller` through the
-                        // stream it returns, so the whole attempt lives in its own
-                        // block: that borrow ends here, and the rebuild below is
-                        // free to rebind `puller`.
-                        let outcome = 'attempt: {
-                            let t = tokio::select! {
-                                () = worker_token.cancelled() => break 'worker,
-                                // A zero timeout disables the guard instead of
-                                // arming an always-ready `sleep(ZERO)` that would
-                                // win every poll and flood the session with
-                                // `PullTimeout`.
-                                () = tokio::time::sleep(pull_timeout), if !pull_timeout.is_zero() => None,
-                                t = puller.pull(Some(&current)) => Some(t)
-                            };
-                            match t {
-                                Some(Ok(stream)) => {
-                                    let ctx = StreamCtx {
-                                        task: &task,
-                                        task_queue: &task_queue,
-                                        id,
-                                        tx: &tx,
-                                        tx_push: &tx_push,
-                                        clock: &clock,
-                                        worker_token: &worker_token,
-                                        pull_timeout,
-                                        cfg_retry_gap,
-                                    };
-                                    let exit = run_stream(stream, current.start, &ctx).await;
-                                    break 'attempt RequestOutcome::Continue(exit);
-                                }
-                                Some(Err((e, retry_gap))) => {
-                                    let _ = tx.send(Event::PullError(id, e));
-                                    RequestOutcome::Retry {
-                                        gap: retry_gap.unwrap_or(cfg_retry_gap),
-                                    }
-                                }
-                                None => {
-                                    let _ = tx.send(Event::PullTimeout(id));
-                                    // The stall already consumed `pull_timeout`;
-                                    // waiting again would only double the gap.
-                                    RequestOutcome::Retry {
-                                        gap: Duration::ZERO,
-                                    }
-                                }
-                            }
-                        };
-                        match outcome {
-                            RequestOutcome::Continue(StreamExit::Cancelled) => {
-                                WorkerState::Done
-                            }
-                            RequestOutcome::Continue(StreamExit::Claim { rebuild }) => {
-                                if rebuild {
-                                    puller = puller.clone();
-                                }
-                                WorkerState::Claim
-                            }
-                            RequestOutcome::Retry { gap } => {
-                                WorkerState::Backoff {
-                                    gap,
-                                    rebuild: true,
-                                }
-                            }
-                        }
-                    }
-                    WorkerState::Backoff { gap, rebuild } => {
-                        // Wait out the backoff first: cancelling during it must
-                        // not pay for building a client that will never be used.
-                        // Rebuilding after the wait also hands the next attempt a
-                        // client that is fresh at the moment it is needed, rather
-                        // than one that has been idle for the whole gap.
-                        tokio::select! {
-                            () = worker_token.cancelled() => break 'worker,
-                            () = tokio::time::sleep(gap) => {}
-                        }
-                        if rebuild {
-                            // A failed pump is retried the same way whether it
-                            // errored or stalled: rebuild the puller, which
-                            // yields a fresh client and the next local source
-                            // IP, so a rejected or wedged path is left behind
-                            // instead of being retried on the same one.
-                            puller = puller.clone();
-                        }
-                        // Back to `Claim` rather than re-pulling this range: a
-                        // speculative twin shares the cursor and may have
-                        // advanced or drained it while this attempt was being
-                        // rebuilt. Claim re-reads the cursor, steals fresh work
-                        // or finishes when nothing is left, and announces the
-                        // request it is about to issue.
-                        WorkerState::Claim
-                    }
-                };
-            }
+            let mut mode = engine::Mode::Shared(engine::Shared {
+                puller,
+                task,
+                task_queue,
+                id,
+                tx,
+                tx_push,
+                clock,
+                token: worker_token,
+                pull_timeout,
+                cfg_retry_gap,
+                min_chunk_size,
+                max_speculative,
+                current: 0..0,
+            });
+            engine::drive(&mut mode).await;
         });
         TokioHandle { id, token }
     }
@@ -679,16 +376,6 @@ mod tests {
     use std::vec;
     use tokio::sync::watch;
     use tokio::time::{sleep, timeout};
-
-    #[test]
-    fn only_no_work_reports_a_finished_range() {
-        // `NoWork` is "the worker ran out of work". `Unregistered` is not: its
-        // range went back to the queue (a shrink, or a broken `Handle::is_self`)
-        // and is still being downloaded, so it must not be reported as finished.
-        assert!(reports_finished(StealOutcome::NoWork));
-        assert!(!reports_finished(StealOutcome::Refilled));
-        assert!(!reports_finished(StealOutcome::Unregistered));
-    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_concurrent_download() {
