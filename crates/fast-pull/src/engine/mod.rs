@@ -455,52 +455,46 @@ impl<R: Puller, WE: Send + Unpin + 'static> Shared<R, WE> {
     /// Request the claimed range and drain it until the attempt ends.
     async fn attempt(&mut self) -> Outcome {
         let current = &self.current;
-        // The `select!` result may borrow `puller` through the stream it
-        // returns, so the whole attempt lives in its own block: that borrow ends
-        // at the block's end, and the rebuild in the driver is free to rebind
-        // `puller`.
-        'attempt: {
-            let t = tokio::select! {
-                () = self.token.cancelled() => break 'attempt Outcome::Done,
-                // A zero timeout disables the guard instead of arming an
-                // always-ready `sleep(ZERO)` that would win every poll and flood
-                // the session with `PullTimeout`.
-                () = tokio::time::sleep(self.pull_timeout), if !self.pull_timeout.is_zero() => None,
-                t = self.puller.pull(Some(current)) => Some(t)
-            };
-            match t {
-                Some(Ok(stream)) => {
-                    let ctx = StreamCtx {
-                        task: &self.task,
-                        task_queue: &self.task_queue,
-                        id: self.id,
-                        tx: &self.tx,
-                        tx_push: &self.tx_push,
-                        clock: &self.clock,
-                        worker_token: &self.token,
-                        pull_timeout: self.pull_timeout,
-                        cfg_retry_gap: self.cfg_retry_gap,
-                    };
-                    match run_stream(stream, current.start, &ctx).await {
-                        StreamExit::Cancelled => Outcome::Done,
-                        StreamExit::Claim { rebuild } => Outcome::Claim { rebuild },
-                    }
+        let t = tokio::select! {
+            () = self.token.cancelled() => return Outcome::Done,
+            // A zero timeout disables the guard instead of arming an
+            // always-ready `sleep(ZERO)` that would win every poll and flood
+            // the session with `PullTimeout`.
+            () = tokio::time::sleep(self.pull_timeout), if !self.pull_timeout.is_zero() => None,
+            t = self.puller.pull(Some(current)) => Some(t)
+        };
+        match t {
+            Some(Ok(stream)) => {
+                let ctx = StreamCtx {
+                    task: &self.task,
+                    task_queue: &self.task_queue,
+                    id: self.id,
+                    tx: &self.tx,
+                    tx_push: &self.tx_push,
+                    clock: &self.clock,
+                    worker_token: &self.token,
+                    pull_timeout: self.pull_timeout,
+                    cfg_retry_gap: self.cfg_retry_gap,
+                };
+                match run_stream(stream, current.start, &ctx).await {
+                    StreamExit::Cancelled => Outcome::Done,
+                    StreamExit::Claim { rebuild } => Outcome::Claim { rebuild },
                 }
-                Some(Err((e, retry_gap))) => {
-                    let _ = self.tx.send(Event::PullError(self.id, e));
-                    Outcome::Backoff {
-                        gap: retry_gap.unwrap_or(self.cfg_retry_gap),
-                        rebuild: true,
-                    }
+            }
+            Some(Err((e, retry_gap))) => {
+                let _ = self.tx.send(Event::PullError(self.id, e));
+                Outcome::Backoff {
+                    gap: retry_gap.unwrap_or(self.cfg_retry_gap),
+                    rebuild: true,
                 }
-                None => {
-                    let _ = self.tx.send(Event::PullTimeout(self.id));
-                    // The stall already consumed `pull_timeout`; waiting again
-                    // would only double the gap.
-                    Outcome::Backoff {
-                        gap: Duration::ZERO,
-                        rebuild: true,
-                    }
+            }
+            None => {
+                let _ = self.tx.send(Event::PullTimeout(self.id));
+                // The stall already consumed `pull_timeout`; waiting again
+                // would only double the gap.
+                Outcome::Backoff {
+                    gap: Duration::ZERO,
+                    rebuild: true,
                 }
             }
         }
