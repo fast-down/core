@@ -3,6 +3,7 @@
 mod base;
 mod cache;
 mod core;
+pub mod mock;
 mod pusher;
 #[cfg(test)]
 mod testkit;

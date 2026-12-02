@@ -13,12 +13,15 @@
 //! may be holding it until its next flush), which the contract counts as
 //! written.
 
-use crate::core::ProgressClock;
+use crate::core::clock::ProgressClock;
 use crate::{Event, ProgressEntry, Pusher, WorkerId};
 use bytes::Bytes;
 use crossfire::{MTx, mpmc};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
+
+/// How often a blocked write driver wakes up to observe cancellation.
+pub const PUSH_POLL: Duration = Duration::from_millis(500);
 
 /// Lower bound on the interval between flush retries.
 ///

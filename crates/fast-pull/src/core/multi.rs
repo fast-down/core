@@ -1,7 +1,9 @@
 //! Multi-threaded concurrent download with work-stealing.
 
-use crate::core::write::{self, Received};
-use crate::core::{PUSH_POLL, PanicGuard, ProgressClock, spawn_stall_watch};
+use crate::core::clock::ProgressClock;
+use crate::core::panic::PanicGuard;
+use crate::core::watch::spawn_stall_watch;
+use crate::core::write::{self, PUSH_POLL, Received};
 use crate::{
     DownloadResult, Event, ProgressEntry, PullStream, Puller, PullerError, Pusher, WorkerId,
 };
