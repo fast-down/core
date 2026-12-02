@@ -53,3 +53,60 @@ impl Default for ProgressClock {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn progress_clock_beat_never_moves_the_stamp_backwards() {
+        // A beat from a thread that sampled the clock earlier must not overwrite
+        // a newer stamp: with a plain `store`, `idle()` would jump forward and
+        // the stall watchdog could cancel a session that is still moving.
+        let clock = ProgressClock::new();
+        clock.last_ms.store(1_000_000, Ordering::Relaxed);
+        clock.beat();
+        assert_eq!(
+            clock.last_ms.load(Ordering::Relaxed),
+            1_000_000,
+            "a beat must not move the stamp backwards"
+        );
+        assert_eq!(clock.idle(), Duration::ZERO);
+    }
+
+    #[test]
+    fn progress_clock_concurrent_beats_are_monotonic() {
+        let clock = Arc::new(ProgressClock::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut workers = Vec::new();
+        for _ in 0..8 {
+            let clock = clock.clone();
+            workers.push(std::thread::spawn(move || {
+                for _ in 0..2_000 {
+                    clock.beat();
+                }
+            }));
+        }
+        // The shared stamp must never be observed going backwards while beats
+        // race each other.
+        let reader = clock;
+        let reader_stop = stop.clone();
+        let sampler = std::thread::spawn(move || {
+            let mut last = 0;
+            while !reader_stop.load(Ordering::Relaxed) {
+                let now = reader.last_ms.load(Ordering::Relaxed);
+                assert!(now >= last, "beat moved the stamp from {last} to {now}");
+                last = now;
+            }
+        });
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        sampler.join().unwrap();
+    }
+}
