@@ -425,19 +425,22 @@ impl<R: Puller, WE: Send + Unpin + 'static> Shared<R, WE> {
                     current_min,
                     self.max_speculative,
                 );
-                if outcome == StealOutcome::Refilled {
-                    continue;
+                match outcome {
+                    // Fresh work is registered against this worker: re-read the
+                    // cursor and issue the request the claim now holds.
+                    StealOutcome::Refilled => continue,
+                    // Only this exit means the worker ran out of work: the queue
+                    // deregisters a worker that finds nothing to steal.
+                    StealOutcome::NoWork => {
+                        let _ = self.tx.send(Event::Finished(self.id));
+                        return Next::Done;
+                    }
+                    // Not "no work": the range went back to `waiting` because a
+                    // shrink reclaimed it or `Handle::is_self` misidentified the
+                    // worker, so another worker is still downloading it. It must
+                    // not be reported as finished, and this worker leaves.
+                    StealOutcome::Unregistered => return Next::Done,
                 }
-                // Only this exit means the worker ran out of work. Every other
-                // one (abort, a shrink that reclaimed the range, a twin that
-                // drained it) left through another arm and must not report a
-                // completed range. In particular `Unregistered` is not "no
-                // work": the range it was working on went back to `waiting` and
-                // is still being downloaded by another worker.
-                if reports_finished(outcome) {
-                    let _ = self.tx.send(Event::Finished(self.id));
-                }
-                return Next::Done;
             }
             let _ = self.tx.send(Event::Pulling(self.id));
             // `current` is the single snapshot: the streaming phase derives its
@@ -518,19 +521,6 @@ enum StreamExit {
     },
     /// The session was cancelled.
     Cancelled,
-}
-
-/// Whether a worker leaving the loop with `outcome` completed its range and
-/// should report [`Event::Finished`].
-///
-/// Only [`StealOutcome::NoWork`] means "ran out of work": the queue deregisters
-/// a worker that finds nothing to steal. [`StealOutcome::Unregistered`] means the
-/// registration is gone (a `set_threads` shrink reclaimed the range, or
-/// `Handle::is_self` misidentified the worker) — that range is *not* complete,
-/// it is waiting in the queue for another worker, so reporting it as finished
-/// would claim bytes this worker never pulled.
-const fn reports_finished(outcome: StealOutcome) -> bool {
-    matches!(outcome, StealOutcome::NoWork)
 }
 
 /// The worker side of a streaming phase, borrowed for its duration.
@@ -655,20 +645,5 @@ where
                 // instead of requesting the range again.
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_no_work_reports_a_finished_range() {
-        // `NoWork` is "the worker ran out of work". `Unregistered` is not: its
-        // range went back to the queue (a shrink, or a broken `Handle::is_self`)
-        // and is still being downloaded, so it must not be reported as finished.
-        assert!(reports_finished(StealOutcome::NoWork));
-        assert!(!reports_finished(StealOutcome::Refilled));
-        assert!(!reports_finished(StealOutcome::Unregistered));
     }
 }
