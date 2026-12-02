@@ -5,8 +5,6 @@ mod cache;
 mod engine;
 mod pusher;
 mod session;
-#[cfg(test)]
-mod testkit;
 mod utils;
 pub use base::*;
 pub use cache::*;

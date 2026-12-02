@@ -945,7 +945,7 @@ mod tests {
         // written and must not call the sink again with a zero-width range.
         let mock_data = build_mock_data(3 * 1024);
         let puller = MockPuller::new(&mock_data);
-        let sink = crate::testkit::EmptyRemainderSink::new();
+        let sink = crate::utils::testkit::EmptyRemainderSink::new();
         let ranges = sink.ranges.clone();
         let receive = sink.data.clone();
         #[allow(clippy::single_range_in_vec_init)]

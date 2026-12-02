@@ -133,7 +133,7 @@ impl<P: Pusher> Pusher for CacheDirectPusher<P> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use crate::testkit::{FailingSink, PartialSink, RecordingSink, TricklingSink, bb};
+    use crate::utils::testkit::{FailingSink, PartialSink, RecordingSink, TricklingSink, bb};
     use std::sync::atomic::Ordering;
 
     #[test]
