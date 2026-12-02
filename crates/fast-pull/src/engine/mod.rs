@@ -14,6 +14,8 @@
 //! impossible. Each mode's `attempt` owns its stream for exactly one request
 //! and reports what to do next only after that borrow has ended.
 
+pub mod multi;
+pub mod single;
 pub mod write;
 
 use crate::multi::TokioHandle;
