@@ -65,32 +65,48 @@ pub struct DownloadOptions {
     pub max_unproductive_attempts: u32,
 }
 
-/// Record a finished pull attempt and report whether the session must give up.
+/// Consecutive restarts that failed to get further than the best attempt.
 ///
 /// An attempt is productive only when it reaches past the furthest byte any
-/// earlier attempt reached; everything else counts against
-/// `max_unproductive_attempts`, whichever way the attempt ended: a failed
-/// `pull` request, an irrecoverable stream error, or a stream that ended early
-/// after a previous attempt had written further. Cancels `token` when the bound
-/// is hit, so the caller only has to return.
-fn note_unproductive_attempt(
-    downloaded: u64,
-    furthest: &mut u64,
-    unproductive: &mut u32,
-    max_unproductive: u32,
-    token: &CancellationToken,
-) -> bool {
-    if downloaded > *furthest {
-        *furthest = downloaded;
-        *unproductive = 0;
-        return false;
+/// earlier attempt reached; everything else counts against `max`, whichever way
+/// the attempt ended: a failed `pull` request, an irrecoverable stream error, or
+/// a stream that ended early after a previous attempt had written further.
+struct Attempts {
+    furthest: u64,
+    unproductive: u32,
+    max: u32,
+}
+
+impl Attempts {
+    const fn new(max: u32) -> Self {
+        Self {
+            furthest: 0,
+            unproductive: 0,
+            max,
+        }
     }
-    *unproductive = (*unproductive).saturating_add(1);
-    if max_unproductive != 0 && *unproductive >= max_unproductive {
-        token.cancel();
-        return true;
+
+    /// The furthest byte any attempt has reached.
+    const fn furthest(&self) -> u64 {
+        self.furthest
     }
-    false
+
+    /// Record a finished attempt and report whether the session must give up.
+    ///
+    /// Cancels `token` when the bound is hit, so the caller only has to return.
+    fn note(&mut self, downloaded: u64, token: &CancellationToken) -> bool {
+        if downloaded > self.furthest {
+            self.furthest = downloaded;
+            self.unproductive = 0;
+            return false;
+        }
+        self.unproductive = self.unproductive.saturating_add(1);
+        if self.max != 0 && self.unproductive >= self.max {
+            token.cancel();
+            return true;
+        }
+        false
+    }
 }
 
 /// Start a single-threaded sequential download.
@@ -204,9 +220,7 @@ pub fn download_single<R: Puller, W: Pusher>(
         // than the best one so far and end the session once they pile up.
         // `max_unproductive_attempts` of `0` keeps the old retry-forever
         // behaviour and leaves the stall watchdog as the only bound.
-        let max_unproductive = options.max_unproductive_attempts;
-        let mut furthest: u64 = 0;
-        let mut unproductive: u32 = 0;
+        let mut attempts = Attempts::new(options.max_unproductive_attempts);
         'redownload: loop {
             let _ = tx.send(Event::Pulling(ID));
             let mut downloaded: u64 = 0;
@@ -222,13 +236,7 @@ pub fn download_single<R: Puller, W: Pusher>(
                         // that made no progress; without counting it here a
                         // puller that always fails would only be stopped by the
                         // stall watchdog (and never with `stall_timeout` off).
-                        if note_unproductive_attempt(
-                            downloaded,
-                            &mut furthest,
-                            &mut unproductive,
-                            max_unproductive,
-                            &pull_token,
-                        ) {
+                        if attempts.note(downloaded, &pull_token) {
                             return;
                         }
                         retry_gap.unwrap_or(options.retry_gap)
@@ -261,14 +269,8 @@ pub fn download_single<R: Puller, W: Pusher>(
                         // attempt never overwrote, so they may not match the
                         // source any more. Treat it as a restart without progress
                         // instead of reporting a corrupt file as complete.
-                        if downloaded < furthest {
-                            if note_unproductive_attempt(
-                                downloaded,
-                                &mut furthest,
-                                &mut unproductive,
-                                max_unproductive,
-                                &pull_token,
-                            ) {
+                        if downloaded < attempts.furthest() {
+                            if attempts.note(downloaded, &pull_token) {
                                 return;
                             }
                             drop(stream);
@@ -296,13 +298,7 @@ pub fn download_single<R: Puller, W: Pusher>(
                             // error this only re-requests the range after the
                             // backoff; it does not end the session unless the
                             // restarts stop making progress (above).
-                            if note_unproductive_attempt(
-                                downloaded,
-                                &mut furthest,
-                                &mut unproductive,
-                                max_unproductive,
-                                &pull_token,
-                            ) {
+                            if attempts.note(downloaded, &pull_token) {
                                 // Nothing was gained by restarting, so the next
                                 // attempt would repeat the same prefix again.
                                 // Cancel the session instead; the caller sees

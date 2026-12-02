@@ -13,12 +13,19 @@
 //! may be holding it until its next flush), which the contract counts as
 //! written.
 
-use crate::core::{ProgressClock, flush_sink};
+use crate::core::ProgressClock;
 use crate::{Event, ProgressEntry, Pusher, WorkerId};
 use bytes::Bytes;
 use crossfire::{MTx, mpmc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
+
+/// Lower bound on the interval between flush retries.
+///
+/// A zero `retry_gap` means "retry as soon as possible" for pulls and pushes; in
+/// the flush loop it would spin at full speed for the whole stall window. A
+/// millisecond keeps the retry responsive while bounding that.
+const FLUSH_RETRY_FLOOR: Duration = Duration::from_millis(1);
 
 /// One chunk on its way to the sink.
 pub type WriteItem = (WorkerId, ProgressEntry, Bytes);
@@ -119,13 +126,51 @@ where
             }
         }
         // Every pulled chunk has been handled; only the flush is left.
-        flush_sink(
-            &mut pusher,
-            self.tx,
-            self.token,
-            self.watch_stop,
-            self.retry_gap,
-            self.stall_timeout,
-        );
+        self.flush(&mut pusher);
+    }
+
+    /// Flush the sink, retrying until it succeeds, the session is cancelled, or
+    /// `stall_timeout` has passed since the first failure.
+    ///
+    /// A flush error is normally permanent (full disk, EIO), so a session that
+    /// keeps failing ends instead of looping forever. `watch_stop` ends the
+    /// stall watchdog first: every pulled chunk has been handled and only the
+    /// flush is left, which the watchdog must not cut short. Retries are spaced
+    /// by `retry_gap` but never closer than [`FLUSH_RETRY_FLOOR`], and never
+    /// longer than what is left of the stall window, so the session gives up on
+    /// time even when `retry_gap` is huge.
+    ///
+    /// Events describe attempts rather than state changes: every attempt
+    /// reports `Flushing` before it starts and `FlushError` if it fails.
+    fn flush<W>(&self, pusher: &mut W)
+    where
+        W: Pusher<Error = E2>,
+    {
+        self.watch_stop.cancel();
+        let retry_gap = self.retry_gap.max(FLUSH_RETRY_FLOOR);
+        let mut first_failure: Option<Instant> = None;
+        loop {
+            if self.token.is_cancelled() {
+                return;
+            }
+            let _ = self.tx.send(Event::Flushing);
+            let Err(err) = pusher.flush() else {
+                return;
+            };
+            let since = *first_failure.get_or_insert_with(Instant::now);
+            let _ = self.tx.send(Event::FlushError(err));
+            let mut wait = retry_gap;
+            if !self.stall_timeout.is_zero() {
+                let elapsed = since.elapsed();
+                if elapsed >= self.stall_timeout {
+                    self.token.cancel();
+                    return;
+                }
+                wait = wait
+                    .min(self.stall_timeout.saturating_sub(elapsed))
+                    .max(FLUSH_RETRY_FLOOR);
+            }
+            std::thread::park_timeout(wait);
+        }
     }
 }
