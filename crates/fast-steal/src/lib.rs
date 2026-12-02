@@ -32,5 +32,5 @@ mod task;
 mod task_queue;
 
 pub use executor::{Executor, Handle};
-pub use task::{ArmedTask, Claim, RangeError, Task};
+pub use task::{ArmedTask, Claim, Task};
 pub use task_queue::{StealOutcome, TaskQueue};

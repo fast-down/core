@@ -124,7 +124,7 @@ impl<H: Handle> TaskQueueInner<H> {
             if task.is_alive() {
                 return true;
             }
-            if let Ok(Some(range)) = task.take() {
+            if let Some(range) = task.take() {
                 reclaimed.push(Task::new(range));
             }
             false
@@ -256,10 +256,10 @@ impl<H: Handle> TaskQueue<H> {
     ///   nothing was stealable. It is *deregistered* as a side effect — finding
     ///   no work means it is leaving — and only
     ///   [`set_threads`](TaskQueue::set_threads) registers it again. `*task` is
-    ///   left exhausted: the reclaim above either found nothing (an exhausted
-    ///   task) or failed (a corrupted one), and a successful reclaim always ends
-    ///   in [`Refilled`](StealOutcome::Refilled) instead, because the non-empty
-    ///   range it puts back into `waiting` is reached by the drain below.
+    ///   left exhausted: the reclaim above found nothing, and a successful
+    ///   reclaim always ends in [`Refilled`](StealOutcome::Refilled) instead,
+    ///   because the non-empty range it puts back into `waiting` is reached by
+    ///   the drain below.
     /// - [`Unregistered`](StealOutcome::Unregistered): `id` matches no
     ///   registered worker, or `task` is not that worker's registered task. E.g.
     ///   [`Handle::is_self`](crate::Handle::is_self) misidentifies its worker, a
@@ -290,21 +290,20 @@ impl<H: Handle> TaskQueue<H> {
         // `*task` is about to be overwritten. Hand anything it still holds back
         // to the queue so a caller that skipped the exhaustion precondition
         // cannot silently drop a range: the queue is the only other owner.
-        if let Ok(Some(range)) = task.take() {
+        if let Some(range) = task.take() {
             guard.waiting.push_back(Task::new(range));
         }
         let mut found = false;
         while let Some(new_task) = guard.waiting.pop_front() {
-            // Exhausted (`Ok(None)`) and corrupted (`Err`) tasks are skipped,
-            // never handed to a worker.
-            if let Ok(Some(range)) = new_task.take() {
+            // Exhausted (`None`) tasks are skipped, never handed to a worker.
+            if let Some(range) = new_task.take() {
                 *task = ArmedTask::new(range);
                 found = true;
                 break;
             }
         }
         if !found && let Some(steal_task) = guard.fattest(Some(task.as_task())) {
-            if let Ok(Some(range)) = steal_task.split_two(min_chunk_size) {
+            if let Some(range) = steal_task.split_two(min_chunk_size) {
                 *task = ArmedTask::new(range);
                 found = true;
             } else if max_speculative > 1
@@ -341,7 +340,7 @@ impl<H: Handle> TaskQueue<H> {
     ///   grows or shrinks toward the requested count.
     /// - **Growth drains `waiting` with the same `take` handshake as
     ///   [`steal`](TaskQueue::steal).** Each registration has its range claimed
-    ///   via `Task::take`; exhausted and corrupted ones are dropped instead of
+    ///   via `Task::take`; exhausted ones are dropped instead of
     ///   spending a spawn slot, and registrations aliasing one cursor are
     ///   deduplicated by that claim: the first takes the remaining range, the
     ///   rest come back empty and are skipped. The worker is spawned on a fresh
@@ -401,7 +400,7 @@ impl<H: Handle> TaskQueue<H> {
         if len < threads {
             let executor = executor?;
             // Same filter and cursor handshake as `steal`'s waiting drain: claim
-            // each range with `take`, skipping exhausted/corrupted tasks instead
+            // each range with `take`, skipping exhausted tasks instead
             // of spending a spawn slot on them. Taking the range also dedupes
             // registrations that alias one cursor -- the first empties it, the
             // rest come back empty.
@@ -409,7 +408,7 @@ impl<H: Handle> TaskQueue<H> {
                 let Some(task) = guard.waiting.pop_front() else {
                     break;
                 };
-                let Ok(Some(range)) = task.take() else {
+                let Some(range) = task.take() else {
                     continue;
                 };
                 // The worker's lifetime travels with the value moved into
@@ -422,7 +421,7 @@ impl<H: Handle> TaskQueue<H> {
             }
             while guard.running.len() < threads
                 && let Some(steal_task) = guard.fattest(None)
-                && let Ok(Some(range)) = steal_task.split_two(min_chunk_size)
+                && let Some(range) = steal_task.split_two(min_chunk_size)
             {
                 let armed = ArmedTask::new(range);
                 let registered = armed.handle();
@@ -1159,14 +1158,6 @@ mod tests {
         }
     }
 
-    /// A task whose range invariant is broken (`start > end`), built through the
-    /// raw state field because `Task::new` would (correctly) refuse to make one.
-    fn corrupted_task() -> Task {
-        Task::from_state(Arc::new(portable_atomic::AtomicU128::new(
-            (20u128 << 64) | 0xA,
-        )))
-    }
-
     /// `Clone` is hand-written rather than derived (a derive would wrongly demand
     /// `H: Clone`). It must alias the shared inner state, not copy it.
     #[test]
@@ -1424,15 +1415,13 @@ mod tests {
     }
 
     /// The waiting drain loop pops until it finds *usable* work: an exhausted task
-    /// yields `Ok(None)` and a corrupted one yields `Err`; both are discarded
-    /// rather than handed to a worker.
+    /// yields `None` and is discarded rather than handed to a worker.
     #[test]
-    fn steal_skips_exhausted_and_corrupted_waiting_tasks() {
+    fn steal_skips_exhausted_waiting_tasks() {
         let ex = SyncExecutor::new();
         let q = TaskQueue::new(core::iter::once(0..2));
         q.set_threads(1, 1, Some(&ex)).unwrap();
         let _ = q.add(Task::new(7..7));
-        let _ = q.add(corrupted_task());
         let _ = q.add(Task::new(500..510));
         let mut t = ex.drained_task_of(0);
         assert_eq!(q.steal(&0, &mut t, 1, 1), StealOutcome::Refilled);
@@ -1440,7 +1429,7 @@ mod tests {
         assert_eq!(
             q.inner.lock().waiting.len(),
             0,
-            "all three were popped; the two unusable ones are dropped"
+            "both were popped; the unusable one is dropped"
         );
     }
 
@@ -1614,17 +1603,16 @@ mod tests {
         assert_eq!(q.inner.lock().running.len(), 1);
     }
 
-    /// Growth must apply the same `take` filter as `steal`: an exhausted (or
-    /// corrupted) registration in `waiting` must not consume a spawn slot. With
-    /// `[empty, empty, real]` and room for three workers, the real range still
-    /// gets a worker and the pool fills by splitting it -- never by spawning
-    /// workers on the unusable registrations.
+    /// Growth must apply the same `take` filter as `steal`: an exhausted
+    /// registration in `waiting` must not consume a spawn slot. With
+    /// `[empty, real]` and room for three workers, the real range still gets a
+    /// worker and the pool fills by splitting it -- never by spawning a worker
+    /// on the unusable registration.
     #[test]
-    fn set_threads_growth_skips_empty_and_corrupted_waiting_tasks() {
+    fn set_threads_growth_skips_empty_waiting_tasks() {
         let ex = SyncExecutor::new();
         let q: TaskQueue<SyncHandle> = TaskQueue::new(core::iter::empty());
         let _ = q.add(Task::new(7..7));
-        let _ = q.add(corrupted_task());
         let _ = q.add(Task::new(500..510));
         q.set_threads(3, 1, Some(&ex)).unwrap();
 

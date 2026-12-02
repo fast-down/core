@@ -194,18 +194,6 @@ pub enum Claim {
     Exhausted,
 }
 
-/// Error returned when a task range invariant is violated (`start > end`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RangeError;
-
-impl fmt::Display for RangeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("range error: start > end")
-    }
-}
-
-impl core::error::Error for RangeError {}
-
 impl Task {
     #[allow(clippy::inline_always)]
     #[inline(always)]
@@ -225,16 +213,10 @@ impl Task {
     #[must_use]
     pub fn new(range: Range<u64>) -> Self {
         assert!(range.start <= range.end);
-        Self::from_state(Arc::new(AtomicU128::new(Self::pack(range))))
-    }
-    /// Builds an unregistered identity around `state`: the alive flag starts
-    /// `false` because nothing has armed this identity.
-    ///
-    /// This is also how tests fabricate a state `new` would refuse (an inverted
-    /// range): [`new`](Task::new) is the only constructor that checks the range
-    /// invariant.
-    pub(crate) fn from_state(state: Arc<AtomicU128>) -> Self {
-        Self::with_alive(state, Arc::new(AtomicBool::new(false)))
+        Self::with_alive(
+            Arc::new(AtomicU128::new(Self::pack(range))),
+            Arc::new(AtomicBool::new(false)),
+        )
     }
     /// Builds an identity around `state` whose alive flag is `alive`.
     ///
@@ -350,38 +332,39 @@ impl Task {
     /// observes, so a concurrent cursor-sharer (`share_state`) advancing `start`
     /// between the call and the commit cannot leak a half smaller than
     /// `min_chunk_size`. When the range is too small to split under
-    /// `min_chunk_size`, returns `Ok(None)` without modifying `self`.
+    /// `min_chunk_size`, returns `None` without modifying `self`.
     ///
     /// The threshold is `remain / 2 < min` rather than `remain < min * 2`: the
     /// latter doubles `min` and saturates for `min > u64::MAX / 2`, which made
     /// the test vacuous for every `remain` below `u64::MAX` and let a range of
     /// `u64::MAX` split into halves far below `min`.
     ///
-    /// `min_chunk_size == 0` is refused with the same `Ok(None)`: a zero minimum
+    /// `min_chunk_size == 0` is refused with the same `None`: a zero minimum
     /// makes the size test vacuous, and on an empty range `midpoint` collapses to
     /// `start`, so the split would report success while returning the empty
     /// `start..start` and leaving `self` unchanged — a
-    /// `while task.split_two(0)?.is_some() {}` drain loop would never terminate.
+    /// `while task.split_two(0).is_some() {}` drain loop would never terminate.
     /// The refusal is unconditional for `0` so that "a reported split always
     /// consumed something" stays a property of the whole API; callers that want to
     /// split down to single items pass `1`.
     ///
-    /// # Errors
-    /// 1. Returns [`RangeError`] when `start > end`
-    /// 2. Returns `None` when `min_chunk_size == 0` or `remain / 2 < min_chunk_size`,
-    ///    without modifying itself
-    pub(crate) fn split_two(&self, min_chunk_size: u64) -> Result<Option<Range<u64>>, RangeError> {
+    /// An inverted packed range (`start > end`) is unreachable: the state is only
+    /// written by the constructors and by the compare-and-swaps in this module,
+    /// all of which keep `start <= end`. Debug builds assert on it; release
+    /// builds answer `None` instead of splitting a range that does not exist.
+    pub(crate) fn split_two(&self, min_chunk_size: u64) -> Option<Range<u64>> {
         let mut old_state = self.inner.state.load(Ordering::Acquire);
         loop {
             let range = Self::unpack(old_state);
             if range.start > range.end {
-                return Err(RangeError);
+                debug_assert!(false, "packed range is inverted");
+                return None;
             }
             if min_chunk_size == 0 {
-                return Ok(None);
+                return None;
             }
             if (range.end - range.start) / 2 < min_chunk_size {
-                return Ok(None);
+                return None;
             }
             let mid = range.start.midpoint(range.end);
             let new_state = Self::pack(range.start..mid);
@@ -391,7 +374,7 @@ impl Task {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Ok(Some(mid..range.end)),
+                Ok(_) => return Some(mid..range.end),
                 Err(x) => old_state = x,
             }
         }
@@ -399,22 +382,21 @@ impl Task {
     /// Atomically claims and returns the entire remaining range `start..end`,
     /// emptying this task by moving `end` back to `start`.
     ///
-    /// Shares its error contract with [`split_two`](Task::split_two): both
-    /// consume remaining work, so both report a violated range invariant instead
-    /// of normalising it away.
-    ///
-    /// # Errors
-    /// 1. Returns [`RangeError`] when `start > end`
-    /// 2. Returns `Ok(None)` when the task is already empty, without modifying it
-    pub(crate) fn take(&self) -> Result<Option<Range<u64>>, RangeError> {
+    /// Returns `None` when the task is already empty, without modifying it. An
+    /// inverted packed range is unreachable — the state is only written by the
+    /// constructors and by the compare-and-swaps in this module, all of which
+    /// keep `start <= end` — so debug builds assert on it and release builds
+    /// answer `None`.
+    pub(crate) fn take(&self) -> Option<Range<u64>> {
         let mut old_state = self.inner.state.load(Ordering::Acquire);
         loop {
             let range = Self::unpack(old_state);
             if range.start > range.end {
-                return Err(RangeError);
+                debug_assert!(false, "packed range is inverted");
+                return None;
             }
             if range.start == range.end {
-                return Ok(None);
+                return None;
             }
             let new_state = Self::pack(range.start..range.start);
             match self.inner.state.compare_exchange_weak(
@@ -423,7 +405,7 @@ impl Task {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Ok(Some(range)),
+                Ok(_) => return Some(range),
                 Err(x) => old_state = x,
             }
         }
@@ -486,7 +468,7 @@ mod tests {
     #[test]
     fn test_split_two() {
         let task = Task::new(1..6); // 1, 2, 3, 4, 5
-        let range = task.split_two(1).unwrap().unwrap();
+        let range = task.split_two(1).unwrap();
         assert_eq!(task.start(), 1);
         assert_eq!(task.end(), 3);
         assert_eq!(range.start, 3);
@@ -496,7 +478,7 @@ mod tests {
     #[test]
     fn test_split_empty() {
         let task = Task::new(1..1);
-        let range = task.split_two(1).unwrap();
+        let range = task.split_two(1);
         assert_eq!(task.start(), 1);
         assert_eq!(task.end(), 1);
         assert_eq!(range, None);
@@ -505,7 +487,7 @@ mod tests {
     #[test]
     fn test_split_one() {
         let task = Task::new(1..2);
-        let range = task.split_two(1).unwrap();
+        let range = task.split_two(1);
         assert_eq!(task.start(), 1);
         assert_eq!(task.end(), 2);
         assert_eq!(range, None);
@@ -540,8 +522,8 @@ mod tests {
     #[test]
     fn test_take_empties() {
         let task = Task::new(5..9);
-        assert_eq!(task.take(), Ok(Some(5..9)));
-        assert_eq!(task.take(), Ok(None));
+        assert_eq!(task.take(), Some(5..9));
+        assert_eq!(task.take(), None);
         assert_eq!(task.remain(), 0);
     }
 
@@ -574,7 +556,7 @@ mod tests {
     #[test]
     fn test_split_two_halves() {
         let task = Task::new(0..100);
-        let range = task.split_two(1).unwrap().unwrap();
+        let range = task.split_two(1).unwrap();
         assert_eq!(range, 50..100);
         assert_eq!(task.get(), 0..50);
     }
@@ -583,31 +565,31 @@ mod tests {
     fn split_two_respects_min_chunk_size() {
         // `remain == 2 * min - 1` cannot yield two halves each >= min.
         let task = Task::new(0..(2 * 8 - 1)); // remain = 15, min = 8
-        assert_eq!(task.split_two(8), Ok(None));
+        assert_eq!(task.split_two(8), None);
         assert_eq!(task.get(), 0..15); // unchanged on refusal
 
         // `remain == 2 * min` splits into exactly two `min`-sized halves.
         let task = Task::new(0..16);
-        let range = task.split_two(8).unwrap().unwrap();
+        let range = task.split_two(8).unwrap();
         assert_eq!(range, 8..16);
         assert_eq!(task.get(), 0..8);
 
         // A chunk smaller than `min` is never handed out.
         let task = Task::new(0..10);
-        assert_eq!(task.split_two(8), Ok(None));
+        assert_eq!(task.split_two(8), None);
     }
 
     /// A zero `min_chunk_size` is refused instead of "succeeding" with an empty
     /// half. Before the guard, the `remain < min * 2` threshold was vacuous
-    /// (`min * 2 == 0`), so an empty range returned `Ok(Some(start..start))` while
-    /// leaving `self` unchanged -- and `while task.split_two(0)?.is_some() {}`
+    /// (`min * 2 == 0`), so an empty range returned `Some(start..start)` while
+    /// leaving `self` unchanged -- and `while task.split_two(0).is_some() {}`
     /// spun forever. The queue hid this behind its own `.max(1)`; the public API
     /// must terminate on its own.
     #[test]
     fn split_two_refuses_a_zero_min_chunk_size() {
         // The sharp case: an empty range, where `midpoint` collapses to `start`.
         let task = Task::new(5..5);
-        assert_eq!(task.split_two(0), Ok(None));
+        assert_eq!(task.split_two(0), None);
         assert_eq!(
             task.get(),
             5..5,
@@ -617,16 +599,16 @@ mod tests {
         // A non-empty range is refused too, so the outcome never depends on
         // whether the range happens to be empty.
         let task = Task::new(0..100);
-        assert_eq!(task.split_two(0), Ok(None));
+        assert_eq!(task.split_two(0), None);
         assert_eq!(task.get(), 0..100);
 
         let task = Task::new(0..1);
-        assert_eq!(task.split_two(0), Ok(None));
+        assert_eq!(task.split_two(0), None);
 
         // Termination itself is the contract: this loop must end immediately.
         let task = Task::new(7..7);
         let mut rounds = 0u32;
-        while task.split_two(0).unwrap().is_some() {
+        while task.split_two(0).is_some() {
             rounds += 1;
             assert!(rounds < 4, "split_two(0) kept reporting a successful split");
         }
@@ -666,11 +648,7 @@ mod tests {
         let mut handles = Vec::new();
         for _ in 0..4 {
             let t = task.clone();
-            handles.push(thread::spawn(
-                move || {
-                    while t.split_two(1).unwrap().is_some() {}
-                },
-            ));
+            handles.push(thread::spawn(move || while t.split_two(1).is_some() {}));
         }
         for h in handles {
             h.join().unwrap();
@@ -686,37 +664,12 @@ mod tests {
         let mut handles = Vec::new();
         for _ in 0..4 {
             let t = task.clone();
-            handles.push(thread::spawn(
-                move || {
-                    while matches!(t.take(), Ok(Some(_))) {}
-                },
-            ));
+            handles.push(thread::spawn(move || while t.take().is_some() {}));
         }
         for h in handles {
             h.join().unwrap();
         }
         assert_eq!(task.remain(), 0);
-    }
-
-    #[test]
-    fn split_two_reports_invariant_violation_when_start_gt_end() {
-        // Only `from_raw_state` can build the inverted state `new` refuses;
-        // `split_two` reports it instead of normalising it away.
-        let bad = Task::from_state(std::sync::Arc::new(portable_atomic::AtomicU128::new(
-            (20u128 << 64) | 0xA,
-        )));
-        assert_eq!(bad.split_two(1), Err(RangeError));
-    }
-
-    /// `RangeError`'s rendered text and its `Error` impl (no source).
-    #[test]
-    fn range_error_display_and_error_impl() {
-        use std::{error::Error, format, string::ToString};
-        let e = RangeError;
-        assert_eq!(e.to_string(), "range error: start > end");
-        assert_eq!(format!("{e}"), "range error: start > end");
-        let as_dyn: &dyn Error = &e;
-        assert!(as_dyn.source().is_none());
     }
 
     /// `Task::new` panics on an inverted range.
@@ -817,36 +770,6 @@ mod tests {
         assert_eq!(task.start(), 8);
     }
 
-    /// `take` shares `split_two`'s `start > end -> Err` contract, so a corrupted
-    /// state is reported rather than normalised into a silently empty range.
-    #[test]
-    fn take_reports_invariant_violation_on_corrupted_state() {
-        let bad = Task::from_state(Arc::new(portable_atomic::AtomicU128::new(
-            (20u128 << 64) | 0xA,
-        )));
-        // Inline `20..10` would trip `clippy::reversed_empty_ranges`.
-        let inverted = core::ops::Range {
-            start: 20u64,
-            end: 10u64,
-        };
-        assert_eq!(bad.get(), inverted);
-        assert_eq!(bad.take(), Err(RangeError));
-        // Preserved, not normalised away: still diagnosable, and `take` agrees
-        // with `split_two` on the same input.
-        assert_eq!(bad.get(), inverted);
-        assert_eq!(bad.split_two(1), Err(RangeError));
-    }
-
-    /// `remain` saturates to 0 on an inverted range, which is why a corrupted
-    /// task looks "finished" to `steal`'s `max_by_key`.
-    #[test]
-    fn remain_saturates_to_zero_on_corrupted_state() {
-        let bad = Task::from_state(Arc::new(portable_atomic::AtomicU128::new(
-            (20u128 << 64) | 0xA,
-        )));
-        assert_eq!(bad.remain(), 0);
-    }
-
     /// `is_alive` follows the worker's own lifetime, independent of how many
     /// twins share the cursor.
     #[test]
@@ -879,12 +802,12 @@ mod tests {
     #[test]
     fn split_two_handles_u64_extremes_without_overflow() {
         let task = Task::new(0..u64::MAX);
-        let hi = task.split_two(1).unwrap().unwrap();
+        let hi = task.split_two(1).unwrap();
         assert_eq!(hi, (u64::MAX / 2)..u64::MAX);
         assert_eq!(task.get(), 0..(u64::MAX / 2));
 
         let task = Task::new((u64::MAX - 3)..u64::MAX);
-        let hi = task.split_two(1).unwrap().unwrap();
+        let hi = task.split_two(1).unwrap();
         assert_eq!(hi, (u64::MAX - 2)..u64::MAX);
         assert_eq!(task.get(), (u64::MAX - 3)..(u64::MAX - 2));
     }
@@ -897,12 +820,12 @@ mod tests {
     fn split_two_honours_a_min_chunk_size_above_half_the_range() {
         let big_min = u64::MAX / 2 + 1;
         let task = Task::new(0..u64::MAX);
-        assert_eq!(task.split_two(big_min), Ok(None));
+        assert_eq!(task.split_two(big_min), None);
         assert_eq!(task.get(), 0..u64::MAX, "a refused split changes nothing");
 
         // Exactly half is the boundary: both halves are at least `min`.
         let task = Task::new(0..u64::MAX);
-        let hi = task.split_two(u64::MAX / 2).unwrap().unwrap();
+        let hi = task.split_two(u64::MAX / 2).unwrap();
         assert_eq!(hi.start, u64::MAX / 2);
         assert!(hi.end - hi.start >= u64::MAX / 2);
         assert!(task.remain() >= u64::MAX / 2);
