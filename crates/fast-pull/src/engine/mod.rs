@@ -326,7 +326,6 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
                         if self.attempts.note(self.downloaded, &self.token) {
                             return Outcome::Done;
                         }
-                        drop(stream);
                         // Pace the restart like the error paths: a source that
                         // keeps ending its stream early would otherwise be
                         // re-requested at round-trip speed, and with
@@ -358,7 +357,6 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
                             // and the API reports the download as incomplete.
                             return Outcome::Done;
                         }
-                        drop(stream);
                         return Outcome::Claim { rebuild: true };
                     }
                     // A recoverable error leaves the stream usable: keep reading
