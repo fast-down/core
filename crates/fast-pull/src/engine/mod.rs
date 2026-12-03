@@ -182,59 +182,55 @@ where
             Self::Shared(mode) => mode.rebuild(),
         }
     }
-}
 
-/// Drive one worker until it finishes or the session is cancelled.
-///
-/// This is the whole difference between the engines' control flow: each mode
-/// only says what to claim, what one attempt did, and how to wait it out.
-pub async fn drive<R, WE>(mode: &mut Mode<R, WE>)
-where
-    R: Puller,
-    WE: Send + Unpin + 'static,
-{
-    let mut state = State::Claim;
-    loop {
-        state = match state {
-            State::Done => break,
-            State::Claim => match mode.claim() {
-                Next::Request => State::Request,
-                Next::Done => State::Done,
-            },
-            State::Request => match mode.attempt().await {
-                Outcome::Claim { rebuild } => {
+    /// Drive one worker until it finishes or the session is cancelled.
+    ///
+    /// This is the whole difference between the engines' control flow: each mode
+    /// only says what to claim, what one attempt did, and how to wait it out.
+    pub async fn drive(&mut self) {
+        let mut state = State::Claim;
+        loop {
+            state = match state {
+                State::Done => break,
+                State::Claim => match self.claim() {
+                    Next::Request => State::Request,
+                    Next::Done => State::Done,
+                },
+                State::Request => match self.attempt().await {
+                    Outcome::Claim { rebuild } => {
+                        if rebuild {
+                            self.rebuild();
+                        }
+                        State::Claim
+                    }
+                    Outcome::Backoff { gap, rebuild } => State::Backoff { gap, rebuild },
+                    Outcome::Done => State::Done,
+                },
+                State::Backoff { gap, rebuild } => {
+                    // Wait out the backoff first: cancelling during it must not pay
+                    // for building a client that will never be used. Rebuilding
+                    // after the wait also hands the next attempt a client that is
+                    // fresh at the moment it is needed, rather than one that has
+                    // been idle for the whole gap.
+                    let cancelled = if let Some(token) = self.backoff_token() {
+                        tokio::select! {
+                            () = token.cancelled() => true,
+                            () = tokio::time::sleep(gap) => false,
+                        }
+                    } else {
+                        tokio::time::sleep(gap).await;
+                        false
+                    };
+                    if cancelled {
+                        break;
+                    }
                     if rebuild {
-                        mode.rebuild();
+                        self.rebuild();
                     }
                     State::Claim
                 }
-                Outcome::Backoff { gap, rebuild } => State::Backoff { gap, rebuild },
-                Outcome::Done => State::Done,
-            },
-            State::Backoff { gap, rebuild } => {
-                // Wait out the backoff first: cancelling during it must not pay
-                // for building a client that will never be used. Rebuilding
-                // after the wait also hands the next attempt a client that is
-                // fresh at the moment it is needed, rather than one that has
-                // been idle for the whole gap.
-                let cancelled = if let Some(token) = mode.backoff_token() {
-                    tokio::select! {
-                        () = token.cancelled() => true,
-                        () = tokio::time::sleep(gap) => false,
-                    }
-                } else {
-                    tokio::time::sleep(gap).await;
-                    false
-                };
-                if cancelled {
-                    break;
-                }
-                if rebuild {
-                    mode.rebuild();
-                }
-                State::Claim
-            }
-        };
+            };
+        }
     }
 }
 

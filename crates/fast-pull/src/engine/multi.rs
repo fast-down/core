@@ -359,7 +359,7 @@ where
                 max_speculative,
                 current: 0..0,
             });
-            engine::drive(&mut mode).await;
+            mode.drive().await;
         });
         TokioHandle { id, token }
     }

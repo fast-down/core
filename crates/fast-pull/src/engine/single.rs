@@ -202,7 +202,7 @@ pub fn download_single<R: Puller, W: Pusher>(
             attempts: engine::Attempts::new(options.max_unproductive_attempts),
             downloaded: 0,
         });
-        engine::drive(&mut mode).await;
+        mode.drive().await;
     });
 
     tokio::spawn({
