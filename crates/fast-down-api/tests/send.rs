@@ -44,7 +44,7 @@ fn options(len: u64) -> DownloadOptions<std::iter::Once<std::ops::Range<u64>>> {
 fn downstream_construct_and_spawn_is_send() {
     fn check(puller: Puller, pusher: Pusher) {
         let _ = tokio::spawn(async move {
-            let result = download_multi(puller, pusher, options(1024));
+            let result = download_multi(puller, None, pusher, options(1024));
             tokio::time::sleep(Duration::from_millis(1)).await;
             result.set_threads(2);
             result.abort();
@@ -59,7 +59,7 @@ fn downstream_construct_and_spawn_is_send() {
 #[test]
 fn downstream_move_handle_into_spawn_is_send() {
     fn check(puller: Puller, pusher: Pusher) {
-        let result = download_multi(puller, pusher, options(1024));
+        let result = download_multi(puller, None, pusher, options(1024));
         let _ = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(1)).await;
             result.abort();

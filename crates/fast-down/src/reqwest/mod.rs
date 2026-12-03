@@ -532,7 +532,6 @@ mod tests {
         let puller = HttpPuller::new(
             Arc::new(format!("{}/concurrent", server.url()).parse().unwrap()),
             client,
-            None,
             FileId::default(),
         );
         let pusher = MemPusher::with_capacity(mock_data.len());
@@ -545,6 +544,7 @@ mod tests {
         let download_chunks = vec![0..mock_data.len() as u64];
         let result = download_multi(
             puller,
+            None,
             pusher,
             multi::DownloadOptions {
                 concurrent: 32,
@@ -687,7 +687,6 @@ mod tests {
         let puller = HttpPuller::new(
             Arc::new(format!("{}/churn", server.url()).parse().unwrap()),
             client,
-            None,
             FileId::default(),
         );
         #[allow(clippy::single_range_in_vec_init)]
@@ -696,6 +695,7 @@ mod tests {
         // `min_chunk_size` at 1 so a resize can split whatever remains.
         let result = download_multi(
             puller,
+            None,
             pusher,
             multi::DownloadOptions {
                 concurrent: 1,
@@ -801,7 +801,6 @@ mod tests {
         let puller = HttpPuller::new(
             Arc::new(format!("{}/sequential", server.url()).parse().unwrap()),
             client,
-            None,
             FileId::default(),
         );
         let pusher = MemPusher::with_capacity(mock_data.len());
@@ -814,6 +813,7 @@ mod tests {
         let download_chunks = vec![0..mock_data.len() as u64];
         let result = download_single(
             puller,
+            None,
             pusher,
             single::DownloadOptions {
                 retry_gap: Duration::from_secs(1),

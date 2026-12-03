@@ -1,4 +1,4 @@
-//! A deterministic in-memory [`Puller`] for tests, plus a helper
+//! A deterministic in-memory [`Puller`](crate::Puller) for tests, plus a helper
 //! to build mock payloads.
 
 use crate::{ProgressEntry, PullResult, PullStream, Puller};
@@ -42,9 +42,11 @@ impl MockPuller {
 }
 impl Puller for MockPuller {
     type Error = std::convert::Infallible;
+    type Prefetched = ();
     fn pull(
         &mut self,
         range: Option<&ProgressEntry>,
+        _prefetched: Option<Self::Prefetched>,
     ) -> impl Future<Output = PullResult<impl PullStream<Self::Error>, Self::Error>> {
         let data = match range {
             Some(r) => {
@@ -81,7 +83,7 @@ mod tests {
     use futures::TryStreamExt;
 
     async fn pull_all(puller: &mut MockPuller, range: Option<&ProgressEntry>) -> Vec<u8> {
-        let mut stream = puller.pull(range).await.unwrap();
+        let mut stream = puller.pull(range, None).await.unwrap();
         let mut got = Vec::new();
         while let Some(chunk) = stream.try_next().await.unwrap() {
             got.extend_from_slice(&chunk[..]);
@@ -142,7 +144,7 @@ mod tests {
         // by `PanicGuard`, so the message must say what went wrong.
         let data = build_mock_data(10);
         let mut puller = MockPuller::new(&data);
-        drop(puller.pull(Some(&(5..20))));
+        drop(puller.pull(Some(&(5..20)), None));
     }
 
     #[test]
@@ -151,6 +153,6 @@ mod tests {
         let data = build_mock_data(10);
         let mut puller = MockPuller::new(&data);
         let range = ProgressEntry { start: 8, end: 3 };
-        drop(puller.pull(Some(&range)));
+        drop(puller.pull(Some(&range), None));
     }
 }

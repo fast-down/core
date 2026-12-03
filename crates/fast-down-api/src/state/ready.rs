@@ -70,7 +70,8 @@ pub struct Ready {
     pub final_path: PathBuf,
     /// Prefetch metadata for the remote file.
     pub info: UrlInfo,
-    /// The prefetch response, reused to seed the first range request.
+    /// The prefetch response, handed to the download entry point so the one
+    /// pull that starts at byte 0 can reuse it.
     pub resp: Response,
     /// What `start` would do.
     pub outcome: ResumeOutcome,

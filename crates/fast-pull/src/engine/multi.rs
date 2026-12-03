@@ -13,6 +13,7 @@ use core::{
 };
 use crossfire::{MAsyncTx, MTx, RecvTimeoutError, WeakTx, mpmc, mpsc};
 use fast_steal::{ArmedTask, Executor, Handle, TaskQueue};
+use parking_lot::Mutex;
 use std::sync::{Arc, OnceLock};
 use tokio_util::sync::CancellationToken;
 
@@ -79,6 +80,11 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
 
 /// Start a multi-threaded concurrent download with work-stealing.
 ///
+/// `prefetched` is a response opened ahead of time. Only a task whose range
+/// starts at byte 0 can consume it; every other task issues its own request,
+/// and an unused value is dropped with the session instead of pinning its body
+/// and connection.
+///
 /// # Completion
 ///
 /// The session ends when every worker has exited: a worker is done with its
@@ -128,7 +134,8 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
 /// simply carry no work.
 #[allow(clippy::too_many_lines)]
 pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
-    mut puller: R,
+    puller: R,
+    prefetched: Option<R::Prefetched>,
     mut pusher: W,
     options: DownloadOptions<I>,
 ) -> DownloadResult<TokioExecutor<R, W::Error>, R::Error, W::Error> {
@@ -211,22 +218,13 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
     });
 
     let min_chunk_size = Arc::new(AtomicU64::new(options.min_chunk_size.max(1)));
-    // A prefetched response is rooted at 0, so only a task that starts there
-    // can consume it. If the list begins later (a resume with the prefix already
-    // on disk), no worker ever will, and leaving it in the shared slot would pin
-    // its unread body and connection until the session ends. Peek before the
-    // tasks are moved into the queue; the iterator yields ascending gaps, so the
-    // first one decides whether a 0-start task exists.
-    let mut tasks = options.download_chunks.peekable();
-    if tasks.peek().is_none_or(|range| range.start != 0) {
-        puller.discard_prefetched();
-    }
     let rt = tokio::runtime::Handle::current();
     let executor: TokioExecutor<R, W::Error> = TokioExecutor {
         token: token.clone(),
         tx: tx.downgrade(),
         tx_push: tx_push.downgrade(),
         puller,
+        prefetched: Arc::new(Mutex::new(prefetched)),
         id: AtomicUsize::new(0),
         retry_gap: options.retry_gap,
         pull_timeout: options.pull_timeout,
@@ -235,7 +233,7 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
         max_speculative: options.max_speculative,
         rt,
     };
-    let task_queue = TaskQueue::new(tasks);
+    let task_queue = TaskQueue::new(options.download_chunks);
     let _ = task_queue.set_threads(options.concurrent, options.min_chunk_size, Some(&executor));
     spawn_stall_watch(&tx, token.clone(), watch_stop, clock, options.stall_timeout);
 
@@ -287,6 +285,10 @@ where
     /// only has to observe the cancel once to know the session is over.
     token: CancellationToken,
     puller: R,
+    /// The prefetched response, shared with every worker: only the task whose
+    /// range starts at byte 0 takes it, and an unused one is dropped with the
+    /// executor.
+    prefetched: Arc<Mutex<Option<R::Prefetched>>>,
     retry_gap: Duration,
     pull_timeout: Duration,
     /// Fed by every worker when a chunk is accepted; read by the session's
@@ -322,6 +324,7 @@ where
         };
 
         let puller = self.puller.clone();
+        let prefetched = self.prefetched.clone();
         let min_chunk_size = self.min_chunk_size.clone();
         let pull_timeout = self.pull_timeout;
         let cfg_retry_gap = self.retry_gap;
@@ -342,6 +345,7 @@ where
             let _panic_guard = PanicGuard(panic_token);
             let mut mode = engine::Mode::Shared(engine::Shared {
                 puller,
+                prefetched,
                 task,
                 task_queue,
                 id,
@@ -391,6 +395,7 @@ mod tests {
         let download_chunks = [0..mock_data.len() as u64];
         let result = download_multi(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 concurrent: 32,
@@ -445,6 +450,7 @@ mod tests {
         let download_chunks = [0..mock_data.len() as u64];
         let result = download_multi(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 concurrent: 32,
@@ -490,6 +496,7 @@ mod tests {
         };
         let result = download_multi(
             puller,
+            None,
             MemPusher::with_capacity(data.len()),
             DownloadOptions {
                 concurrent: 1,
@@ -552,10 +559,12 @@ mod tests {
     }
     impl Puller for SlowMockPuller {
         type Error = std::convert::Infallible;
+        type Prefetched = ();
         #[allow(clippy::cast_possible_truncation)]
         fn pull(
             &mut self,
             range: Option<&ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<
             Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
         > + Send {
@@ -598,6 +607,7 @@ mod tests {
         let download_chunks = [0..mock_data.len() as u64];
         let result = download_multi(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 concurrent: 32,
@@ -735,9 +745,11 @@ mod tests {
     }
     impl crate::Puller for EmptyChunkPuller {
         type Error = std::convert::Infallible;
+        type Prefetched = ();
         fn pull(
             &mut self,
             range: Option<&crate::ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<
             Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
         > + Send {
@@ -772,9 +784,11 @@ mod tests {
     }
     impl crate::Puller for EmptyThenFullPuller {
         type Error = std::convert::Infallible;
+        type Prefetched = ();
         fn pull(
             &mut self,
             range: Option<&crate::ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<
             Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
         > + Send {
@@ -800,9 +814,11 @@ mod tests {
     struct EmptyStreamPuller;
     impl crate::Puller for EmptyStreamPuller {
         type Error = std::convert::Infallible;
+        type Prefetched = ();
         fn pull(
             &mut self,
             _range: Option<&crate::ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<
             Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
         > + Send {
@@ -819,9 +835,11 @@ mod tests {
     }
     impl crate::Puller for PullErrOncePuller {
         type Error = RecoverableErr;
+        type Prefetched = ();
         fn pull(
             &mut self,
             range: Option<&crate::ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<
             Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
         > + Send {
@@ -847,9 +865,11 @@ mod tests {
     }
     impl crate::Puller for StreamErrOncePuller {
         type Error = FatalErr;
+        type Prefetched = ();
         fn pull(
             &mut self,
             range: Option<&crate::ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<
             Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
         > + Send {
@@ -879,9 +899,11 @@ mod tests {
     }
     impl crate::Puller for RecoverableStreamErrOncePuller {
         type Error = RecoverableErr;
+        type Prefetched = ();
         fn pull(
             &mut self,
             range: Option<&crate::ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<
             Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
         > + Send {
@@ -922,6 +944,7 @@ mod tests {
         let download_chunks = [0..mock_data.len() as u64];
         let result = download_multi(
             puller,
+            None,
             sink,
             DownloadOptions {
                 concurrent: 32,
@@ -952,6 +975,7 @@ mod tests {
         let download_chunks = [0..mock_data.len() as u64];
         let result = download_multi(
             puller,
+            None,
             sink,
             DownloadOptions {
                 concurrent: 4,
@@ -996,6 +1020,7 @@ mod tests {
         let download_chunks = [0..mock_data.len() as u64];
         let result = download_multi(
             puller,
+            None,
             sink,
             DownloadOptions {
                 concurrent: 32,
@@ -1026,6 +1051,7 @@ mod tests {
         let download_chunks = [0..mock_data.len() as u64];
         let result = download_multi(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 concurrent: 32,
@@ -1055,6 +1081,7 @@ mod tests {
         let download_chunks = [0..mock_data.len() as u64];
         let result = download_multi(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 concurrent: 32,
@@ -1082,6 +1109,7 @@ mod tests {
         let download_chunks = [0..1024u64];
         let result = download_multi(
             EmptyStreamPuller,
+            None,
             pusher,
             DownloadOptions {
                 concurrent: 1,
@@ -1138,6 +1166,7 @@ mod tests {
         let download_chunks = [0..mock_data.len() as u64];
         let result = download_multi(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 concurrent: 32,
@@ -1170,6 +1199,7 @@ mod tests {
         let download_chunks = [0..mock_data.len() as u64];
         let result = download_multi(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 concurrent: 32,
@@ -1196,30 +1226,30 @@ mod tests {
         let mut empty = EmptyChunkPuller {
             data: Arc::from(b"abcdef".as_slice()),
         };
-        let _ = empty.pull(Some(&(0..2u64))).await;
-        let _ = empty.pull(None).await;
+        let _ = empty.pull(Some(&(0..2u64)), None).await;
+        let _ = empty.pull(None, None).await;
 
         let mut pull_err = PullErrOncePuller {
             data: Arc::from(b"abcdef".as_slice()),
             failed: Arc::new(AtomicBool::new(false)),
         };
-        let _ = pull_err.pull(Some(&(0..2u64))).await; // first call errors, sets `failed`
-        let _ = pull_err.pull(None).await; // success path, `None` arm
+        let _ = pull_err.pull(Some(&(0..2u64)), None).await; // first call errors, sets `failed`
+        let _ = pull_err.pull(None, None).await; // success path, `None` arm
 
         let mut stream_err = StreamErrOncePuller {
             data: Arc::from(b"abcdef".as_slice()),
             failed: Arc::new(AtomicBool::new(false)),
         };
-        let _ = stream_err.pull(Some(&(0..2u64))).await;
-        let _ = stream_err.pull(None).await;
+        let _ = stream_err.pull(Some(&(0..2u64)), None).await;
+        let _ = stream_err.pull(None, None).await;
 
         let mut rec_stream_err = RecoverableStreamErrOncePuller {
             data: Arc::from(b"abcdef".as_slice()),
             failed: Arc::new(AtomicBool::new(false)),
         };
-        let _ = rec_stream_err.pull(Some(&(0..2u64))).await; // first: `Some` arm + error
-        let _ = rec_stream_err.pull(Some(&(0..2u64))).await; // not-first: `Some` arm
-        let _ = rec_stream_err.pull(None).await; // `None` arm
+        let _ = rec_stream_err.pull(Some(&(0..2u64)), None).await; // first: `Some` arm + error
+        let _ = rec_stream_err.pull(Some(&(0..2u64)), None).await; // not-first: `Some` arm
+        let _ = rec_stream_err.pull(None, None).await; // `None` arm
     }
 
     #[tokio::test]
@@ -1230,12 +1260,12 @@ mod tests {
             data: Arc::from(b"hello world".as_slice()),
             delay: Duration::ZERO,
         };
-        assert!(p.pull(None).await.is_ok());
+        assert!(p.pull(None, None).await.is_ok());
         let mut p2 = SlowMockPuller {
             data: Arc::from(b"hello world".as_slice()),
             delay: Duration::ZERO,
         };
-        assert!(p2.pull(Some(&(0..5))).await.is_ok());
+        assert!(p2.pull(Some(&(0..5)), None).await.is_ok());
     }
 
     /// A [`Puller`] that yields one chunk on its *first* pull, then a stream that
@@ -1249,9 +1279,11 @@ mod tests {
     }
     impl crate::Puller for TimeoutOncePuller {
         type Error = std::convert::Infallible;
+        type Prefetched = ();
         fn pull(
             &mut self,
             range: Option<&crate::ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<
             Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
         > + Send {
@@ -1296,9 +1328,11 @@ mod tests {
     }
     impl crate::Puller for HeadStallOncePuller {
         type Error = std::convert::Infallible;
+        type Prefetched = ();
         fn pull(
             &mut self,
             range: Option<&crate::ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<
             Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
         > + Send {
@@ -1341,6 +1375,7 @@ mod tests {
         let download_chunks = [0..mock_data.len() as u64];
         let result = download_multi(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 concurrent: 1,
@@ -1383,9 +1418,11 @@ mod tests {
         }
         impl crate::Puller for CloneCountingPuller {
             type Error = RecoverableErr;
+            type Prefetched = ();
             fn pull(
                 &mut self,
                 range: Option<&crate::ProgressEntry>,
+                _prefetched: Option<Self::Prefetched>,
             ) -> impl Future<
                 Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
             > + Send {
@@ -1417,6 +1454,7 @@ mod tests {
         let download_chunks = [0..mock_data.len() as u64];
         let result = download_multi(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 concurrent: 1,
@@ -1460,6 +1498,7 @@ mod tests {
         let download_chunks = [0..mock_data.len() as u64];
         let result = download_multi(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 concurrent: 1,
@@ -1497,6 +1536,7 @@ mod tests {
         let download_chunks = [0..mock_data.len() as u64];
         let result = download_multi(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 concurrent: 32,
@@ -1530,6 +1570,7 @@ mod tests {
         let download_chunks = [0..mock_data.len() as u64];
         let result = download_multi(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 concurrent: 4,
@@ -1565,9 +1606,11 @@ mod tests {
     }
     impl crate::Puller for SlowStreamPuller {
         type Error = std::convert::Infallible;
+        type Prefetched = ();
         fn pull(
             &mut self,
             range: Option<&crate::ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<
             Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
         > + Send {
@@ -1603,6 +1646,7 @@ mod tests {
         let receive = pusher.receive.clone();
         let result = download_multi(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 concurrent: 32,
@@ -1637,9 +1681,11 @@ mod tests {
 
     impl crate::Puller for GatedPuller {
         type Error = std::convert::Infallible;
+        type Prefetched = ();
         fn pull(
             &mut self,
             range: Option<&crate::ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<
             Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
         > + Send {
@@ -1702,6 +1748,7 @@ mod tests {
         let download_chunks = [0..64u64, 64..128u64];
         let result = download_multi(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 concurrent: 2,
@@ -1786,9 +1833,11 @@ mod tests {
     struct AlwaysStallPuller;
     impl crate::Puller for AlwaysStallPuller {
         type Error = std::convert::Infallible;
+        type Prefetched = ();
         fn pull(
             &mut self,
             _range: Option<&crate::ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<
             Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
         > + Send {
@@ -1804,6 +1853,7 @@ mod tests {
         // retried. The stall watchdog must cancel the session and report it.
         let result = download_multi(
             AlwaysStallPuller,
+            None,
             MemPusher::with_capacity(0),
             DownloadOptions {
                 concurrent: 2,
@@ -1851,10 +1901,12 @@ mod tests {
 
     impl crate::Puller for OneChunkThenStallPuller {
         type Error = std::convert::Infallible;
+        type Prefetched = ();
 
         fn pull(
             &mut self,
             _range: Option<&crate::ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<
             Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
         > + Send {
@@ -1872,6 +1924,7 @@ mod tests {
     async fn push_driver_panic_stops_the_workers() {
         let result = download_multi(
             OneChunkThenStallPuller,
+            None,
             PanickingSink,
             DownloadOptions {
                 concurrent: 2,
@@ -1901,10 +1954,12 @@ mod tests {
 
     impl crate::Puller for PanickingPuller {
         type Error = std::convert::Infallible;
+        type Prefetched = ();
 
         async fn pull(
             &mut self,
             _range: Option<&crate::ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error> {
             // A real `.await` makes this a genuine `async fn`; the pull itself
             // panics on its first poll, which is what the test is about.
@@ -1925,6 +1980,7 @@ mod tests {
     async fn worker_panic_aborts_the_session() {
         let result = download_multi(
             PanickingPuller,
+            None,
             MemPusher::with_capacity(1024),
             DownloadOptions {
                 concurrent: 2,
@@ -1950,38 +2006,54 @@ mod tests {
         );
     }
 
-    /// A puller that records whether the engine released its prefetched response.
+    /// A puller that records whether a pull received the prefetched value, and a
+    /// prefetched value that records when the engine (or the pull) drops it.
     #[derive(Clone)]
-    struct DiscardProbe {
+    struct PrefetchProbe {
         inner: MockPuller,
-        discarded: Arc<AtomicBool>,
+        received: Arc<AtomicBool>,
     }
 
-    impl crate::Puller for DiscardProbe {
+    struct ProbePrefetch(Arc<AtomicBool>);
+
+    impl Drop for ProbePrefetch {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl crate::Puller for PrefetchProbe {
         type Error = std::convert::Infallible;
+        type Prefetched = ProbePrefetch;
         fn pull(
             &mut self,
             range: Option<&ProgressEntry>,
+            prefetched: Option<Self::Prefetched>,
         ) -> impl std::future::Future<
             Output = PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
         > + Send {
-            self.inner.pull(range)
-        }
-        fn discard_prefetched(&mut self) {
-            self.discarded.store(true, Ordering::SeqCst);
+            if prefetched.is_some() {
+                self.received.store(true, Ordering::SeqCst);
+            }
+            drop(prefetched);
+            self.inner.pull(range, None)
         }
     }
 
-    async fn run_discard_probe(chunks: &[ProgressEntry], len: usize) -> bool {
+    /// Run a session over `chunks`, returning `(received, dropped)`: whether a
+    /// pull got the prefetched value and whether it was eventually dropped.
+    async fn run_prefetch_probe(chunks: &[ProgressEntry], len: usize) -> (bool, bool) {
         let data = build_mock_data(len);
-        let discarded = Arc::new(AtomicBool::new(false));
-        let puller = DiscardProbe {
+        let received = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let puller = PrefetchProbe {
             inner: MockPuller::new(&data),
-            discarded: discarded.clone(),
+            received: received.clone(),
         };
         let pusher = MemPusher::with_capacity(len);
         let result = download_multi(
             puller,
+            Some(ProbePrefetch(dropped.clone())),
             pusher,
             DownloadOptions {
                 concurrent: 2,
@@ -1999,26 +2071,30 @@ mod tests {
         })
         .await
         .expect("the session must end");
-        discarded.load(Ordering::SeqCst)
+        // The executor owns an untouched prefetched value for as long as the
+        // result handle lives, so only its drop releases the last one.
+        drop(result);
+        (
+            received.load(Ordering::SeqCst),
+            dropped.load(Ordering::SeqCst),
+        )
     }
 
     #[tokio::test(flavor = "multi_thread")]
     #[allow(clippy::single_range_in_vec_init)]
-    async fn a_task_list_starting_later_releases_the_prefetched_response() {
-        // No task starts at 0, so no worker can consume the prefetched
-        // response; the engine must drop it instead of pinning it.
-        assert!(
-            run_discard_probe(&[100..200], 256).await,
-            "a list without a 0-start task must discard the prefetched response"
-        );
+    async fn a_task_list_starting_later_drops_the_prefetched_response() {
+        // No task starts at 0, so no pull can consume the prefetched response;
+        // the engine must drop it at the end instead of keeping it in a slot.
+        let (received, dropped) = run_prefetch_probe(&[100..200], 256).await;
+        assert!(!received, "no 0-start task may receive the response");
+        assert!(dropped, "the unused response must be dropped");
     }
 
     #[tokio::test(flavor = "multi_thread")]
     #[allow(clippy::single_range_in_vec_init)]
-    async fn a_task_list_starting_at_zero_keeps_the_prefetched_response() {
-        assert!(
-            !run_discard_probe(&[0..200], 256).await,
-            "a 0-start task may consume the prefetched response; it must be kept"
-        );
+    async fn a_task_list_starting_at_zero_consumes_the_prefetched_response() {
+        let (received, dropped) = run_prefetch_probe(&[0..200], 256).await;
+        assert!(received, "the 0-start task must receive the response");
+        assert!(dropped, "the consumed response must be dropped after use");
     }
 }

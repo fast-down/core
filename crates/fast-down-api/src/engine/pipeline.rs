@@ -7,9 +7,7 @@ use fast_down::{
     fast_puller::{CookieStore, FastDownPuller, FastDownPullerOptions},
 };
 use file_alloc::FileAlloc;
-use parking_lot::Mutex;
-use reqwest::Response;
-use std::{path::Path, sync::Arc};
+use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
 /// Construct the (puller, pusher) pipeline for `path`.
@@ -29,8 +27,11 @@ use tokio_util::sync::CancellationToken;
 ///   (`Authorization`, `Cookie`) are dropped when the two are on different
 ///   origins — the prefetch already strips them across an origin boundary, and
 ///   rebuilding the client on the target must not put them back.
-/// * `resp` is the prefetch response, reused to seed the first range request.
 /// * `path` is the `.part` file to write; `tx` receives error events.
+///
+/// The prefetched response is **not** stored in the puller: the caller passes it
+/// to the download entry point, which hands it to the one pull that starts at
+/// byte 0.
 ///
 /// With [`Config::pre_alloc`] enabled and a known size, the whole file is
 /// reserved on disk right after it is opened ([`Event::Allocating`]); a failed
@@ -40,13 +41,11 @@ pub async fn build_pipeline(
     config: &Config,
     info: &UrlInfo,
     requested_url: &url::Url,
-    resp: Response,
     path: &Path,
     tx: &Tx,
     token: &CancellationToken,
     cookie_store: CookieStore,
 ) -> Option<Result<(FastDownPuller, BoxPusher), Event>> {
-    let resp = Some(Arc::new(Mutex::new(Some(resp))));
     token
         .run_until_cancelled(async move {
             // Report rejected headers here: this map is built from the run's
@@ -65,7 +64,6 @@ pub async fn build_pipeline(
                 accept_invalid_hostnames: config.accept_invalid_hostnames,
                 cookie_store,
                 file_id: info.file_id.clone(),
-                resp,
                 available_ips: config.local_address.clone().into(),
                 max_redirects: config.max_redirects,
                 connect_timeout: config.connect_timeout,

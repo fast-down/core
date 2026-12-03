@@ -28,9 +28,19 @@ pub type PullResult<T, E> = Result<T, (E, Option<Duration>)>;
 pub trait Puller: Send + Sync + Clone + 'static {
     /// Error produced while pulling.
     type Error: PullerError;
+    /// The prefetched response this puller may hand to one pull, if any.
+    ///
+    /// An implementation that never prefetches uses `()`.
+    type Prefetched: Send + 'static;
     /// Pull a (sub)range of the source as a stream of byte chunks.
     ///
-    /// Passing `None` for `range` requests the entire source. The returned
+    /// Passing `None` for `range` requests the entire source. `prefetched` is
+    /// the value the engine received for this pull, if any: a response that was
+    /// opened ahead of time and can replace the request. Only a pull whose
+    /// `range` starts at offset 0 can consume it; any other pull must drop it
+    /// instead of returning a body rooted at the wrong offset. The engine owns
+    /// the value until it hands it to one pull and drops it when no pull can
+    /// consume it. The returned
     /// [`PullStream`] yields [`Bytes`] chunks; each error carries an optional
     /// retry delay that the engine honors via its retry backoff. Implementors
     /// must be `Clone` so workers can be spawned and work can be stolen/retried.
@@ -50,16 +60,8 @@ pub trait Puller: Send + Sync + Clone + 'static {
     fn pull(
         &mut self,
         range: Option<&ProgressEntry>,
+        prefetched: Option<Self::Prefetched>,
     ) -> impl Future<Output = PullResult<impl PullStream<Self::Error>, Self::Error>> + Send;
-
-    /// Release a response the implementation prefetched and will not reuse.
-    ///
-    /// [`download_multi`](crate::multi::download_multi) calls this after it has
-    /// looked at the first task: when no task starts at offset 0, the prefetched
-    /// response cannot serve any of them, and leaving it in place would pin its
-    /// unread body and connection for the whole session. The default is a no-op;
-    /// `download_single` never calls it (it always starts at 0).
-    fn discard_prefetched(&mut self) {}
 }
 
 /// Extension trait for pull errors, distinguishing recoverable failures from ones

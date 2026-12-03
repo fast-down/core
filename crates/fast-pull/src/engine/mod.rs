@@ -26,6 +26,7 @@ use core::time::Duration;
 use crossfire::{AsyncTx, MAsyncTx, MTx, mpmc, mpsc, spsc};
 use fast_steal::{ArmedTask, Claim, StealOutcome, TaskQueue};
 use futures::TryStreamExt;
+use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio_util::sync::CancellationToken;
@@ -242,6 +243,10 @@ pub struct Sequential<R: Puller, WE: Send + Unpin + 'static> {
     /// Rebuilt between attempts that failed; the source may not support Range,
     /// so there is no cursor to resume from.
     pub puller: R,
+    /// The prefetched response handed to the first attempt. Every attempt of a
+    /// sequential download starts at byte 0, so the first one consumes it (if
+    /// it is still there) and later attempts get `None`.
+    pub prefetched: Option<R::Prefetched>,
     /// Session event channel.
     pub tx: MTx<mpmc::List<Event<R::Error, WE>>>,
     /// Pull → push queue.
@@ -284,7 +289,7 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
     /// * a failed `pull` request is a restart that made no progress and counts
     ///   as unproductive too.
     async fn attempt(&mut self) -> Outcome {
-        let mut stream = match self.puller.pull(None).await {
+        let mut stream = match self.puller.pull(None, self.prefetched.take()).await {
             Ok(stream) => stream,
             Err((e, retry_gap)) => {
                 let _ = self.tx.send(Event::PullError(SEQUENTIAL_ID, e));
@@ -380,6 +385,10 @@ pub struct Shared<R: Puller, WE: Send + Unpin + 'static> {
     /// Rebuilt between attempts that failed, so a retry leaves the rejected or
     /// wedged client and source IP behind.
     pub puller: R,
+    /// The prefetched response, taken by the worker whose task starts at byte 0.
+    /// Every worker shares it; once taken no other pull can consume it, and if
+    /// no task starts at 0 it is dropped with the session.
+    pub prefetched: Arc<Mutex<Option<R::Prefetched>>>,
     /// The armed task this worker fills.
     pub task: ArmedTask,
     /// Queue the completed range is deregistered from and fresh work is stolen
@@ -455,13 +464,22 @@ impl<R: Puller, WE: Send + Unpin + 'static> Shared<R, WE> {
     /// Request the claimed range and drain it until the attempt ends.
     async fn attempt(&mut self) -> Outcome {
         let current = &self.current;
+        // A prefetched response is rooted at byte 0, so only the task starting
+        // there can consume it. Taking it out of the shared slot leaves every
+        // other worker with `None`; if no task starts at 0 the slot keeps it
+        // until the session drops it.
+        let prefetched = if current.start == 0 {
+            self.prefetched.lock().take()
+        } else {
+            None
+        };
         let t = tokio::select! {
             () = self.token.cancelled() => return Outcome::Done,
             // A zero timeout disables the guard instead of arming an
             // always-ready `sleep(ZERO)` that would win every poll and flood
             // the session with `PullTimeout`.
             () = tokio::time::sleep(self.pull_timeout), if !self.pull_timeout.is_zero() => None,
-            t = self.puller.pull(Some(current)) => Some(t)
+            t = self.puller.pull(Some(current), prefetched) => Some(t)
         };
         match t {
             Some(Ok(stream)) => {

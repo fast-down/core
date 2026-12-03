@@ -460,7 +460,6 @@ async fn drive(
         &config,
         &info,
         &record.url,
-        resp,
         &tmp_path,
         tx,
         token,
@@ -487,7 +486,7 @@ async fn drive(
     announce_start(&tmp_path, &fd_path, &record, tx);
 
     // 4. Drive the engine session to completion.
-    let session = start_session(&config, &info, puller, pusher);
+    let session = start_session(&config, &info, puller, Some(resp), pusher);
     let _attachment = ctx.attach(&session);
     let (record, engine_aborted) =
         drive_session(record, &fd_path, &info, &config, session, tx, token).await;
@@ -859,11 +858,13 @@ fn start_session(
     config: &Config,
     info: &UrlInfo,
     puller: FastDownPuller,
+    prefetched: Option<Response>,
     pusher: BoxPusher,
 ) -> Session {
     if info.fast_download {
         download_multi(
             puller,
+            prefetched,
             pusher,
             fast_down::multi::DownloadOptions {
                 download_chunks: invert(
@@ -883,6 +884,7 @@ fn start_session(
     } else {
         download_single(
             puller,
+            prefetched,
             pusher,
             fast_down::single::DownloadOptions {
                 retry_gap: config.retry_gap,

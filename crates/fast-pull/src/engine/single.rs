@@ -80,6 +80,9 @@ pub struct DownloadOptions {
 /// The puller fetches the entire file sequentially, chunk by chunk.
 /// Supports retries and progress events via [`DownloadResult`].
 ///
+/// `prefetched` is a response opened ahead of time; the first attempt (which
+/// always starts at byte 0) consumes it, and later retries get `None`.
+///
 /// # Completion
 ///
 /// The end of the pull stream — `Ok(None)` from `try_next` — normally ends the
@@ -123,6 +126,7 @@ pub struct DownloadOptions {
 #[allow(clippy::too_many_lines)]
 pub fn download_single<R: Puller, W: Pusher>(
     puller: R,
+    prefetched: Option<R::Prefetched>,
     mut pusher: W,
     options: DownloadOptions,
 ) -> DownloadResult<TokioExecutor<R, W::Error>, R::Error, W::Error> {
@@ -189,6 +193,7 @@ pub fn download_single<R: Puller, W: Pusher>(
         // bound.
         let mut mode = engine::Mode::Sequential(engine::Sequential {
             puller,
+            prefetched,
             tx,
             tx_push,
             clock: pull_clock,
@@ -289,6 +294,7 @@ mod tests {
         let download_chunks = [0..mock_data.len() as u64];
         let result = download_single(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 retry_gap: Duration::from_secs(1),
@@ -324,6 +330,7 @@ mod tests {
         let receive = pusher.receive.clone();
         let result = download_single(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 retry_gap: Duration::from_secs(1),
@@ -377,10 +384,12 @@ mod tests {
     }
     impl Puller for SlowMockPuller {
         type Error = std::convert::Infallible;
+        type Prefetched = ();
         #[allow(clippy::cast_possible_truncation)]
         fn pull(
             &mut self,
             range: Option<&ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<
             Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
         > + Send {
@@ -417,6 +426,7 @@ mod tests {
         let pusher = BufWriterPusher::new(inner, mock_data.len() + 1);
         let result = download_single(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 retry_gap: Duration::from_secs(1),
@@ -478,6 +488,7 @@ mod tests {
         let pusher = BufWriterPusher::new(inner, mock_data.len() + 1);
         let result = download_single(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 retry_gap: Duration::from_secs(1),
@@ -620,9 +631,11 @@ mod tests {
     }
     impl crate::Puller for PullErrOncePuller {
         type Error = RecoverableErr;
+        type Prefetched = ();
         fn pull(
             &mut self,
             range: Option<&crate::ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<
             Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
         > + Send {
@@ -648,9 +661,11 @@ mod tests {
     }
     impl crate::Puller for StreamErrOncePuller {
         type Error = FatalErr;
+        type Prefetched = ();
         fn pull(
             &mut self,
             range: Option<&crate::ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<
             Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
         > + Send {
@@ -682,9 +697,11 @@ mod tests {
     }
     impl crate::Puller for AlwaysTruncatedPuller {
         type Error = FatalErr;
+        type Prefetched = ();
         fn pull(
             &mut self,
             _range: Option<&crate::ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<
             Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
         > + Send {
@@ -708,9 +725,11 @@ mod tests {
     }
     impl crate::Puller for RecoverableStreamErrOncePuller {
         type Error = RecoverableErr;
+        type Prefetched = ();
         fn pull(
             &mut self,
             range: Option<&crate::ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<
             Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
         > + Send {
@@ -746,6 +765,7 @@ mod tests {
         let receive = sink.receive.clone();
         let result = download_single(
             puller,
+            None,
             sink,
             DownloadOptions {
                 retry_gap: Duration::ZERO,
@@ -770,6 +790,7 @@ mod tests {
         let receive = sink.data.clone();
         let result = download_single(
             puller,
+            None,
             sink,
             DownloadOptions {
                 retry_gap: Duration::ZERO,
@@ -808,6 +829,7 @@ mod tests {
         let receive = sink.receive.clone();
         let result = download_single(
             puller,
+            None,
             sink,
             DownloadOptions {
                 retry_gap: Duration::ZERO,
@@ -832,6 +854,7 @@ mod tests {
         let receive = pusher.receive.clone();
         let result = download_single(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 retry_gap: Duration::ZERO,
@@ -860,6 +883,7 @@ mod tests {
         sink.always_fail_flush = true;
         let result = download_single(
             puller,
+            None,
             sink,
             DownloadOptions {
                 retry_gap: Duration::ZERO,
@@ -920,6 +944,7 @@ mod tests {
         sink.always_fail_flush = true;
         let result = download_single(
             puller,
+            None,
             sink,
             DownloadOptions {
                 retry_gap: Duration::from_millis(10),
@@ -955,6 +980,7 @@ mod tests {
         let started = std::time::Instant::now();
         let result = download_single(
             puller,
+            None,
             sink,
             DownloadOptions {
                 retry_gap: Duration::from_secs(10),
@@ -988,6 +1014,7 @@ mod tests {
         let receive = pusher.receive.clone();
         let result = download_single(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 retry_gap: Duration::ZERO,
@@ -1016,6 +1043,7 @@ mod tests {
         let pusher = MemPusher::with_capacity(mock_data.len());
         let result = download_single(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 retry_gap: Duration::ZERO,
@@ -1078,9 +1106,11 @@ mod tests {
 
     impl crate::Puller for ScriptedPuller {
         type Error = FatalErr;
+        type Prefetched = ();
         fn pull(
             &mut self,
             _range: Option<&crate::ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<
             Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
         > + Send {
@@ -1128,6 +1158,7 @@ mod tests {
         let receive = pusher.receive.clone();
         let result = download_single(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 retry_gap: Duration::ZERO,
@@ -1173,6 +1204,7 @@ mod tests {
         let pusher = MemPusher::with_capacity(good.len());
         let result = download_single(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 retry_gap: Duration::from_millis(20),
@@ -1215,6 +1247,7 @@ mod tests {
         let pusher = MemPusher::with_capacity(good.len());
         let result = download_single(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 retry_gap: Duration::ZERO,
@@ -1250,9 +1283,11 @@ mod tests {
 
     impl crate::Puller for PullErrAlwaysPuller {
         type Error = RecoverableErr;
+        type Prefetched = ();
         fn pull(
             &mut self,
             _range: Option<&crate::ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<
             Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
         > + Send {
@@ -1275,6 +1310,7 @@ mod tests {
         };
         let result = download_single(
             puller,
+            None,
             MemPusher::with_capacity(0),
             DownloadOptions {
                 retry_gap: Duration::ZERO,
@@ -1302,9 +1338,11 @@ mod tests {
 
     impl crate::Puller for SlowRetryPuller {
         type Error = RecoverableErr;
+        type Prefetched = ();
         fn pull(
             &mut self,
             _range: Option<&crate::ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<
             Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
         > + Send {
@@ -1322,6 +1360,7 @@ mod tests {
         // must not sit it out: the sleep has to race the pull token.
         let result = download_single(
             SlowRetryPuller,
+            None,
             MemPusher::with_capacity(0),
             DownloadOptions {
                 retry_gap: Duration::ZERO,
@@ -1355,6 +1394,7 @@ mod tests {
         let pusher = MemPusher::with_capacity(mock_data.len());
         let result = download_single(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 retry_gap: Duration::ZERO,
@@ -1397,6 +1437,7 @@ mod tests {
         let receive = pusher.receive.clone();
         let result = download_single(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 retry_gap: Duration::ZERO,
@@ -1423,6 +1464,7 @@ mod tests {
         let receive = pusher.receive.clone();
         let result = download_single(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 retry_gap: Duration::ZERO,
@@ -1446,25 +1488,25 @@ mod tests {
             data: Arc::from(b"abcdef".as_slice()),
             failed: Arc::new(AtomicBool::new(false)),
         };
-        let _ = pull_err.pull(Some(&(0..2u64))).await; // first call errors, sets `failed`
-        let _ = pull_err.pull(Some(&(0..2u64))).await; // success path, `Some` arm
-        let _ = pull_err.pull(None).await; // success path, `None` arm
+        let _ = pull_err.pull(Some(&(0..2u64)), None).await; // first call errors, sets `failed`
+        let _ = pull_err.pull(Some(&(0..2u64)), None).await; // success path, `Some` arm
+        let _ = pull_err.pull(None, None).await; // success path, `None` arm
 
         let mut stream_err = StreamErrOncePuller {
             data: Arc::from(b"abcdef".as_slice()),
             failed: Arc::new(AtomicBool::new(false)),
         };
-        let _ = stream_err.pull(Some(&(0..2u64))).await;
-        let _ = stream_err.pull(Some(&(0..2u64))).await; // success path, `Some` arm
-        let _ = stream_err.pull(None).await; // success path, `None` arm
+        let _ = stream_err.pull(Some(&(0..2u64)), None).await;
+        let _ = stream_err.pull(Some(&(0..2u64)), None).await; // success path, `Some` arm
+        let _ = stream_err.pull(None, None).await; // success path, `None` arm
 
         let mut rec_stream_err = RecoverableStreamErrOncePuller {
             data: Arc::from(b"abcdef".as_slice()),
             failed: Arc::new(AtomicBool::new(false)),
         };
-        let _ = rec_stream_err.pull(Some(&(0..2u64))).await; // first: `Some` arm + error branch
-        let _ = rec_stream_err.pull(Some(&(0..2u64))).await; // not-first: `Some` arm
-        let _ = rec_stream_err.pull(None).await; // `None` arm
+        let _ = rec_stream_err.pull(Some(&(0..2u64)), None).await; // first: `Some` arm + error branch
+        let _ = rec_stream_err.pull(Some(&(0..2u64)), None).await; // not-first: `Some` arm
+        let _ = rec_stream_err.pull(None, None).await; // `None` arm
     }
 
     #[test]
@@ -1484,7 +1526,7 @@ mod tests {
             data: Arc::from(b"hello world".as_slice()),
             delay: Duration::ZERO,
         };
-        assert!(p.pull(Some(&(0..5))).await.is_ok());
+        assert!(p.pull(Some(&(0..5)), None).await.is_ok());
     }
 
     #[tokio::test]
@@ -1498,6 +1540,7 @@ mod tests {
         let receive = pusher.receive.clone();
         let result = download_single(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 retry_gap: Duration::from_secs(1),
@@ -1525,9 +1568,11 @@ mod tests {
     }
     impl crate::Puller for PullErrNoGapPuller {
         type Error = RecoverableErr;
+        type Prefetched = ();
         fn pull(
             &mut self,
             range: Option<&crate::ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<
             Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
         > + Send {
@@ -1559,6 +1604,7 @@ mod tests {
         let receive = pusher.receive.clone();
         let result = download_single(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 retry_gap: Duration::ZERO,
@@ -1597,9 +1643,11 @@ mod tests {
     struct StallPuller;
     impl Puller for StallPuller {
         type Error = std::convert::Infallible;
+        type Prefetched = ();
         fn pull(
             &mut self,
             _range: Option<&ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<Output = PullResult<impl PullStream<Self::Error>, Self::Error>> + Send
         {
             std::future::ready(Ok(PendingStream))
@@ -1616,6 +1664,7 @@ mod tests {
         let pusher = MemPusher::with_capacity(0);
         let result = download_single(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 retry_gap: Duration::from_secs(1),
@@ -1647,10 +1696,12 @@ mod tests {
 
     impl Puller for BigChunkPuller {
         type Error = std::convert::Infallible;
+        type Prefetched = ();
 
         fn pull(
             &mut self,
             _range: Option<&ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<Output = PullResult<impl PullStream<Self::Error>, Self::Error>> + Send
         {
             type PullItem = crate::PullResult<Bytes, std::convert::Infallible>;
@@ -1704,6 +1755,7 @@ mod tests {
         };
         let result = download_single(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 retry_gap: Duration::ZERO,
@@ -1735,6 +1787,7 @@ mod tests {
         // hung until the test timeout.
         let result = download_single(
             OneChunkThenStallPuller,
+            None,
             PanickingSink,
             DownloadOptions {
                 retry_gap: Duration::ZERO,
@@ -1776,10 +1829,12 @@ mod tests {
 
     impl Puller for OneChunkThenStallPuller {
         type Error = std::convert::Infallible;
+        type Prefetched = ();
 
         fn pull(
             &mut self,
             _range: Option<&crate::ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<
             Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
         > + Send {
@@ -1808,6 +1863,7 @@ mod tests {
         let pusher = MemPusher::with_capacity(mock_data.len());
         let result = download_single(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 retry_gap: Duration::ZERO,
@@ -1841,10 +1897,12 @@ mod tests {
 
     impl Puller for PanickingPuller {
         type Error = std::convert::Infallible;
+        type Prefetched = ();
 
         async fn pull(
             &mut self,
             _range: Option<&ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> PullResult<impl PullStream<Self::Error>, Self::Error> {
             // A real `.await` makes this a genuine `async fn`; the pull itself
             // panics on its first poll, which is what the test is about.
@@ -1865,6 +1923,7 @@ mod tests {
         // failed download instead.
         let result = download_single(
             PanickingPuller,
+            None,
             MemPusher::with_capacity(0),
             DownloadOptions {
                 retry_gap: Duration::ZERO,

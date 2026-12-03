@@ -113,9 +113,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // The pull result carries the optional `Retry-After`; the error is what
         // the caller acts on.
         .map_err(|(error, _retry_after)| error)?;
-    // The puller issues its own first request; dropping the metadata response
-    // keeps the example free of `parking_lot` types.
-    drop(response);
+    // The prefetched response is passed to the download entry point instead of
+    // being stored in the puller: only the pull that starts at byte 0 consumes
+    // it, so a resumed download starting later drops it without pinning the
+    // connection.
 
     let file = tokio::fs::File::create("large.bin").await?;
     // Pre-size the file when the size is known; `0` lets it grow otherwise.
@@ -130,7 +131,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         accept_invalid_hostnames: false,
         cookie_store: Default::default(),
         file_id: info.file_id.clone(),
-        resp: None,
         available_ips: Arc::from(Vec::<std::net::IpAddr>::new()),
         max_redirects: 10,
         connect_timeout: Duration::from_secs(10),
@@ -141,6 +141,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = if info.fast_download {
         download_multi(
             puller,
+            Some(response),
             pusher,
             DownloadOptions {
                 download_chunks: vec![0..info.size].into_iter(),
@@ -156,6 +157,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         download_single(
             puller,
+            Some(response),
             pusher,
             single::DownloadOptions {
                 retry_gap: Duration::from_secs(1),

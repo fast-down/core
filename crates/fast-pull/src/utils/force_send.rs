@@ -17,7 +17,7 @@
 //!
 //! ```ignore
 //! tokio::spawn(async move {
-//!     let result = download_multi(puller, pusher, options);
+//!     let result = download_multi(puller, None, pusher, options);
 //!     while result.recv().await.is_ok() {}
 //! });
 //! ```

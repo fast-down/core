@@ -17,7 +17,6 @@ use crate::http::{
 };
 use async_stream::stream;
 use fast_pull::{ProgressEntry, PullResult, PullStream, Puller};
-use parking_lot::Mutex;
 use std::{fmt::Debug, sync::Arc, time::Duration};
 use url::Url;
 
@@ -37,7 +36,6 @@ use url::Url;
 pub struct HttpPuller<Client: HttpClient> {
     client: Client,
     url: Arc<Url>,
-    resp: Option<Arc<Mutex<Option<GetResponse<Client>>>>>,
     file_id: FileId,
 }
 impl<C: HttpClient> Clone for HttpPuller<C> {
@@ -45,7 +43,6 @@ impl<C: HttpClient> Clone for HttpPuller<C> {
         Self {
             client: self.client.clone(),
             url: self.url.clone(),
-            resp: self.resp.clone(),
             file_id: self.file_id.clone(),
         }
     }
@@ -55,20 +52,12 @@ impl<Client: HttpClient> HttpPuller<Client> {
     ///
     /// * `url` — the resource to download.
     /// * `client` — the HTTP client used to issue requests.
-    /// * `resp` — an optional already-open response to reuse for the first
-    ///   (full-file) request, typically the one produced by a prefetch.
     /// * `file_id` — the expected [`crate::FileId`], compared against the
     ///   server's headers to detect a changed resource.
-    pub const fn new(
-        url: Arc<Url>,
-        client: Client,
-        resp: Option<Arc<Mutex<Option<GetResponse<Client>>>>>,
-        file_id: FileId,
-    ) -> Self {
+    pub const fn new(url: Arc<Url>, client: Client, file_id: FileId) -> Self {
         Self {
             client,
             url,
-            resp,
             file_id,
         }
     }
@@ -82,7 +71,6 @@ impl<Client: HttpClient> Debug for HttpPuller<Client> {
             .field("url", &redacted_url(&self.url))
             .field("file_id", &self.file_id)
             .field("client", &"...")
-            .field("resp", &"...")
             .finish()
     }
 }
@@ -114,27 +102,24 @@ fn reject_wrong_start<Client: HttpClient>(
 
 impl<Client: HttpClient> Puller for HttpPuller<Client> {
     type Error = HttpError<Client>;
+    type Prefetched = GetResponse<Client>;
     // The body is one state machine: request, head validation, then a stream whose
     // every early exit has to report rather than look like a clean EOF.
     #[allow(clippy::too_many_lines)]
     async fn pull(
         &mut self,
         range: Option<&ProgressEntry>,
+        prefetched: Option<Self::Prefetched>,
     ) -> PullResult<impl PullStream<Self::Error>, Self::Error> {
         // Reuse the prefetched whole-file response whenever the requested range
         // begins at offset 0. That covers both a whole-file request (`range ==
         // None`) and a finite ranged slice (`Some(0..end)`): the prefetched body
         // starts at 0, so it already contains the requested prefix. A slice with
         // `start > 0` cannot be served from a response rooted at 0, so it issues
-        // its own ranged request.
-        //
-        // The slot is left untouched for a slice that cannot use it: another
-        // worker may still ask for the range rooted at 0, and only that request
-        // can consume the response. `download_multi` calls `discard_prefetched`
-        // before it starts the workers when no task begins at 0, so an unusable
-        // response is not pinned for the whole session.
+        // its own ranged request and drops the prefetched value (the engine
+        // already decided this pull is the one allowed to consume it).
         let reused = if range.is_none_or(|r| r.start == 0) {
-            self.resp.as_ref().and_then(|m| m.lock().take())
+            prefetched
         } else {
             None
         };
@@ -340,14 +325,6 @@ impl<Client: HttpClient> Puller for HttpPuller<Client> {
             }
         }))
     }
-
-    fn discard_prefetched(&mut self) {
-        if let Some(resp) = &self.resp {
-            // Dropping the value releases the unread body and the connection it
-            // holds; every clone shares this slot, so one call clears it for all.
-            let _ = resp.lock().take();
-        }
-    }
 }
 
 #[cfg(test)]
@@ -459,9 +436,9 @@ mod tests {
         let url = Url::parse("http://localhost").unwrap();
         let client = MockClient(None);
         let file_id = FileId::new(None, None);
-        let mut puller = HttpPuller::new(Arc::new(url), client, None, file_id);
+        let mut puller = HttpPuller::new(Arc::new(url), client, file_id);
         let range = 0..7;
-        let mut stream = Puller::pull(&mut puller, Some(&range))
+        let mut stream = Puller::pull(&mut puller, Some(&range), None)
             .await
             .expect("Failed to create stream");
         let result =
@@ -603,12 +580,7 @@ mod tests {
     #[test]
     fn http_puller_debug_formats() {
         let url = Url::parse("http://localhost").unwrap();
-        let puller = HttpPuller::new(
-            Arc::new(url),
-            MockClient(None),
-            None,
-            FileId::new(None, None),
-        );
+        let puller = HttpPuller::new(Arc::new(url), MockClient(None), FileId::new(None, None));
         let s = format!("{puller:?}");
         assert!(s.contains("HttpPuller"));
         assert!(s.contains("url"));
@@ -628,8 +600,8 @@ mod tests {
         let url = Url::parse("http://localhost").unwrap();
         let client = MismatchClient;
         let file_id = FileId::new(Some("etag-expected"), None);
-        let mut puller = HttpPuller::new(Arc::new(url), client, None, file_id);
-        let result = Puller::pull(&mut puller, None).await;
+        let mut puller = HttpPuller::new(Arc::new(url), client, file_id);
+        let result = Puller::pull(&mut puller, None, None).await;
         assert!(matches!(
             result,
             Err((HttpError::MismatchedBody(_, _), None))
@@ -643,8 +615,8 @@ mod tests {
         let url = Url::parse("http://localhost").unwrap();
         let client = ReqErrClient;
         let file_id = FileId::new(None, None);
-        let mut puller = HttpPuller::new(Arc::new(url), client, None, file_id);
-        let result = Puller::pull(&mut puller, None).await;
+        let mut puller = HttpPuller::new(Arc::new(url), client, file_id);
+        let result = Puller::pull(&mut puller, None, None).await;
         assert!(matches!(result, Err((HttpError::Request(_), None))));
     }
 
@@ -653,8 +625,8 @@ mod tests {
         let url = Url::parse("http://localhost").unwrap();
         let client = ChunkErrClient;
         let file_id = FileId::new(None, None);
-        let mut puller = HttpPuller::new(Arc::new(url), client, None, file_id);
-        let mut stream = Puller::pull(&mut puller, None).await.unwrap();
+        let mut puller = HttpPuller::new(Arc::new(url), client, file_id);
+        let mut stream = Puller::pull(&mut puller, None, None).await.unwrap();
         // The first poll reports the read failure, carrying the spent response.
         let first = stream.try_next().await;
         assert!(matches!(first, Err((HttpError::Chunk(_, _), None))));
@@ -673,8 +645,8 @@ mod tests {
         let url = Url::parse("http://localhost").unwrap();
         let client = ChunkErrClient;
         let file_id = FileId::new(None, None);
-        let mut puller = HttpPuller::new(Arc::new(url), client, None, file_id);
-        let mut stream = Puller::pull(&mut puller, None).await.unwrap();
+        let mut puller = HttpPuller::new(Arc::new(url), client, file_id);
+        let mut stream = Puller::pull(&mut puller, None, None).await.unwrap();
         assert!(matches!(
             stream.try_next().await,
             Err((HttpError::Chunk(_, _), None))
@@ -693,9 +665,9 @@ mod tests {
         let url = Url::parse("http://localhost").unwrap();
         let client = MockClient(Some(10));
         let file_id = FileId::new(None, None);
-        let mut puller = HttpPuller::new(Arc::new(url), client, None, file_id);
+        let mut puller = HttpPuller::new(Arc::new(url), client, file_id);
         let range = 10..100;
-        let mut stream = Puller::pull(&mut puller, Some(&range)).await.unwrap();
+        let mut stream = Puller::pull(&mut puller, Some(&range), None).await.unwrap();
         let result = tokio::time::timeout(Duration::from_secs(1), stream.try_next()).await;
         match result {
             Ok(Ok(Some(bytes))) => assert_eq!(bytes, Bytes::from_static(b"success")),
@@ -706,14 +678,13 @@ mod tests {
     #[tokio::test]
     async fn test_http_puller_reuses_response() {
         let url = Url::parse("http://localhost").unwrap();
-        // Hand a pre-opened response to the puller; a full-file pull should reuse
+        // Hand a pre-opened response to the pull; a full-file pull should reuse
         // it directly instead of issuing a new request.
-        let resp = Some(Arc::new(parking_lot::Mutex::new(Some(MockResponse::new(
-            None,
-        )))));
         let file_id = FileId::new(None, None);
-        let mut puller = HttpPuller::new(Arc::new(url), MockClient(None), resp, file_id);
-        let mut stream = Puller::pull(&mut puller, None).await.unwrap();
+        let mut puller = HttpPuller::new(Arc::new(url), MockClient(None), file_id);
+        let mut stream = Puller::pull(&mut puller, None, Some(MockResponse::new(None)))
+            .await
+            .unwrap();
         let result = tokio::time::timeout(Duration::from_secs(1), stream.try_next()).await;
         match result {
             Ok(Ok(Some(bytes))) => assert_eq!(bytes, Bytes::from_static(b"success")),
@@ -757,19 +728,21 @@ mod tests {
     #[tokio::test]
     async fn a_finite_zero_offset_range_reuses_the_prefetched_response() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let resp = Some(Arc::new(parking_lot::Mutex::new(Some(
-            EndingResponse::new(100, None, None),
-        ))));
         let mut puller = HttpPuller::new(
             Arc::new(Url::parse("http://localhost").unwrap()),
             CountingClient {
                 calls: calls.clone(),
             },
-            resp,
             FileId::new(None, None),
         );
         let range = 0..10;
-        let mut stream = Puller::pull(&mut puller, Some(&range)).await.unwrap();
+        let mut stream = Puller::pull(
+            &mut puller,
+            Some(&range),
+            Some(EndingResponse::new(100, None, None)),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             calls.load(Ordering::SeqCst),
             0,
@@ -790,37 +763,31 @@ mod tests {
     }
 
     /// A prefetched response can only serve a pull rooted at 0. A mid-file pull
-    /// leaves it in the slot: another worker may still ask for the range rooted
-    /// at 0. `download_multi` discards it up front when no task starts at 0, so
-    /// the unused response does not stay pinned for the session.
+    /// drops the value the engine handed it and issues its own ranged request,
+    /// because a body rooted at 0 cannot be written at a later offset.
     #[tokio::test]
-    async fn a_mid_file_pull_keeps_the_prefetched_response_for_a_zero_range() {
-        let slot = Arc::new(parking_lot::Mutex::new(Some(EndingResponse::new(
-            100,
-            Some("bytes 0-99/100"),
-            None,
-        ))));
+    async fn a_mid_file_pull_drops_the_prefetched_response() {
         let mut puller = HttpPuller::new(
             Arc::new(Url::parse("http://localhost").unwrap()),
             EndingClient::new(100, Some("bytes 5000-5099/6000")),
-            Some(slot.clone()),
             FileId::new(None, None),
         );
         let range = 5000..5100;
-        let stream = Puller::pull(&mut puller, Some(&range))
+        // The prefetched body is rooted at 0; the pull must ignore it and ask for
+        // the mid-file range itself, or it could never deliver bytes at 5000.
+        let mut stream = Puller::pull(
+            &mut puller,
+            Some(&range),
+            Some(EndingResponse::new(100, Some("bytes 0-99/100"), None)),
+        )
+        .await
+        .expect("a mid-file range issues its own request");
+        let chunk = stream
+            .try_next()
             .await
-            .expect("a mid-file range issues its own request");
-        drop(stream);
-        assert!(
-            slot.lock().is_some(),
-            "a mid-file range cannot use the response, but a later 0-start task can"
-        );
-
-        puller.discard_prefetched();
-        assert!(
-            slot.lock().is_none(),
-            "discard_prefetched must release the unused response"
-        );
+            .expect("the ranged request must deliver")
+            .expect("not EOF");
+        assert_eq!(chunk.len(), 64, "the first ranged chunk");
     }
 
     // Resume-range test: verifies that after a mid-stream chunk error the retry
@@ -895,9 +862,9 @@ mod tests {
         // re-pulls from its own advanced cursor.
         let url = Url::parse("http://localhost").unwrap();
         let file_id = FileId::new(None, None);
-        let mut puller = HttpPuller::new(Arc::new(url), ResumeClient, None, file_id);
+        let mut puller = HttpPuller::new(Arc::new(url), ResumeClient, file_id);
         let range = 0..100;
-        let mut stream = Puller::pull(&mut puller, Some(&range)).await.unwrap();
+        let mut stream = Puller::pull(&mut puller, Some(&range), None).await.unwrap();
         // First chunk succeeds ("success" = 7 bytes).
         assert!(matches!(stream.try_next().await, Ok(Some(_))));
         // Next poll reports the read failure, carrying the response for diagnostics.
@@ -923,7 +890,9 @@ mod tests {
 
         // The engine's retry, expressed as a fresh pull from the advanced offset,
         // does resume at 7.
-        let mut stream = Puller::pull(&mut puller, Some(&(7..100))).await.unwrap();
+        let mut stream = Puller::pull(&mut puller, Some(&(7..100)), None)
+            .await
+            .unwrap();
         assert!(matches!(stream.try_next().await, Ok(Some(_))));
         assert_eq!(RESUME_RANGE_START.load(Ordering::SeqCst), 7);
     }
@@ -934,14 +903,9 @@ mod tests {
     #[tokio::test]
     async fn a_whole_file_answer_to_a_mid_file_range_is_rejected() {
         let url = Url::parse("http://localhost").unwrap();
-        let mut puller = HttpPuller::new(
-            Arc::new(url),
-            MockClient(None),
-            None,
-            FileId::new(None, None),
-        );
+        let mut puller = HttpPuller::new(Arc::new(url), MockClient(None), FileId::new(None, None));
         let range = 5..10;
-        let err = Puller::pull(&mut puller, Some(&range))
+        let err = Puller::pull(&mut puller, Some(&range), None)
             .await
             .err()
             .expect("a body without Content-Range must not be streamed as a chunk")
@@ -955,15 +919,11 @@ mod tests {
     #[tokio::test]
     async fn a_body_starting_at_the_requested_offset_is_accepted() {
         let url = Url::parse("http://localhost").unwrap();
-        let mut puller = HttpPuller::new(
-            Arc::new(url),
-            MockClient(Some(5)),
-            None,
-            FileId::new(None, None),
-        );
+        let mut puller =
+            HttpPuller::new(Arc::new(url), MockClient(Some(5)), FileId::new(None, None));
         let range = 5..10;
         assert!(
-            Puller::pull(&mut puller, Some(&range)).await.is_ok(),
+            Puller::pull(&mut puller, Some(&range), None).await.is_ok(),
             "a response whose Content-Range starts at the requested byte is a valid chunk"
         );
     }
@@ -973,15 +933,10 @@ mod tests {
         // A whole-file pull legitimately starts at 0, and a `200` reply to it
         // carries the right bytes, so the header is not required.
         let url = Url::parse("http://localhost").unwrap();
-        let mut puller = HttpPuller::new(
-            Arc::new(url),
-            MockClient(None),
-            None,
-            FileId::new(None, None),
-        );
+        let mut puller = HttpPuller::new(Arc::new(url), MockClient(None), FileId::new(None, None));
         let range = 0..10;
         assert!(
-            Puller::pull(&mut puller, Some(&range)).await.is_ok(),
+            Puller::pull(&mut puller, Some(&range), None).await.is_ok(),
             "a range starting at 0 must not require Content-Range"
         );
     }
@@ -1107,11 +1062,10 @@ mod tests {
         let mut puller = HttpPuller::new(
             Arc::new(url),
             EndingClient::new(50, None),
-            None,
             FileId::new(None, None),
         );
         let range = 0..100;
-        let mut stream = Puller::pull(&mut puller, Some(&range)).await.unwrap();
+        let mut stream = Puller::pull(&mut puller, Some(&range), None).await.unwrap();
         assert_eq!(stream.try_next().await.unwrap().unwrap().len(), 50);
         assert!(
             matches!(
@@ -1136,11 +1090,10 @@ mod tests {
         let mut puller = HttpPuller::new(
             Arc::new(url),
             EndingClient::new(100, None),
-            None,
             FileId::new(None, None),
         );
         let range = 0..100;
-        let mut stream = Puller::pull(&mut puller, Some(&range)).await.unwrap();
+        let mut stream = Puller::pull(&mut puller, Some(&range), None).await.unwrap();
         let mut total = 0;
         loop {
             match stream.try_next().await {
@@ -1160,10 +1113,9 @@ mod tests {
         let mut puller = HttpPuller::new(
             Arc::new(url),
             EndingClient::new(50, None),
-            None,
             FileId::new(None, None),
         );
-        let mut stream = Puller::pull(&mut puller, None).await.unwrap();
+        let mut stream = Puller::pull(&mut puller, None, None).await.unwrap();
         let mut total = 0;
         loop {
             match stream.try_next().await {
@@ -1184,11 +1136,10 @@ mod tests {
         let mut puller = HttpPuller::new(
             Arc::new(url),
             EndingClient::new(50, None),
-            None,
             FileId::new(None, None),
         );
         let range = 0..u64::MAX;
-        let mut stream = Puller::pull(&mut puller, Some(&range)).await.unwrap();
+        let mut stream = Puller::pull(&mut puller, Some(&range), None).await.unwrap();
         let mut total = 0;
         loop {
             match stream.try_next().await {
@@ -1210,10 +1161,9 @@ mod tests {
         let mut puller = HttpPuller::new(
             Arc::new(url),
             EndingClient::new(50, Some("bytes 0-99/100")),
-            None,
             FileId::new(None, None),
         );
-        let mut stream = Puller::pull(&mut puller, None).await.unwrap();
+        let mut stream = Puller::pull(&mut puller, None, None).await.unwrap();
         assert_eq!(stream.try_next().await.unwrap().unwrap().len(), 50);
         assert!(
             matches!(
@@ -1232,10 +1182,9 @@ mod tests {
         let mut puller = HttpPuller::new(
             Arc::new(url),
             EndingClient::new(50, None),
-            None,
             FileId::new(None, None),
         );
-        let mut stream = Puller::pull(&mut puller, None).await.unwrap();
+        let mut stream = Puller::pull(&mut puller, None, None).await.unwrap();
         let mut total = 0;
         loop {
             match stream.try_next().await {
@@ -1256,10 +1205,9 @@ mod tests {
         let mut puller = HttpPuller::new(
             Arc::new(url),
             EndingClient::new(50, None).with_content_length("100"),
-            None,
             FileId::new(None, None),
         );
-        let mut stream = Puller::pull(&mut puller, None).await.unwrap();
+        let mut stream = Puller::pull(&mut puller, None, None).await.unwrap();
         assert_eq!(stream.try_next().await.unwrap().unwrap().len(), 50);
         assert!(
             matches!(
@@ -1278,10 +1226,9 @@ mod tests {
         let mut puller = HttpPuller::new(
             Arc::new(url),
             EndingClient::new(100, None).with_content_length("100"),
-            None,
             FileId::new(None, None),
         );
-        let mut stream = Puller::pull(&mut puller, None).await.unwrap();
+        let mut stream = Puller::pull(&mut puller, None, None).await.unwrap();
         let mut total = 0;
         loop {
             match stream.try_next().await {
@@ -1302,11 +1249,10 @@ mod tests {
         let mut puller = HttpPuller::new(
             Arc::new(url),
             EndingClient::new(100, Some("bytes 50-149/200")),
-            None,
             FileId::new(None, None),
         );
         let range = 0..100;
-        let err = Puller::pull(&mut puller, Some(&range))
+        let err = Puller::pull(&mut puller, Some(&range), None)
             .await
             .err()
             .expect("a body starting at 50 cannot serve a range rooted at 0")
@@ -1325,10 +1271,9 @@ mod tests {
         let mut puller = HttpPuller::new(
             Arc::new(url),
             EndingClient::new(100, Some("bytes 5-104/200")),
-            None,
             FileId::new(None, None),
         );
-        let err = Puller::pull(&mut puller, None)
+        let err = Puller::pull(&mut puller, None, None)
             .await
             .err()
             .expect("a whole-file pull must start at 0")
@@ -1350,11 +1295,10 @@ mod tests {
         let mut puller = HttpPuller::new(
             Arc::new(url),
             EndingClient::new(100, Some("bytes 100..199/200")),
-            None,
             FileId::new(None, None),
         );
         let range = 0..100;
-        let err = Puller::pull(&mut puller, Some(&range))
+        let err = Puller::pull(&mut puller, Some(&range), None)
             .await
             .err()
             .expect("a malformed Content-Range cannot prove the body starts at 0")
@@ -1375,11 +1319,10 @@ mod tests {
         let mut puller = HttpPuller::new(
             Arc::new(url),
             EndingClient::new(100, Some("")),
-            None,
             FileId::new(None, None),
         );
         let range = 0..100;
-        let mut stream = Puller::pull(&mut puller, Some(&range))
+        let mut stream = Puller::pull(&mut puller, Some(&range), None)
             .await
             .expect("a blank Content-Range says nothing, so a 0-rooted body is accepted");
         let mut total = 0;
@@ -1401,11 +1344,10 @@ mod tests {
         let mut puller = HttpPuller::new(
             Arc::new(url),
             EndingClient::new(100, Some("bytes */1000")),
-            None,
             FileId::new(None, None),
         );
         let range = 0..100;
-        let err = Puller::pull(&mut puller, Some(&range))
+        let err = Puller::pull(&mut puller, Some(&range), None)
             .await
             .err()
             .expect("bytes */N names no offset, so the body's start is unknown")
@@ -1425,11 +1367,10 @@ mod tests {
         let mut puller = HttpPuller::new(
             Arc::new(url),
             EndingClient::new(200, Some("bytes 0-49/50")),
-            None,
             FileId::new(None, None),
         );
         let range = 0..100;
-        let err = Puller::pull(&mut puller, Some(&range))
+        let err = Puller::pull(&mut puller, Some(&range), None)
             .await
             .err()
             .expect("a 50-byte resource cannot serve a 100-byte range")
@@ -1451,11 +1392,10 @@ mod tests {
         let mut puller = HttpPuller::new(
             Arc::new(url),
             EndingClient::new(60, Some("bytes 0-49/200")),
-            None,
             FileId::new(None, None),
         );
         let range = 0..50;
-        let mut stream = Puller::pull(&mut puller, Some(&range)).await.unwrap();
+        let mut stream = Puller::pull(&mut puller, Some(&range), None).await.unwrap();
         let prefix = stream
             .try_next()
             .await
@@ -1489,11 +1429,10 @@ mod tests {
         let mut puller = HttpPuller::new(
             Arc::new(url),
             EndingClient::new(50, Some("bytes 0-49/200")),
-            None,
             FileId::new(None, None),
         );
         let range = 0..50;
-        let mut stream = Puller::pull(&mut puller, Some(&range)).await.unwrap();
+        let mut stream = Puller::pull(&mut puller, Some(&range), None).await.unwrap();
         let mut total = 0;
         loop {
             match stream.try_next().await {
@@ -1521,11 +1460,10 @@ mod tests {
         let mut puller = HttpPuller::new(
             Arc::new(Url::parse(&format!("{}/short", server.url())).unwrap()),
             client,
-            None,
             FileId::new(None, None),
         );
         let range = 0..100;
-        let mut stream = Puller::pull(&mut puller, Some(&range))
+        let mut stream = Puller::pull(&mut puller, Some(&range), None)
             .await
             .expect("the 206 must be accepted");
         let mut total = 0;
@@ -1563,11 +1501,10 @@ mod tests {
         let mut puller = HttpPuller::new(
             Arc::new(Url::parse(&format!("{}/full", server.url())).unwrap()),
             client,
-            None,
             FileId::new(None, None),
         );
         let range = 0..100;
-        let mut stream = Puller::pull(&mut puller, Some(&range))
+        let mut stream = Puller::pull(&mut puller, Some(&range), None)
             .await
             .expect("the 206 must be accepted");
         let mut total = 0;
@@ -1665,12 +1602,11 @@ mod tests {
                 etag: None,
                 last_modified: None,
             },
-            None,
             FileId::new(None, Some("Mon, 01 Jan 2024 00:00:00 GMT")),
         );
         let range = 0..20;
         assert!(
-            Puller::pull(&mut puller, Some(&range)).await.is_ok(),
+            Puller::pull(&mut puller, Some(&range), None).await.is_ok(),
             "a validator the 206 omits must not read as a changed file"
         );
     }
@@ -1686,10 +1622,9 @@ mod tests {
                 etag: Some("v2"),
                 last_modified: None,
             },
-            None,
             FileId::new(Some("v1"), None),
         );
-        let result = Puller::pull(&mut puller, None).await;
+        let result = Puller::pull(&mut puller, None, None).await;
         assert!(matches!(
             result,
             Err((HttpError::MismatchedBody(_, _), None))
@@ -1707,10 +1642,9 @@ mod tests {
                 etag: None,
                 last_modified: None,
             },
-            None,
             FileId::new(None, None),
         );
-        assert!(Puller::pull(&mut puller, None).await.is_ok());
+        assert!(Puller::pull(&mut puller, None, None).await.is_ok());
     }
 
     /// A response that declares `Content-Encoding: gzip`, as a server that
@@ -1781,9 +1715,8 @@ mod tests {
     #[tokio::test]
     async fn a_coded_response_is_refused_before_any_byte_is_streamed() {
         let url = Url::parse("http://localhost").unwrap();
-        let mut puller =
-            HttpPuller::new(Arc::new(url), EncodedClient, None, FileId::new(None, None));
-        let err = Puller::pull(&mut puller, None)
+        let mut puller = HttpPuller::new(Arc::new(url), EncodedClient, FileId::new(None, None));
+        let err = Puller::pull(&mut puller, None, None)
             .await
             .err()
             .expect("a gzip-coded body must not be streamed")

@@ -84,6 +84,7 @@ async fn main() {
 
     let result = download_single(
         puller,
+        None,
         pusher,
         DownloadOptions {
             retry_gap: std::time::Duration::from_secs(1),

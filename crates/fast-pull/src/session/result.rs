@@ -71,11 +71,11 @@ where
     /// Safe to call multiple times and safe to call while other clones of the
     /// owning [`DownloadResult`] are still alive. The implicit drop-based
     /// cancellation (on the last clone) becomes a no-op once this has run.
-    pub fn abort(&self) {
+    pub(crate) fn abort(&self) {
         self.abort_token.cancel();
     }
 
-    pub fn set_threads(&self, threads: usize) -> Option<()> {
+    pub(crate) fn set_threads(&self, threads: usize) -> Option<()> {
         let (executor, task_queue) = self.task_queue.as_ref()?;
         let min = self
             .min_chunk_size
@@ -87,14 +87,14 @@ where
     /// Set the live minimum chunk size used when a worker next steals work.
     ///
     /// A no-op for single-threaded sessions, which have no worker pool.
-    pub fn set_min_chunk_size(&self, min_chunk_size: u64) {
+    pub(crate) fn set_min_chunk_size(&self, min_chunk_size: u64) {
         if let Some(live) = &self.min_chunk_size {
             live.store(min_chunk_size.max(1), Ordering::Relaxed);
         }
     }
 
     #[must_use]
-    pub fn is_aborted(&self) -> bool {
+    pub(crate) fn is_aborted(&self) -> bool {
         self.abort_token.is_cancelled()
     }
 }
@@ -314,9 +314,11 @@ mod tests {
     }
     impl Puller for SlowPuller {
         type Error = std::convert::Infallible;
+        type Prefetched = ();
         fn pull(
             &mut self,
             range: Option<&ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<Output = PullResult<impl PullStream<Self::Error>, Self::Error>> + Send
         {
             type PullItem = PullResult<Bytes, std::convert::Infallible>;
@@ -346,9 +348,11 @@ mod tests {
     }
     impl Puller for ChunkedPuller {
         type Error = std::convert::Infallible;
+        type Prefetched = ();
         fn pull(
             &mut self,
             range: Option<&ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
         ) -> impl Future<Output = PullResult<impl PullStream<Self::Error>, Self::Error>> + Send
         {
             let owned: Vec<u8> = match range {
@@ -401,6 +405,7 @@ mod tests {
         let download_chunks = [0..mock_data.len() as u64];
         let result = download_multi(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 concurrent: 4,
@@ -434,6 +439,7 @@ mod tests {
         // Single-threaded sessions have no task queue, so `set_threads` is a no-op.
         let result = download_single(
             puller,
+            None,
             pusher,
             crate::single::DownloadOptions {
                 retry_gap: Duration::from_secs(1),
@@ -461,6 +467,7 @@ mod tests {
         let pusher = MemPusher::with_capacity(mock_data.len());
         let result = download_multi(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 concurrent: 4,
@@ -500,6 +507,7 @@ mod tests {
         let receive = pusher.receive.clone();
         let result = download_multi(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 concurrent: 1,
@@ -549,6 +557,7 @@ mod tests {
         let pusher = MemPusher::with_capacity(mock_data.len());
         let result = download_multi(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 concurrent: 1,
@@ -588,6 +597,7 @@ mod tests {
         let receive = pusher.receive.clone();
         let result = download_multi(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 concurrent: 1,
@@ -636,6 +646,7 @@ mod tests {
         let receive = pusher.receive.clone();
         let result = download_multi(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 concurrent: 4,
@@ -724,6 +735,7 @@ mod tests {
         let receive = pusher.receive.clone();
         let result = download_multi(
             puller,
+            None,
             pusher,
             DownloadOptions {
                 concurrent: 4,

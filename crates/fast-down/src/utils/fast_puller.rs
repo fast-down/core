@@ -19,9 +19,8 @@ use crate::{
     reqwest::{BuildClientError, SmartRedirectClient},
 };
 use fast_pull::Puller;
-use parking_lot::Mutex;
 use reqwest::{
-    ClientBuilder, Response,
+    ClientBuilder,
     header::{ACCEPT_ENCODING, HeaderMap, HeaderValue},
     redirect::Policy,
 };
@@ -202,7 +201,6 @@ pub struct FastDownPuller {
     accept_invalid_hostnames: bool,
     cookie_store: CookieStore,
     file_id: FileId,
-    resp: Option<Arc<Mutex<Option<Response>>>>,
     available_ips: Arc<[std::net::IpAddr]>,
     turn: Arc<std::sync::atomic::AtomicUsize>,
     max_redirects: usize,
@@ -223,11 +221,10 @@ fn redacted_proxy<T: std::fmt::Display>(proxy: &Proxy<T>) -> String {
 }
 
 impl std::fmt::Debug for FastDownPuller {
-    /// Redacts the request headers and the prefetched response. `HeaderMap`
-    /// commonly carries `Authorization` / `Cookie` values, and a `Response`
-    /// prints its headers too, so the derive would put credentials in logs. The
-    /// URL keeps only scheme, host, port and path (a presigned URL's query is
-    /// itself a credential), and a custom proxy is printed without its userinfo.
+    /// Redacts the request headers. `HeaderMap` commonly carries `Authorization`
+    /// / `Cookie` values, so the derive would put credentials in logs. The URL
+    /// keeps only scheme, host, port and path (a presigned URL's query is itself
+    /// a credential), and a custom proxy is printed without its userinfo.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FastDownPuller")
             .field("inner", &self.inner)
@@ -238,7 +235,6 @@ impl std::fmt::Debug for FastDownPuller {
             .field("accept_invalid_hostnames", &self.accept_invalid_hostnames)
             .field("cookie_store", &self.cookie_store)
             .field("file_id", &self.file_id)
-            .field("resp", &self.resp.as_ref().map(|_| "<prefetched response>"))
             .field("available_ips", &self.available_ips)
             .field("turn", &self.turn)
             .field("max_redirects", &self.max_redirects)
@@ -275,8 +271,6 @@ pub struct FastDownPullerOptions<'a> {
     pub cookie_store: CookieStore,
     /// The expected [`FileId`], used to detect a changed resource and resume safely.
     pub file_id: FileId,
-    /// An already-open response to reuse for the first request (e.g. from a prefetch).
-    pub resp: Option<Arc<Mutex<Option<Response>>>>,
     /// Candidate local source IPs for outbound connections; rotated across clones.
     pub available_ips: Arc<[std::net::IpAddr]>,
     /// Maximum number of redirects to follow before failing.
@@ -287,9 +281,9 @@ pub struct FastDownPullerOptions<'a> {
 }
 
 impl std::fmt::Debug for FastDownPullerOptions<'_> {
-    /// Redacts the request headers and the prefetched response, which carry
-    /// `Authorization` / `Cookie` values. The URL and a custom proxy are printed
-    /// without their query/userinfo for the same reason.
+    /// Redacts the request headers, which carry `Authorization` / `Cookie`
+    /// values. The URL and a custom proxy are printed without their
+    /// query/userinfo for the same reason.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FastDownPullerOptions")
             .field("url", &redacted_url(&self.url))
@@ -299,7 +293,6 @@ impl std::fmt::Debug for FastDownPullerOptions<'_> {
             .field("accept_invalid_hostnames", &self.accept_invalid_hostnames)
             .field("cookie_store", &self.cookie_store)
             .field("file_id", &self.file_id)
-            .field("resp", &self.resp.as_ref().map(|_| "<prefetched response>"))
             .field("available_ips", &self.available_ips)
             .field("max_redirects", &self.max_redirects)
             .field("connect_timeout", &self.connect_timeout)
@@ -328,13 +321,7 @@ impl FastDownPuller {
         )?;
         let url = Arc::new(option.url);
         Ok(Self {
-            inner: HttpPuller::new(
-                url.clone(),
-                client,
-                option.resp.clone(),
-                option.file_id.clone(),
-            ),
-            resp: option.resp,
+            inner: HttpPuller::new(url.clone(), client, option.file_id.clone()),
             headers: option.headers,
             proxy: option.proxy.map(Arc::from),
             url,
@@ -387,16 +374,8 @@ impl Clone for FastDownPuller {
             )
             .map_or_else(
                 |_| self.inner.clone(),
-                |client| {
-                    HttpPuller::new(
-                        self.url.clone(),
-                        client,
-                        self.resp.clone(),
-                        self.file_id.clone(),
-                    )
-                },
+                |client| HttpPuller::new(self.url.clone(), client, self.file_id.clone()),
             ),
-            resp: self.resp.clone(),
             headers: self.headers.clone(),
             proxy: self.proxy.clone(),
             url: self.url.clone(),
@@ -414,11 +393,13 @@ impl Clone for FastDownPuller {
 
 impl Puller for FastDownPuller {
     type Error = HttpError<SmartRedirectClient>;
+    type Prefetched = <HttpPuller<SmartRedirectClient> as Puller>::Prefetched;
     async fn pull(
         &mut self,
         range: Option<&ProgressEntry>,
+        prefetched: Option<Self::Prefetched>,
     ) -> PullResult<impl PullStream<Self::Error>, Self::Error> {
-        Puller::pull(&mut self.inner, range).await
+        Puller::pull(&mut self.inner, range, prefetched).await
     }
 }
 
@@ -437,7 +418,6 @@ mod tests {
             accept_invalid_hostnames: false,
             cookie_store: CookieStore::default(),
             file_id: FileId::default(),
-            resp: None,
             available_ips: Arc::from(Vec::<std::net::IpAddr>::new()),
             max_redirects: 10,
             connect_timeout: Duration::from_secs(10),
@@ -519,7 +499,7 @@ mod tests {
         let mut opts = make_options(Url::parse(&format!("{}/a", server.url())).unwrap());
         opts.cookie_store = CookieStore::new(true);
         let mut puller = FastDownPuller::new(opts).expect("new must succeed");
-        let mut first = FastDownPuller::pull(&mut puller, None)
+        let mut first = FastDownPuller::pull(&mut puller, None, None)
             .await
             .expect("the request that sets the cookie must succeed");
         while first
@@ -534,7 +514,7 @@ mod tests {
         // A retry is a clone: same jar, rebuilt client, next resource.
         puller.url = Arc::new(Url::parse(&format!("{}/b", server.url())).unwrap());
         let mut retry = puller.clone();
-        let mut second = FastDownPuller::pull(&mut retry, None)
+        let mut second = FastDownPuller::pull(&mut retry, None, None)
             .await
             .expect("the clone must request /b with the cookie the first response set");
         while second
@@ -735,7 +715,7 @@ mod tests {
         let mut puller = FastDownPuller::new(opts).expect("FastDownPuller::new must succeed");
         // `pull` forwards to the inner `HttpPuller`; a reachable server makes the
         // forwarding observable as an `Ok`.
-        let stream = FastDownPuller::pull(&mut puller, None).await;
+        let stream = FastDownPuller::pull(&mut puller, None, None).await;
         assert!(stream.is_ok());
     }
 
@@ -815,7 +795,7 @@ mod tests {
         let mut opts = make_options(Url::parse(&format!("{}/identity", server.url())).unwrap());
         opts.headers = Arc::new(headers);
         let mut puller = FastDownPuller::new(opts).expect("new must succeed");
-        let mut stream = FastDownPuller::pull(&mut puller, None)
+        let mut stream = FastDownPuller::pull(&mut puller, None, None)
             .await
             .expect("the request must succeed");
         while stream
@@ -851,7 +831,7 @@ mod tests {
         let opts = make_options(Url::parse(&format!("{}/range", server.url())).unwrap());
         let mut puller = FastDownPuller::new(opts).expect("new must succeed");
         let range = 0..1u64;
-        let mut stream = FastDownPuller::pull(&mut puller, Some(&range))
+        let mut stream = FastDownPuller::pull(&mut puller, Some(&range), None)
             .await
             .expect("the request must succeed");
         while stream
