@@ -7,4 +7,4 @@ pub mod mock;
 #[cfg(test)]
 pub mod testkit;
 
-pub use force_send::*;
+pub use force_send::ForceSend;

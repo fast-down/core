@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 /// Each entry is `(start, len)`; the order decides which run a watermark-driven
 /// eviction drains first. Runs of equal length are ordered by `start`, so the
 /// result is deterministic rather than dependent on the sort's tie-breaking.
-pub(super) fn runs_longest_first(cache: &BTreeMap<u64, Bytes>) -> Vec<(u64, usize)> {
+pub fn runs_longest_first(cache: &BTreeMap<u64, Bytes>) -> Vec<(u64, usize)> {
     let mut runs: Vec<(u64, usize)> = Vec::with_capacity(cache.len());
     let mut curr_start = None;
     let mut curr_len = 0;
@@ -41,7 +41,7 @@ pub(super) fn runs_longest_first(cache: &BTreeMap<u64, Bytes>) -> Vec<(u64, usiz
 
 /// Re-buffer the tail an inner `push` refused, at the offset just past the
 /// bytes it did write. `total_len` is the length of the chunk that was pushed.
-pub(super) fn rebuffer_tail(
+pub fn rebuffer_tail(
     cache: &mut BTreeMap<u64, Bytes>,
     cache_size: &mut usize,
     start: u64,

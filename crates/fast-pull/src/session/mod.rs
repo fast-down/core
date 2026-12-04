@@ -5,5 +5,3 @@ pub mod clock;
 pub mod panic;
 pub mod result;
 pub mod watch;
-
-pub use result::DownloadResult;

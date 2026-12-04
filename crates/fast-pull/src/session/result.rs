@@ -71,11 +71,11 @@ where
     /// Safe to call multiple times and safe to call while other clones of the
     /// owning [`DownloadResult`] are still alive. The implicit drop-based
     /// cancellation (on the last clone) becomes a no-op once this has run.
-    pub(crate) fn abort(&self) {
+    pub fn abort(&self) {
         self.abort_token.cancel();
     }
 
-    pub(crate) fn set_threads(&self, threads: usize) -> Option<()> {
+    pub fn set_threads(&self, threads: usize) -> Option<()> {
         let (executor, task_queue) = self.task_queue.as_ref()?;
         let min = self
             .min_chunk_size
@@ -87,14 +87,14 @@ where
     /// Set the live minimum chunk size used when a worker next steals work.
     ///
     /// A no-op for single-threaded sessions, which have no worker pool.
-    pub(crate) fn set_min_chunk_size(&self, min_chunk_size: u64) {
+    pub fn set_min_chunk_size(&self, min_chunk_size: u64) {
         if let Some(live) = &self.min_chunk_size {
             live.store(min_chunk_size.max(1), Ordering::Relaxed);
         }
     }
 
     #[must_use]
-    pub(crate) fn is_aborted(&self) -> bool {
+    pub fn is_aborted(&self) -> bool {
         self.abort_token.is_cancelled()
     }
 }

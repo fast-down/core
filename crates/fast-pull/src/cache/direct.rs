@@ -12,8 +12,9 @@ use super::util::{rebuffer_tail, runs_longest_first};
 ///
 /// Out-of-order chunks are stored in a `BTreeMap`. When a contiguous run reaches
 /// the high watermark, it is flushed to the inner pusher as-is (no byte merging).
-/// This reduces CPU overhead compared to [`super::CacheMergePusher`] at the cost of
-/// more individual write calls.
+/// This reduces CPU overhead compared to
+/// [`CacheMergePusher`](crate::CacheMergePusher) at the cost of more individual
+/// write calls.
 ///
 /// A failed eviction is retried before the next chunk is accepted: that chunk is
 /// handed back to the caller instead of being buffered, so a sink that keeps
