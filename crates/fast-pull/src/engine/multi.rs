@@ -218,6 +218,21 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
     });
 
     let min_chunk_size = Arc::new(AtomicU64::new(options.min_chunk_size.max(1)));
+    // A prefetched response is rooted at byte 0, so only a task starting there
+    // can consume it. Zero-width tasks carry no work (the queue drops them), so
+    // look past them: if the first real task starts later, release the response
+    // now instead of pinning its unread body and connection for the session.
+    let mut tasks = options.download_chunks.peekable();
+    let first_task_starts_at_zero = loop {
+        match tasks.peek() {
+            None => break false,
+            Some(range) if range.start == range.end => {
+                tasks.next();
+            }
+            Some(range) => break range.start == 0,
+        }
+    };
+    let prefetched = prefetched.filter(|_| first_task_starts_at_zero);
     let rt = tokio::runtime::Handle::current();
     let executor: TokioExecutor<R, W::Error> = TokioExecutor {
         token: token.clone(),
@@ -233,7 +248,7 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
         max_speculative: options.max_speculative,
         rt,
     };
-    let task_queue = TaskQueue::new(options.download_chunks);
+    let task_queue = TaskQueue::new(tasks);
     let _ = task_queue.set_threads(options.concurrent, options.min_chunk_size, Some(&executor));
     spawn_stall_watch(&tx, token.clone(), watch_stop, clock, options.stall_timeout);
 
@@ -2042,7 +2057,11 @@ mod tests {
 
     /// Run a session over `chunks`, returning `(received, dropped)`: whether a
     /// pull got the prefetched value and whether it was eventually dropped.
-    async fn run_prefetch_probe(chunks: &[ProgressEntry], len: usize) -> (bool, bool) {
+    async fn run_prefetch_probe(
+        chunks: &[ProgressEntry],
+        len: usize,
+        check_early: bool,
+    ) -> (bool, bool) {
         let data = build_mock_data(len);
         let received = Arc::new(AtomicBool::new(false));
         let dropped = Arc::new(AtomicBool::new(false));
@@ -2066,6 +2085,12 @@ mod tests {
                 max_speculative: 1,
             },
         );
+        if check_early {
+            assert!(
+                dropped.load(Ordering::SeqCst),
+                "the unusable prefetch must be released before any worker starts"
+            );
+        }
         timeout(Duration::from_secs(5), async {
             while result.event_chain().recv().await.is_ok() {}
         })
@@ -2085,7 +2110,7 @@ mod tests {
     async fn a_task_list_starting_later_drops_the_prefetched_response() {
         // No task starts at 0, so no pull can consume the prefetched response;
         // the engine must drop it at the end instead of keeping it in a slot.
-        let (received, dropped) = run_prefetch_probe(&[100..200], 256).await;
+        let (received, dropped) = run_prefetch_probe(&[100..200], 256, false).await;
         assert!(!received, "no 0-start task may receive the response");
         assert!(dropped, "the unused response must be dropped");
     }
@@ -2093,8 +2118,19 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[allow(clippy::single_range_in_vec_init)]
     async fn a_task_list_starting_at_zero_consumes_the_prefetched_response() {
-        let (received, dropped) = run_prefetch_probe(&[0..200], 256).await;
+        let (received, dropped) = run_prefetch_probe(&[0..200], 256, false).await;
         assert!(received, "the 0-start task must receive the response");
         assert!(dropped, "the consumed response must be dropped after use");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::single_range_in_vec_init)]
+    async fn a_later_starting_task_list_drops_the_prefetch_up_front() {
+        // No task starts at 0, so no pull can consume the response. The engine
+        // sees that before spawning anyone and releases it then, instead of
+        // pinning its unread body and connection until the session ends.
+        let (received, dropped) = run_prefetch_probe(&[100..200], 256, true).await;
+        assert!(!received, "no 0-start task may receive the response");
+        assert!(dropped, "the unused response must be dropped");
     }
 }
