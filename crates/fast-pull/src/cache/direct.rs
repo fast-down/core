@@ -65,7 +65,10 @@ impl<P: Pusher> CacheDirectPusher<P> {
 
         for (mut start, mut total_len) in runs {
             while total_len > 0 {
-                let chunk = self.cache.remove(&start).unwrap();
+                let chunk = self
+                    .cache
+                    .remove(&start)
+                    .expect("the eviction run is built from the cache keys");
                 let len = chunk.len();
                 self.cache_size -= len;
                 total_len -= len;

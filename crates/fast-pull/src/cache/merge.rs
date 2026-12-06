@@ -87,7 +87,10 @@ impl<P: Pusher> CacheMergePusher<P> {
                 let mut curr_key = start + first_bytes.len() as u64;
                 let end = start + total_len as u64;
                 while curr_key < end {
-                    let bytes = self.cache.remove(&curr_key).unwrap();
+                    let bytes = self
+                        .cache
+                        .remove(&curr_key)
+                        .expect("the coalesced run is contiguous in the cache");
                     curr_buf.extend_from_slice(&bytes);
                     curr_key += bytes.len() as u64;
                 }
