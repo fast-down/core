@@ -162,6 +162,17 @@ pub fn download_single<R: Puller, W: Pusher>(
         let clock = clock.clone();
         move || {
             let _ = push_thread.set(std::thread::current());
+            // The write driver's own panic guard. A panic here must abort the
+            // session *before* this closure's captured `tx` drops: once the
+            // final flush runs every worker is gone, so that `tx` is one of the
+            // last two strong senders and the event channel closes during this
+            // unwind. The supervisor only sees the `JoinHandle` error after the
+            // blocking task completes, which is strictly later, so without this
+            // guard `is_aborted()` still reads `false` when the caller's drain
+            // observes the close. Body locals drop before the closure's
+            // captures, so the cancel lands first. On a normal return the guard
+            // is a no-op, because `Drop` only cancels while panicking.
+            let _panic_guard = PanicGuard(token.clone());
             write::Ctx {
                 tx: &tx,
                 clock: &clock,
@@ -182,7 +193,6 @@ pub fn download_single<R: Puller, W: Pusher>(
     let watch_tx = tx.clone();
     let pull_token = token.clone();
     let pull_handle = tokio::spawn(async move {
-        let _panic_guard = PanicGuard(pull_token.clone());
         // An attempt that fails irrecoverably restarts from byte 0, so a puller
         // that always delivers the same prefix and then fails would repeat
         // forever: every delivered chunk beats the stall watchdog, which
@@ -191,6 +201,7 @@ pub fn download_single<R: Puller, W: Pusher>(
         // pile up; `max_unproductive_attempts` of `0` keeps the old
         // retry-forever behaviour and leaves the stall watchdog as the only
         // bound.
+        let panic_token = pull_token.clone();
         let mut mode = engine::Mode::Sequential(engine::Sequential {
             puller,
             prefetched,
@@ -202,6 +213,14 @@ pub fn download_single<R: Puller, W: Pusher>(
             attempts: engine::Attempts::new(options.max_unproductive_attempts),
             downloaded: 0,
         });
+        // Declared after `mode` on purpose: locals drop in reverse, so the guard
+        // cancels before the mode drops its queue senders during an unwind. The
+        // push driver would otherwise see the disconnect while the token is
+        // still live, flush, and report a panicked download as a clean one. A
+        // plain `let _ = ...` would bind nothing and drop at once; this binding
+        // lives to the end of the task. On a normal exit it does nothing,
+        // because `Drop` only cancels while panicking.
+        let _panic_guard = PanicGuard(panic_token);
         mode.drive().await;
     });
 
@@ -270,13 +289,16 @@ mod tests {
     #![allow(clippy::cast_possible_truncation)]
     use super::*;
     use crate::BufWriterPusher;
+    use crate::utils::testkit::FlushPanickingSink;
     use crate::{
         MemPusher, Merge, ProgressEntry,
         mock::{MockPuller, build_mock_data},
     };
     use futures::StreamExt;
     use futures::stream;
+    use std::sync::OnceLock;
     use std::vec;
+    use tokio::sync::watch;
     use tokio::time::{sleep, timeout};
     use vec::Vec;
 
@@ -1069,7 +1091,8 @@ mod tests {
         );
         assert!(
             !finished,
-            "a truncated download must not be reported as finished"
+            "giving up on an unproductive restart is not an end-of-work exit, so no \
+             `Finished` may be reported (the session is aborted instead)"
         );
         // The first attempt makes progress; the next three do not, so the fourth
         // one ends the session.
@@ -1267,7 +1290,11 @@ mod tests {
         .await
         .expect("repeated early-ending attempts must not hang the session");
         assert!(result.is_aborted(), "the bound must cancel the session");
-        assert!(!finished, "a truncated download must not be finished");
+        assert!(
+            !finished,
+            "an early end that gives up is not an end-of-work exit, so no `Finished` \
+             may be reported (the session is aborted instead)"
+        );
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
     }
 
@@ -1378,6 +1405,116 @@ mod tests {
         .await
         .expect("abort must end the session instead of waiting out the retry gap");
         assert!(result.is_aborted());
+    }
+
+    /// The cancel hook the end-of-stream poll calls. Installed by the test after
+    /// the session exists, because it needs a handle on the `DownloadResult`.
+    type CancelHook = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
+
+    /// A puller that hands its whole source over, then ends its stream *after*
+    /// cancelling the session from inside that last poll, so the sequential
+    /// engine reaches its end-of-stream branch with the token already cancelled.
+    ///
+    /// `armed` makes the ordering independent of scheduling: the final poll
+    /// cannot run the hook before the test installed it.
+    #[derive(Clone)]
+    struct CancelAtEndPuller {
+        data: Arc<[u8]>,
+        cancel: CancelHook,
+        armed: watch::Receiver<bool>,
+    }
+
+    impl Puller for CancelAtEndPuller {
+        type Error = std::convert::Infallible;
+        type Prefetched = ();
+
+        fn pull(
+            &mut self,
+            _range: Option<&ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
+        ) -> impl Future<
+            Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
+        > + Send {
+            let data = self.data.clone();
+            let cancel = self.cancel.clone();
+            let armed = self.armed.clone();
+            async move {
+                Ok(stream::unfold(
+                    (false, data, cancel, armed),
+                    |(sent, data, cancel, mut armed)| async move {
+                        if !sent {
+                            let chunk = Ok::<_, (Self::Error, Option<Duration>)>(
+                                Bytes::copy_from_slice(&data),
+                            );
+                            return Some((chunk, (true, data, cancel, armed)));
+                        }
+                        // First hand the test a chance to install the hook, then
+                        // cancel and end the stream in the *same* poll: the
+                        // engine's end-of-stream branch runs before the cancelled
+                        // session can tear the pull task down.
+                        let ready = *armed.borrow();
+                        if !ready {
+                            let _ = armed.changed().await;
+                        }
+                        (cancel.get().expect("the test installed the cancel hook"))();
+                        None
+                    },
+                )
+                .boxed())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancel_before_the_end_of_stream_still_reports_finished() {
+        // `Finished` marks the worker's exit, not a completed range, so it is
+        // reported unconditionally: a cancel that lands after the last chunk but
+        // before the end-of-stream branch must not change the event history.
+        // `is_aborted()` — not the absence of this event — is the verdict.
+        //
+        // The cancel comes from inside the stream's last poll, so it is ordered
+        // before `Ok(None)` by construction rather than by a sleep.
+        let mock_data = build_mock_data(1024);
+        let cancel: CancelHook = Arc::new(OnceLock::new());
+        let (armed_tx, armed_rx) = watch::channel(false);
+        let puller = CancelAtEndPuller {
+            data: Arc::from(mock_data.as_slice()),
+            cancel: cancel.clone(),
+            armed: armed_rx,
+        };
+        let result = download_single(
+            puller,
+            None,
+            MemPusher::with_capacity(mock_data.len()),
+            DownloadOptions {
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 16,
+                stall_timeout: Duration::from_secs(60),
+                max_unproductive_attempts: 3,
+            },
+        );
+        let hook = {
+            let result = result.clone();
+            Box::new(move || result.abort()) as Box<dyn Fn() + Send + Sync>
+        };
+        assert!(cancel.set(hook).is_ok(), "the hook is installed once");
+        let _ = armed_tx.send(true);
+
+        let mut finished = false;
+        timeout(Duration::from_secs(5), async {
+            while let Ok(event) = result.event_chain().recv().await {
+                if matches!(event, Event::Finished(_)) {
+                    finished = true;
+                }
+            }
+        })
+        .await
+        .expect("a cancelled session must not hang");
+        assert!(result.is_aborted(), "the session must be cancelled");
+        assert!(
+            finished,
+            "a cancel that races the end of the stream must not suppress `Finished`"
+        );
     }
 
     #[tokio::test]
@@ -1921,6 +2058,16 @@ mod tests {
         // The push driver sees the pull task's queue sender drop, so it would
         // flush and report a clean end; the supervisor must treat the panic as a
         // failed download instead.
+        //
+        // The assertions below pin the observable contract of a panicking pull:
+        // the session is aborted, no `Finished` is reported, and the sink is not
+        // flushed. They do **not** prove the drop order on their own: the window
+        // between the senders dropping and `PanicGuard` cancelling is a few
+        // instructions, so the cancel wins in practice even when the guard is
+        // declared first (verified by restoring the old order). The order is
+        // therefore fixed by construction in `download_single` — the guard is
+        // declared after `Mode` — and `Flushing` only catches a grosser
+        // regression, such as a guard that stops cancelling altogether.
         let result = download_single(
             PanickingPuller,
             None,
@@ -1933,14 +2080,89 @@ mod tests {
                 max_unproductive_attempts: 3,
             },
         );
+        let mut pulled = false;
+        let mut finished = false;
+        let mut flushed = false;
         timeout(Duration::from_secs(5), async {
-            while result.event_chain().recv().await.is_ok() {}
+            while let Ok(event) = result.event_chain().recv().await {
+                match event {
+                    Event::Pulling(_) => pulled = true,
+                    Event::Finished(_) => finished = true,
+                    Event::Flushing => flushed = true,
+                    _ => {}
+                }
+            }
         })
         .await
         .expect("a panicking puller must not keep the session alive");
+        assert!(pulled, "the pull task never reached its request");
         assert!(
             result.is_aborted(),
             "a panicking pull task must abort the session"
         );
+        assert!(!finished, "a panicked pull task must not report `Finished`");
+        assert!(
+            !flushed,
+            "a panicked pull task must not let the sink flush a truncated download"
+        );
+    }
+
+    // A panic in the final flush must abort the session before the event channel
+    // closes. At flush time the pull task is already gone, so the driver's `tx`
+    // is one of the last two strong senders and the channel closes *during* the
+    // unwind; the supervisor only observes the `JoinHandle` error after the
+    // blocking task completes, which is strictly later. Without the driver's own
+    // `PanicGuard`, `is_aborted()` would therefore still read `false` exactly
+    // when a caller's drain sees the close, and a session whose sink failed to
+    // flush would look like a clean download.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn flush_panic_aborts_the_session() {
+        let mock_data = build_mock_data(1024);
+        let puller = MockPuller::new(&mock_data);
+        let sink = FlushPanickingSink::default();
+        let flushed = sink.flushed.clone();
+        let result = download_single(
+            puller,
+            None,
+            sink,
+            DownloadOptions {
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 1024,
+                stall_timeout: Duration::ZERO,
+                max_unproductive_attempts: 3,
+            },
+        );
+
+        let (finished, aborted_at_close) = timeout(Duration::from_secs(5), async {
+            let mut finished = false;
+            while let Ok(event) = result.event_chain().recv().await {
+                if matches!(event, Event::Finished(_)) {
+                    finished = true;
+                }
+            }
+            // Read it at the exact moment the drain observes the close: this is
+            // the observation the guard is about, not a later, more forgiving
+            // one.
+            (finished, result.is_aborted())
+        })
+        .await
+        .expect("a panicking flush must not keep the session alive");
+
+        assert!(
+            flushed.load(Ordering::SeqCst),
+            "the sink never reached its flush"
+        );
+        // The pull side really did finish before the flush, so `Finished` is
+        // expected; what must not happen is a clean end, which `is_aborted()`
+        // reports.
+        assert!(
+            finished,
+            "the pull side must have completed before the flush panicked"
+        );
+        assert!(
+            aborted_at_close,
+            "the session must already be aborted when the event channel closes"
+        );
+        assert!(result.is_aborted());
     }
 }

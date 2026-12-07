@@ -338,6 +338,13 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
                             rebuild: true,
                         };
                     }
+                    // Reported unconditionally: `Finished` marks the worker's
+                    // exit, not a complete range, so a cancel that lands between
+                    // the last chunk and this point (an `abort`, a shrink, the
+                    // stall watchdog) must not change which events the worker
+                    // sent. The caller reads `is_aborted()` after draining the
+                    // events to tell a completed download from an interrupted
+                    // one.
                     let _ = self.tx.send(Event::Finished(SEQUENTIAL_ID));
                     return Outcome::Done;
                 }
@@ -437,13 +444,23 @@ impl<R: Puller, WE: Send + Unpin + 'static> Shared<R, WE> {
                     // Only this exit means the worker ran out of work: the queue
                     // deregisters a worker that finds nothing to steal.
                     StealOutcome::NoWork => {
+                        // `steal` is not atomic with the token check at the top
+                        // of the loop, so a cancel can land in between; the
+                        // event is sent either way. `Finished` marks the
+                        // worker's exit, not a complete range: an aborted
+                        // session can contain one, and `is_aborted()` is what
+                        // tells the two apart after the events are drained.
                         let _ = self.tx.send(Event::Finished(self.id));
                         return Next::Done;
                     }
-                    // Not "no work": the range went back to `waiting` because a
-                    // shrink reclaimed it or `Handle::is_self` misidentified the
-                    // worker, so another worker is still downloading it. It must
-                    // not be reported as finished, and this worker leaves.
+                    // Not "no work": this worker is not, or is no longer, the
+                    // queue's registration for the task it holds. A shrink
+                    // reclaimed the range into `waiting`, where a survivor can
+                    // pick it up; an `is_self` mismatch leaves it there too, but
+                    // with nobody downloading it; a task mismatch means the
+                    // caller is confused about what it owns. Either way the
+                    // range is not this worker's to report, so it must not be
+                    // `Finished`, and the worker leaves.
                     StealOutcome::Unregistered => return Next::Done,
                 }
             }

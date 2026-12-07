@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::cast_possible_truncation)]
 
-use crate::{ProgressEntry, ProgressListener, Pusher};
+use crate::{MemPusher, ProgressEntry, ProgressListener, Pusher};
 use bytes::Bytes;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -176,5 +176,81 @@ impl Pusher for TricklingSink {
             return Ok(());
         }
         Err((std::io::Error::other("trickle"), bytes.slice(1..)))
+    }
+}
+
+/// Drive a cache decorator through overlapping re-pushes and assert that the
+/// sink ends up with the newest bytes for every offset.
+///
+/// `wrap` builds the decorator around a [`MemPusher`]; the watermark is high
+/// enough that nothing is evicted before `flush`, so the assertions cover the
+/// cache's own content, not just its eviction order.
+pub fn check_overlapping_repush<P, F>(wrap: F)
+where
+    P: Pusher<Error = std::io::Error>,
+    F: Fn(MemPusher, usize, usize) -> P,
+{
+    const HIGH: usize = 1024;
+
+    // `[0..100)` cached, then `[20..60)` re-pushed: the old chunk must be split
+    // into `[0..20)` and `[60..100)`, not kept whole next to the new bytes.
+    let sink = MemPusher::with_capacity(100);
+    let receive = sink.receive.clone();
+    let mut pusher = wrap(sink, HIGH, 0);
+    pusher.push(&(0..100), bb(&"A".repeat(100))).unwrap();
+    pusher.push(&(20..60), bb(&"B".repeat(40))).unwrap();
+    pusher.flush().unwrap();
+    let mut expected = vec![b'A'; 20];
+    expected.extend_from_slice(&[b'B'; 40]);
+    expected.extend_from_slice(&[b'A'; 40]);
+    assert_eq!(
+        *receive.lock(),
+        expected,
+        "the re-pushed range must replace the bytes it overlaps"
+    );
+
+    // Order-sensitive: the stale entry `[6..12)` is written *after* the fresh
+    // `[0..10)` if both stay cached, so its bytes would win. The cache must not
+    // hold two copies of the same offsets at all.
+    let sink = MemPusher::with_capacity(20);
+    let receive = sink.receive.clone();
+    let mut pusher = wrap(sink, HIGH, 0);
+    for (start, len) in [(0_u64, 6_usize), (6, 6), (12, 8)] {
+        pusher
+            .push(&(start..start + len as u64), Bytes::from(vec![b'A'; len]))
+            .unwrap();
+    }
+    pusher.push(&(0..10), bb(&"B".repeat(10))).unwrap();
+    pusher.push(&(10..20), bb(&"B".repeat(10))).unwrap();
+    pusher.flush().unwrap();
+    assert_eq!(
+        *receive.lock(),
+        vec![b'B'; 20],
+        "a stale entry must not overwrite a newer one"
+    );
+}
+
+/// A sink whose writes succeed but whose final `flush` panics.
+///
+/// The panic lands in the write driver *after* the pull side has finished, so
+/// no worker is left holding the event channel open: this is the one driver
+/// panic that a supervisor cannot observe before the channel closes. Tests use
+/// it to pin that the session is already aborted when the drain sees the close.
+#[derive(Default)]
+pub struct FlushPanickingSink {
+    /// Set once `flush` was reached, so a test can tell the panic really ran.
+    pub flushed: Arc<AtomicBool>,
+}
+
+impl Pusher for FlushPanickingSink {
+    type Error = std::io::Error;
+
+    fn push(&mut self, _range: &ProgressEntry, _bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.flushed.store(true, Ordering::SeqCst);
+        panic!("flush panic");
     }
 }

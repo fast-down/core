@@ -188,6 +188,17 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
         let clock = clock.clone();
         move || {
             let _ = push_thread.set(std::thread::current());
+            // The write driver's own panic guard. A panic here must abort the
+            // session *before* this closure's captured `tx` drops: once the
+            // final flush runs every worker is gone, so that `tx` is one of the
+            // last two strong senders and the event channel closes during this
+            // unwind. The supervisor only sees the `JoinHandle` error after the
+            // blocking task completes, which is strictly later, so without this
+            // guard `is_aborted()` still reads `false` when the caller's drain
+            // observes the close. Body locals drop before the closure's
+            // captures, so the cancel lands first. On a normal return the guard
+            // is a no-op, because `Drop` only cancels while panicking.
+            let _panic_guard = PanicGuard(token.clone());
             write::Ctx {
                 tx: &tx,
                 clock: &clock,
@@ -286,9 +297,27 @@ pub struct TokioHandle {
 }
 impl Handle for TokioHandle {
     type Id = usize;
+    /// Cancels this worker's own token; the worker observes it at its next
+    /// `select!`.
+    ///
+    /// **This must stay cooperative: only cancel the token, never terminate the
+    /// worker's future.** `fast-steal` calls `abort` on a worker that may
+    /// already have claimed a span with `Task::safe_add_start` and not yet
+    /// published it — `run_stream` reaches the end of a shared range and calls
+    /// `TaskQueue::cancel_task` *before* it pushes its own last span, and a
+    /// shrink can abort a worker in the middle of any span. The claim→publish
+    /// window contains no cancellation point, so a cooperative cancel always
+    /// lets the span reach the push queue. A hard abort (`JoinHandle::abort`, an
+    /// `AbortHandle`, dropping the future) would drop the span instead, and the
+    /// cursor has already moved past it: no worker can ever claim those bytes
+    /// again, so the file would silently lose a hole.
     fn abort(&mut self) {
         self.token.cancel();
     }
+    /// Compares the id this handle was returned for; see [`Handle::is_self`].
+    ///
+    /// It is the queue's only registration key, so it must stay a pure
+    /// comparison: no lock, no allocation, no queue call.
     fn is_self(&self, id: &Self::Id) -> bool {
         self.id == *id
     }
@@ -408,6 +437,7 @@ mod tests {
     use vec::Vec;
 
     use super::*;
+    use crate::utils::testkit::FlushPanickingSink;
     use crate::{BufWriterPusher, CacheSeqPusher, PullResult};
     use crate::{
         MemPusher, Merge, ProgressEntry,
@@ -518,12 +548,15 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn cancelled_worker_does_not_report_a_finished_range() {
-        // `Finished` means "ran out of work", not "the task ended": a worker
-        // cancelled while parked on a request must not report its range as
-        // completed, or a stats consumer shows a truncated download as finished.
-        // The gate stays closed so the worker parks inside `pull`, where only
-        // the cancellation exit can take it out.
+    async fn a_cancelled_worker_still_reports_aborted() {
+        // `Finished` reports that the worker left its pull loop, not that its
+        // range is complete, so it is allowed to appear in a cancelled session
+        // (see `Event::Finished`). The invariant a caller relies on is
+        // `is_aborted()` after the events are drained: it separates a truncated
+        // download from a finished one. Asserting the event's absence instead
+        // would only pin which side of the cancel/exit race this test happens to
+        // hit. The gate stays closed so the worker parks inside `pull`, where
+        // only the cancellation exit can take it out.
         let (gate_tx, gate_rx) = watch::channel(false);
         let data = build_mock_data(128);
         let puller = GatedPuller {
@@ -548,6 +581,7 @@ mod tests {
         );
 
         let mut puller_started = false;
+        // Collected only for the failure message: a `Finished` is allowed here.
         let mut finished = Vec::new();
         timeout(Duration::from_secs(10), async {
             while let Ok(event) = result.event_chain().recv().await {
@@ -566,8 +600,8 @@ mod tests {
         drop(gate_tx);
         assert!(puller_started, "the worker never reached a pull");
         assert!(
-            finished.is_empty(),
-            "a cancelled worker must not report a finished range: {finished:?}"
+            result.is_aborted(),
+            "a cancelled worker must leave the session aborted (finished: {finished:?})"
         );
     }
 
@@ -2154,5 +2188,68 @@ mod tests {
         let (received, dropped) = run_prefetch_probe(&[100..200], 256, true).await;
         assert!(!received, "no 0-start task may receive the response");
         assert!(dropped, "the unused response must be dropped");
+    }
+
+    // A panic in the final flush must abort the session before the event channel
+    // closes. At flush time every worker is already gone, so the driver's `tx` is
+    // one of the last two strong senders and the channel closes *during* the
+    // unwind; the supervisor only observes the `JoinHandle` error after the
+    // blocking task completes, which is strictly later. Without the driver's own
+    // `PanicGuard`, `is_aborted()` would therefore still read `false` exactly
+    // when a caller's drain sees the close, and a session whose sink failed to
+    // flush would look like a clean download.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn flush_panic_aborts_the_session() {
+        let mock_data = build_mock_data(1024);
+        let puller = MockPuller::new(&mock_data);
+        let sink = FlushPanickingSink::default();
+        let flushed = sink.flushed.clone();
+        let result = download_multi(
+            puller,
+            None,
+            sink,
+            DownloadOptions {
+                concurrent: 4,
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 1024,
+                download_chunks: std::iter::once(0..mock_data.len() as u64),
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout: Duration::ZERO,
+                min_chunk_size: 1,
+                max_speculative: 1,
+            },
+        );
+
+        let (finished, aborted_at_close) = timeout(Duration::from_secs(5), async {
+            let mut finished = false;
+            while let Ok(event) = result.event_chain().recv().await {
+                if matches!(event, Event::Finished(_)) {
+                    finished = true;
+                }
+            }
+            // Read it at the exact moment the drain observes the close: this is
+            // the observation the guard is about, not a later, more forgiving
+            // one.
+            (finished, result.is_aborted())
+        })
+        .await
+        .expect("a panicking flush must not keep the session alive");
+
+        assert!(
+            flushed.load(Ordering::SeqCst),
+            "the sink never reached its flush"
+        );
+        // The pull side really did finish before the flush, so `Finished` is
+        // expected; what must not happen is a clean end, which `is_aborted()`
+        // reports.
+        assert!(
+            finished,
+            "the pull side must have completed before the flush panicked"
+        );
+        assert!(
+            aborted_at_close,
+            "the session must already be aborted when the event channel closes"
+        );
+        assert!(result.is_aborted());
     }
 }
