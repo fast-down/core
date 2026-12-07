@@ -52,14 +52,18 @@ pub trait Executor {
     ///   registered) and leaves a partially grown `running` behind, so the loss
     ///   is silent and unrecoverable, and the panic escapes a queue operation
     ///   whose callers have no reason to expect it to be fallible.
-    /// - **Make spawning infallible; the queue cannot see a failure here.** By
-    ///   the time this method runs, `set_threads` has already claimed the range
-    ///   and will register whatever handle is returned. If spawning fails,
-    ///   dropping the `ArmedTask` marks that registration dead, and the next
-    ///   liveness sweep (`steal`, `add`, `set_threads`) reclaims the range — but
-    ///   until then the dead entry still counts toward `set_threads`'s target, so
-    ///   the call can report success with fewer live workers. Keeping the value
-    ///   alive instead only strands the range for as long as it lives. Capture
+    /// - **A value dropped inline is recovered by the call that spawned it.**
+    ///   `set_threads` claims the range, takes a
+    ///   [`handle`](ArmedTask::handle) of the same identity and only then calls
+    ///   this method; when it returns it checks that handle. Dropping `task`
+    ///   inside `execute` therefore puts the range back into the queue and stops
+    ///   the growth, instead of leaving it behind a registration no worker is
+    ///   left to sweep. That is exactly what a runtime which has already shut
+    ///   down does to `spawn` — the future is shut down without being polled —
+    ///   so this path needs no special case here. A worker that runs and exits
+    ///   before the check is unaffected: its cursor is empty, so there is
+    ///   nothing to reclaim and the slot stays free. Keeping the value alive
+    ///   instead only delays the reclaim for as long as it lives. Capture
     ///   whatever the spawn needs up front (e.g. a runtime handle when the
     ///   executor is constructed) so this method cannot fail, and never panic
     ///   here.
