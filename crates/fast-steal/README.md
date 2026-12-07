@@ -25,42 +25,54 @@
 
 Exactly one lock backend must be enabled; with both, `std` wins.
 
-```rust,no_run
-extern crate std;
+## Example
+
+The executor captures the runtime it was built on and spawns every worker
+through that handle, never through a bare `tokio::spawn`: `set_threads` may be
+called from a plain OS thread (with no runtime context), and `tokio::spawn`
+would panic there. Each worker yields at a cooperative cancellation point,
+claims one unit with `safe_add_start`, and only then does the work, so an abort
+can never drop a span that was claimed but not published.
+
+```rust
 use fast_steal::{ArmedTask, Claim, Executor, Handle, StealOutcome, TaskQueue};
 use std::{
     collections::HashMap,
     sync::atomic::{AtomicUsize, Ordering},
 };
-use tokio::{
-    sync::mpsc,
-    task::AbortHandle,
-};
+use tokio::{runtime::Handle as RuntimeHandle, sync::mpsc, task::AbortHandle};
 
-pub struct TokioExecutor {
+/// Spawns workers on the runtime captured when the executor is built.
+struct TokioExecutor {
+    rt: RuntimeHandle,
     tx: mpsc::UnboundedSender<(u64, u64)>,
     speculative: usize,
     // Hands out a distinct id per spawned worker. That id is the worker's
     // *only* registration key with the queue -- see `is_self` below.
     next_id: AtomicUsize,
 }
+
 #[derive(Clone)]
-pub struct TokioHandle {
+struct TokioHandle {
     id: usize,
     abort: AbortHandle,
 }
 
 impl Handle for TokioHandle {
     type Id = usize;
+
     fn abort(&mut self) {
+        // Cooperative cancellation: the worker can only be aborted where its
+        // future suspends, and it yields only *between* publishing one unit and
+        // claiming the next. A hard stop in the middle of a claim would lose
+        // the claimed-but-unwritten span.
         self.abort.abort();
     }
+
     // Must report `true` for the id of the worker this handle was returned for.
     // Get this wrong (e.g. always `false`) and `steal` cannot authenticate the
-    // caller: it reports `StealOutcome::Unregistered`, which a worker that only
-    // checks for `Refilled` reads as "no work left" and exits -- while the
-    // waiting queue still holds work. No error, no panic, just permanently
-    // stranded tasks.
+    // caller: it reports `StealOutcome::Unregistered`, so the worker exits while
+    // the queue may still hold work.
     fn is_self(&self, id: &Self::Id) -> bool {
         self.id == *id
     }
@@ -68,25 +80,24 @@ impl Handle for TokioHandle {
 
 impl Executor for TokioExecutor {
     type Handle = TokioHandle;
+
     fn execute(&self, mut task: ArmedTask, task_queue: TaskQueue<Self::Handle>) -> Self::Handle {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let tx = self.tx.clone();
         let speculative = self.speculative;
-        // Note: `execute` runs while the queue's internal lock is held. Never
-        // touch `task_queue` synchronously here -- defer it into the spawned
-        // task, which starts after the lock is released.
-        let handle = tokio::spawn(async move {
+        // `execute` runs while the queue's internal lock is held: never touch
+        // `task_queue` synchronously here. Defer every queue call to the spawned
+        // worker, which starts after the lock is released.
+        let handle = self.rt.spawn(async move {
             loop {
                 // The cooperative cancellation point. `AbortHandle::abort` only
-                // takes effect where the future suspends, so this yield -- placed
-                // *between* publishing one unit and claiming the next -- is what
-                // lets a pool shrink cancel this worker without losing a span it
-                // has already claimed. A loop with no await point can never be
-                // aborted, and a yield between "claimed" and "published" would
-                // truncate the range. See `Handle::abort`'s contract.
+                // takes effect where the future suspends, so yielding here --
+                // between publishing one unit and claiming the next -- lets a
+                // pool shrink stop this worker without losing a claimed span.
                 tokio::task::yield_now().await;
-                // One snapshot of the cursor per element: `start` and `end` move
-                // independently while other workers steal from this task.
+
+                // One snapshot of the cursor per iteration: `start` and `end`
+                // move independently while other workers steal from this task.
                 let current = task.get();
                 if current.start >= current.end {
                     // `Refilled` is the only outcome that hands this worker more
@@ -98,22 +109,23 @@ impl Executor for TokioExecutor {
                     }
                     continue;
                 }
-                let i = current.start;
+
+                // Claim before computing. `safe_add_start` advances the shared
+                // cursor atomically, so two workers can never compute the same
+                // unit. A stale `current.start` yields a shorter span that
+                // begins at the real cursor; always use the returned range.
+                let i = match task.safe_add_start(current.start, 1) {
+                    Claim::Span(span) | Claim::Last(span) => span.start,
+                    Claim::Exhausted => continue,
+                };
                 let res = fib(i);
-                // `safe_add_start` is what makes speculative sharing safe: if
-                // another worker already claimed `i`, it reports `Exhausted`
-                // and we simply drop our (duplicate) result instead of
-                // sending it.
-                if !matches!(task.safe_add_start(i, 1), Claim::Exhausted) {
-                    println!("task: {i} = {res}");
-                    tx.send((i, res)).unwrap();
-                } else {
-                    println!("task-failed: {i} = {res}");
-                }
+                tx.send((i, res)).unwrap();
             }
         });
-        let abort = handle.abort_handle();
-        TokioHandle { id, abort }
+        TokioHandle {
+            id,
+            abort: handle.abort_handle(),
+        }
     }
 }
 
@@ -124,6 +136,7 @@ fn fib(n: u64) -> u64 {
         _ => fib(n - 1) + fib(n - 2),
     }
 }
+
 fn fib_fast(n: u64) -> u64 {
     let mut a = 0;
     let mut b = 1;
@@ -137,22 +150,25 @@ fn fib_fast(n: u64) -> u64 {
 async fn main() {
     // The second run sets `speculative = 2`, which lets one extra worker share
     // a busy worker's range; the first keeps it at 1 (no sharing).
-    for (pre_data, speculative) in [([1..10, 13..19], 1), ([1..20, 41..48], 2)] {
+    for (pre_data, speculative) in [([1..10, 13..19], 1), ([1..20, 25..29], 2)] {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let executor = TokioExecutor {
+            rt: RuntimeHandle::current(),
             tx,
             speculative,
             next_id: AtomicUsize::new(0),
         };
         let task_queue = TaskQueue::new(pre_data.iter().cloned());
+        // `threads` is a target, not a promise: it spawns at most this many and
+        // stops early once no range is left to hand out.
         task_queue.set_threads(8, 1, Some(&executor)).unwrap();
-        // Shrinking the pool aborts the surplus workers at their yield point;
-        // whatever they had not claimed goes back to `waiting` for the survivors.
+        // Shrinking aborts the surplus workers at their yield point; whatever
+        // they had not claimed goes back to `waiting` for the survivors.
         task_queue.set_threads(2, 1, Some(&executor)).unwrap();
         drop(executor);
+
         let mut data = HashMap::new();
         while let Some((i, res)) = rx.recv().await {
-            println!("main: {i} = {res}");
             assert!(
                 data.insert(i, res).is_none(),
                 "number {i} with value {res} was computed twice"
@@ -168,3 +184,66 @@ async fn main() {
     }
 }
 ```
+
+## API notes
+
+### `Claim`
+
+[`Task::safe_add_start`] atomically advances the shared cursor and reports what
+the caller got:
+
+- `Claim::Span(range)` — claimed `range`; work may remain after it.
+- `Claim::Last(range)` — claimed `range`, which consumed the rest of the task as
+  of that claim. Later splits never shrink the end below `range.end`, so a
+  `Last` stays the last claim.
+- `Claim::Exhausted` — nothing was claimable: the cursor is already at the end,
+  or the supplied `start` ran ahead of it.
+
+Always use the returned range instead of assuming `start..start + bias`: a stale
+`start` still succeeds, but the span begins at the real cursor and is shorter
+than the bias. Claim before computing or publishing, so a cancellation can never
+leave a span that no worker will ever claim again.
+
+### `StealOutcome`
+
+[`TaskQueue::steal`] refills a worker whose range is exhausted:
+
+- `StealOutcome::Refilled` — `*task` now holds fresh work and the worker is
+  re-registered against it. "Fresh" is what the queue handed out, not a promise
+  that work remains: a speculative twin can drain the shared cursor first.
+- `StealOutcome::NoWork` — the worker was registered but nothing was stealable.
+  It is deregistered as a side effect (it is leaving), and only a later
+  [`TaskQueue::set_threads`] registers it again.
+- `StealOutcome::Unregistered` — `id` matches no live registration, or `task` is
+  not that worker's registered task. No work is handed out and the caller's
+  state is unchanged (dead registrations are still swept first).
+
+Only `Refilled` means "more work". Treating `Unregistered` as a harmless
+"nothing to do" makes a broken `is_self` look like an empty queue and strands
+work; `NoWork` genuinely means the queue had nothing for this worker.
+
+### `set_threads`
+
+[`TaskQueue::set_threads`] takes a worker target (`threads`), a minimum split
+size, and an optional executor:
+
+- `threads` is a target and an upper bound **for that call**, not a promise.
+  Growth drains `waiting`, then splits the fattest running range, and stops as
+  soon as both run dry; it returns `Some(())` even when fewer workers were
+  spawned than requested. `0` is clamped to one, and there is no constant upper
+  bound (with `min_chunk_size == 1` the ceiling is one worker per remaining
+  unit), so callers must bound untrusted values themselves.
+- A worker that exits through `StealOutcome::NoWork` is **not** replaced
+  automatically. The live pool can sit below the target until the next
+  `set_threads` call; the queue never spawns a worker on its own.
+- Shrinking aborts the surplus workers and returns their not-yet-claimed ranges
+  to `waiting` for the survivors. `Handle::abort` must be cooperative — it may
+  signal the worker but must not synchronously terminate a future that has
+  already claimed a span, because that span is past the cursor and no sweep can
+  reclaim it.
+- `Executor::execute` is called while the queue's lock is held, for both the
+  `waiting` drain and every split, so it must not re-enter the queue.
+
+[`Task::safe_add_start`]: https://docs.rs/fast-steal/latest/fast_steal/struct.Task.html#method.safe_add_start
+[`TaskQueue::steal`]: https://docs.rs/fast-steal/latest/fast_steal/struct.TaskQueue.html#method.steal
+[`TaskQueue::set_threads`]: https://docs.rs/fast-steal/latest/fast_steal/struct.TaskQueue.html#method.set_threads
