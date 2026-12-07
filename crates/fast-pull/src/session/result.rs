@@ -17,9 +17,15 @@ use tokio_util::sync::CancellationToken;
 /// cancellation happens, giving `DownloadResult` `Arc`-style "last owner gone →
 /// release" semantics: the download keeps running as long as any handle is
 /// alive, and is cancelled only when the final one is dropped.
+///
+/// `E::Handle: Send` is required, not incidental: the queue's worker handles
+/// live in the shared `TaskQueue`, so without it this type would not be
+/// `Send + Sync` and the handle could not honestly be shared across threads
+/// (`set_threads` is documented as callable from any of them).
 struct DownloadResultInner<E, PullError, PushError>
 where
     E: Executor + Send + Sync,
+    E::Handle: Send,
     PullError: Send + Unpin + 'static,
     PushError: Send + Unpin + 'static,
 {
@@ -49,6 +55,7 @@ where
 impl<E, PullError, PushError> fmt::Debug for DownloadResultInner<E, PullError, PushError>
 where
     E: Executor + Send + Sync,
+    E::Handle: Send,
     PullError: Send + Unpin + 'static,
     PushError: Send + Unpin + 'static,
 {
@@ -63,6 +70,7 @@ where
 impl<E, PullError, PushError> DownloadResultInner<E, PullError, PushError>
 where
     E: Executor + Send + Sync,
+    E::Handle: Send,
     PullError: Send + Unpin + 'static,
     PushError: Send + Unpin + 'static,
 {
@@ -102,6 +110,7 @@ where
 impl<E, PullError, PushError> Drop for DownloadResultInner<E, PullError, PushError>
 where
     E: Executor + Send + Sync,
+    E::Handle: Send,
     PullError: Send + Unpin + 'static,
     PushError: Send + Unpin + 'static,
 {
@@ -135,6 +144,7 @@ where
 pub struct DownloadResult<E, PullError, PushError>
 where
     E: Executor + Send + Sync,
+    E::Handle: Send,
     PullError: Send + Unpin + 'static,
     PushError: Send + Unpin + 'static,
 {
@@ -144,6 +154,7 @@ where
 impl<E, PullError, PushError> fmt::Debug for DownloadResult<E, PullError, PushError>
 where
     E: Executor + Send + Sync,
+    E::Handle: Send,
     PullError: Send + Unpin + 'static,
     PushError: Send + Unpin + 'static,
 {
@@ -157,6 +168,7 @@ where
 impl<E, PullError, PushError> Clone for DownloadResult<E, PullError, PushError>
 where
     E: Executor + Send + Sync,
+    E::Handle: Send,
     PullError: Send + Unpin + 'static,
     PushError: Send + Unpin + 'static,
 {
@@ -170,6 +182,7 @@ where
 impl<E, PullError, PushError> DownloadResult<E, PullError, PushError>
 where
     E: Executor + Send + Sync,
+    E::Handle: Send,
     PullError: Send + Unpin + 'static,
     PushError: Send + Unpin + 'static,
 {
@@ -194,7 +207,7 @@ where
         min_chunk_size: Option<Arc<AtomicU64>>,
     ) -> Self {
         Self {
-            inner: ForceSend(Arc::new(DownloadResultInner {
+            inner: ForceSend::new(Arc::new(DownloadResultInner {
                 event_chain,
                 task_queue,
                 min_chunk_size,
@@ -247,8 +260,12 @@ where
     /// May be called from any thread, including one that is not inside a tokio
     /// runtime: workers are spawned on the handle the session was created on.
     /// (Creating the session itself still requires a runtime.) If that runtime
-    /// has already shut down, spawning a worker panics, exactly as the initial
-    /// spawn would have.
+    /// has already shut down, `spawn` drops the worker without running it — it
+    /// does not panic: the queue takes that worker's range back into its waiting
+    /// list and stops growing, so the range survives instead of being stranded
+    /// behind a registration no sweep is left to visit. Nothing can claim it
+    /// afterwards, because a session whose workers are all gone cannot be
+    /// restarted.
     ///
     /// Growing spawns workers for ranges still waiting in the queue, or splits a
     /// range off the busiest running worker when nothing is waiting. Shrinking
