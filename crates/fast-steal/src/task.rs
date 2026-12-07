@@ -415,6 +415,16 @@ impl Task {
     /// This is the relation `Task` used to express through `PartialEq`. It is now
     /// a named question because the other one — [`same_identity`](Task::same_identity)
     /// — has the same shape but a different answer for a speculative twin.
+    /// Identity of the shared cursor, for set lookups by the queue.
+    ///
+    /// Two handles with the same key share progress; `same_cursor` compares the
+    /// same pointer, so the key is enough for a sweep to ask whether any live
+    /// registration still owns the range.
+    #[must_use]
+    pub(crate) fn cursor_key(&self) -> usize {
+        Arc::as_ptr(&self.inner.state) as usize
+    }
+
     #[must_use]
     pub(crate) fn same_cursor(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner.state, &other.inner.state)

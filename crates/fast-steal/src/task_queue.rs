@@ -8,7 +8,11 @@
 #![allow(clippy::significant_drop_tightening)]
 extern crate alloc;
 use crate::{ArmedTask, Executor, Handle, Task};
-use alloc::{collections::vec_deque::VecDeque, sync::Arc, vec::Vec};
+use alloc::{
+    collections::{BTreeSet, vec_deque::VecDeque},
+    sync::Arc,
+    vec::Vec,
+};
 use core::{fmt, ops::Range};
 // The queue's critical sections are short and synchronous (a few `VecDeque`
 // operations, never held across an await), so both locks are safe. With `std`
@@ -107,24 +111,45 @@ impl<H: Handle> TaskQueueInner<H> {
             .filter(|(registered, _)| registered.is_alive() && registered.same_cursor(task))
             .count()
     }
-    /// Drops dead registrations, returning any range they had not claimed to
-    /// `waiting`.
+    /// Drops dead registrations, returning an *orphaned* range to `waiting`.
     ///
-    /// The queue is the last owner of a registration's task, so dropping the
-    /// entry would lose work a surviving worker could still do. Returns whether a
-    /// live worker remains; after the retain every entry is live.
+    /// One partition pass drains `running` into the live entries and the dead
+    /// ones; only then are the dead entries' cursors examined, against the live
+    /// set alone. The queue is the last owner of an orphaned registration's
+    /// task, so dropping the entry would lose work a surviving worker could
+    /// still do: the unclaimed remainder is `take`n into `waiting` first.
     ///
-    /// A dead speculative twin shares its cursor with a live peer, so `take`
-    /// reclaims the cursor's whole remainder — including the part the peer would
-    /// otherwise have kept. Nothing is lost (the range joins `waiting` and the
-    /// peer re-steals it), but the peer's cursor is emptied underneath it.
+    /// A dead speculative twin is not orphaned. Its cursor is shared with a live
+    /// peer that is still claiming from it, so reclaiming would empty the peer's
+    /// cursor underneath it and queue, for a second run, work the peer may be
+    /// executing right now. Such a registration is therefore only removed: the
+    /// cursor is left to the live twin, which owns whatever remains.
+    ///
+    /// Registrations that die together cannot double-queue one cursor: the first
+    /// `take` empties it and the rest come back `None`, so only one range is
+    /// returned. Returns whether a live worker remains; after the sweep every
+    /// entry is live.
     fn sweep_dead(&mut self) -> bool {
+        // Pass one collects the cursors at least one live registration still
+        // owns; pass two drops the dead ones and reclaims only an orphaned
+        // cursor. Two cheap passes over the worker list beat buffering the live
+        // entries into a second deque just to put them back.
+        let mut live_cursors = BTreeSet::new();
+        for (task, _) in &self.running {
+            if task.is_alive() {
+                live_cursors.insert(task.cursor_key());
+            }
+        }
         let mut reclaimed = Vec::new();
         self.running.retain(|(task, _)| {
             if task.is_alive() {
                 return true;
             }
-            if let Some(range) = task.take() {
+            // A speculative twin still alive owns the remainder; emptying the
+            // cursor here would take work out from under a running worker.
+            if !live_cursors.contains(&task.cursor_key())
+                && let Some(range) = task.take()
+            {
                 reclaimed.push(Task::new(range));
             }
             false
@@ -156,10 +181,10 @@ impl<H: Handle> TaskQueue<H> {
     /// [`steal`](TaskQueue::steal) or [`set_threads`](TaskQueue::set_threads) can
     /// pick it up.
     ///
-    /// Before appending, dead registrations are swept and their unclaimed ranges
-    /// join `waiting` (see [`steal`](TaskQueue::steal), which does the same), so
-    /// an `add` after a worker panicked does not leave that worker's range
-    /// stranded behind a live-looking entry.
+    /// Before appending, dead registrations are swept and their orphaned
+    /// unclaimed ranges join `waiting` (see [`steal`](TaskQueue::steal), which
+    /// does the same), so an `add` after a worker panicked does not leave that
+    /// worker's range stranded behind a live-looking entry.
     ///
     /// Returns `true` if at least one worker is currently registered and live
     /// (so the task will be picked up on that worker's next [`steal`](TaskQueue::steal)), or
@@ -241,7 +266,8 @@ impl<H: Handle> TaskQueue<H> {
     ///   reference to the shared cursor).
     ///
     /// A dead registration is swept before the caller is authenticated: its
-    /// unclaimed range joins `waiting`, exactly as in
+    /// unclaimed range joins `waiting` (unless a live speculative peer still owns
+    /// that cursor, which keeps it), exactly as in
     /// [`set_threads`](TaskQueue::set_threads). Without that, a worker that
     /// panicked would leave its range stranded behind an entry the liveness scan
     /// skips.
@@ -267,7 +293,7 @@ impl<H: Handle> TaskQueue<H> {
     ///   task. Nothing about the caller changes: no worker is deregistered, no
     ///   work is handed out, and `*task` keeps its previous value. The sweep
     ///   above still ran, so dead registrations may have been dropped and their
-    ///   unclaimed ranges moved to `waiting`.
+    ///   orphaned unclaimed ranges moved to `waiting`.
     pub fn steal(
         &self,
         id: &H::Id,
@@ -326,18 +352,29 @@ impl<H: Handle> TaskQueue<H> {
     ///
     /// # What it actually does
     ///
-    /// - **`threads` is taken literally, clamped only to at least 1.**
-    ///   `set_threads(0, ..)` keeps one worker rather than pausing the pool, and
-    ///   there is no upper bound: growth stops only when `waiting` is empty and
-    ///   the fattest range can no longer be split, so the ceiling is the work
-    ///   available, not a constant. With `min_chunk_size == 1` (or unset) that
-    ///   is one worker per remaining unit. [`Executor::execute`] is called under
-    ///   the queue's lock and has no way to refuse a spawn, so callers that take
-    ///   the count from untrusted input must bound it themselves.
+    /// - **`threads` is the target for this call and an upper bound on how many
+    ///   workers it may register.** Growth never spawns more than `threads`; it
+    ///   can stop short when `waiting` is empty and the fattest range can no
+    ///   longer be split, so a `Some(())` return does not promise that many live
+    ///   workers. `set_threads(0, ..)` keeps one worker rather than pausing the
+    ///   pool, and there is no constant upper bound: with `min_chunk_size == 1`
+    ///   (or unset) the ceiling is one worker per remaining unit.
+    ///   [`Executor::execute`] is called under the queue's lock and has no way
+    ///   to refuse a spawn, so callers that take the count from untrusted input
+    ///   must bound it themselves. `fast-pull` passes its `concurrent` option as
+    ///   this target; a later `DownloadResult::set_threads` call can raise it.
     ///   `min_chunk_size` is clamped to at least 1 as well.
+    /// - **A worker that exits via [`StealOutcome::NoWork`] is not replaced
+    ///   automatically.** Finding nothing deregisters it; the queue never spawns
+    ///   a replacement on its own, so the live pool can stay below the target
+    ///   until another `set_threads` call grows it. This is why
+    ///   [`add`](TaskQueue::add) reports whether a live worker exists: a caller
+    ///   that adds work after the pool drained must grow it again.
     /// - It first sweeps dead workers out of `running` (`Task::is_alive`), taking
-    ///   any unclaimed range they still held back into `waiting`, then
-    ///   grows or shrinks toward the requested count.
+    ///   the unclaimed range of an *orphaned* one (no live registration shares
+    ///   its cursor) back into `waiting`, then grows or shrinks toward the
+    ///   requested count. A dead speculative twin only loses its entry: its live
+    ///   peer keeps the cursor and whatever remains on it.
     /// - **Growth drains `waiting` with the same `take` handshake as
     ///   [`steal`](TaskQueue::steal).** Each registration has its range claimed
     ///   via `Task::take`; exhausted ones are dropped instead of
@@ -365,13 +402,19 @@ impl<H: Handle> TaskQueue<H> {
     ///   worker had not claimed yet. Only *unclaimed* work is recoverable: whatever
     ///   the aborted worker had already claimed (moved the cursor past) before it
     ///   observed the abort is gone, which is exactly why [`Handle::abort`] carries
-    ///   its own contract. A speculative sharer's reclaimed `Task` aliases its
+    ///   its own contract: `abort` must be **cooperative**. It may signal the
+    ///   worker, but it must not synchronously terminate a future that has
+    ///   already claimed a span. A span past the cursor belongs to no registered
+    ///   task, so neither this reclaim nor `sweep_dead` can recover it. A
+    ///   speculative sharer's reclaimed `Task` aliases its
     ///   surviving twin's cursor, and the shared `take` handshake partitions that
     ///   cursor safely instead of executing it twice. **Every path that drops a
-    ///   registration reclaims first** — this shrink, the liveness sweep, and the
+    ///   registration reclaims its work first** — this shrink, and the liveness
     ///   sweeps at the top of [`steal`](TaskQueue::steal) and
     ///   [`add`](TaskQueue::add) — so a worker that exited or panicked does not
-    ///   take its unclaimed range with it.
+    ///   take its unclaimed range with it; the one exception is a dead
+    ///   speculative twin, whose live peer still owns that cursor and so keeps
+    ///   the remainder instead.
     /// - **[`Executor::execute`] is called while the queue's lock is held** (both for
     ///   the `waiting` drain and for each split), so an executor must not re-enter
     ///   the queue synchronously from it.
@@ -432,6 +475,13 @@ impl<H: Handle> TaskQueue<H> {
             let mut temp = Vec::with_capacity(len - threads);
             let iter = guard.running.drain(threads..);
             for (task, mut handle) in iter {
+                // Only *unclaimed* work survives below: `task` here is the
+                // registration, and its cursor still starts at the first byte
+                // the worker had not claimed. Anything the worker claimed past
+                // that cursor is not recoverable by this reclaim or by
+                // `sweep_dead`, so `Handle::abort` must be cooperative -- it may
+                // signal the worker but must not tear down a future that has
+                // already claimed a span.
                 temp.push(task);
                 handle.abort();
             }
@@ -1158,6 +1208,19 @@ mod tests {
         }
     }
 
+    /// A `running` entry for `task`: the observing handle plus a worker handle
+    /// with the given id. For tests that exercise `sweep_dead`'s bookkeeping
+    /// directly, without any executor having spawned the worker.
+    fn registration(id: usize, task: &ArmedTask) -> (Task, SyncHandle) {
+        (
+            task.handle(),
+            SyncHandle {
+                id,
+                aborted: Arc::new(Mutex::new(Vec::new())),
+            },
+        )
+    }
+
     /// `Clone` is hand-written rather than derived (a derive would wrongly demand
     /// `H: Clone`). It must alias the shared inner state, not copy it.
     #[test]
@@ -1715,7 +1778,9 @@ mod tests {
     }
 
     /// The liveness sweep keys off the armed identity's alive flag, so a dead
-    /// worker is reclaimed even while a twin still shares its cursor.
+    /// worker's *registration* is reclaimed even while a twin still shares its
+    /// cursor — the cursor itself is left to the live twin (see
+    /// `a_dead_twin_leaves_the_shared_cursor_to_the_live_peer`).
     #[test]
     fn speculative_sharing_no_longer_defeats_liveness_sweep() {
         let ex = SyncExecutor::new();
@@ -1736,7 +1801,7 @@ mod tests {
         assert!(!t0.is_alive(), "the kept handle does not own the lifetime");
         assert_eq!(ex.live_workers(), 1);
 
-        // The liveness sweep alone must reclaim the dead worker's slot, even
+        // The liveness sweep alone must drop the dead worker's slot, even
         // though its speculative twin still references the shared cursor. The
         // request is the one *live* worker, so no executor is needed and the call
         // is not an early return.
@@ -1744,7 +1809,79 @@ mod tests {
         assert_eq!(
             q.inner.lock().running.len(),
             1,
-            "dead worker reclaimed despite its speculative twin"
+            "dead worker deregistered despite its speculative twin"
+        );
+    }
+
+    /// A dead speculative twin must not take the shared cursor with it: the live
+    /// peer still owns that remainder, so reclaiming it would empty the peer's
+    /// cursor and queue for a second run work the peer may still be claiming.
+    ///
+    /// Only the dead registration may be dropped here; the cursor and its range
+    /// stay with the peer.
+    #[test]
+    fn a_dead_twin_leaves_the_shared_cursor_to_the_live_peer() {
+        let q: TaskQueue<SyncHandle> = TaskQueue::new(core::iter::empty());
+        // Two registrations on one cursor, exactly as speculative sharing builds
+        // them: separate identities and lifetimes, one progress cursor.
+        let peer = ArmedTask::new(0..10);
+        let mut twin = ArmedTask::new(0..0);
+        twin.share_state(peer.as_task());
+        assert!(twin.same_cursor(peer.as_task()));
+        let mut guard = q.inner.lock();
+        guard.running.push_back(registration(0, &twin));
+        guard.running.push_back(registration(1, &peer));
+        drop(guard);
+
+        // The twin's worker exits without claiming anything; the peer lives on.
+        drop(twin);
+
+        let mut guard = q.inner.lock();
+        assert!(guard.sweep_dead(), "the live peer remains registered");
+        assert_eq!(
+            guard.running.len(),
+            1,
+            "only the dead registration is dropped"
+        );
+        assert_eq!(
+            guard.running[0].0.get(),
+            0..10,
+            "the live peer's cursor is untouched"
+        );
+        assert_eq!(
+            guard.waiting.len(),
+            0,
+            "an owned cursor must not be reclaimed"
+        );
+        drop(guard);
+        assert_eq!(peer.get(), 0..10, "the peer keeps its whole range");
+    }
+
+    /// The last arm on a cursor *is* the orphan, so its death must reclaim the
+    /// range: nobody shares the cursor, and the queue is the last owner of it.
+    #[test]
+    fn the_last_dead_arm_reclaims_the_cursor() {
+        let q: TaskQueue<SyncHandle> = TaskQueue::new(core::iter::empty());
+        let dead = ArmedTask::new(100..110);
+        q.inner.lock().running.push_back(registration(0, &dead));
+
+        // The worker claims nothing before it exits: the whole range is left.
+        drop(dead);
+
+        let mut guard = q.inner.lock();
+        assert!(
+            !guard.sweep_dead(),
+            "no live worker remains once the last arm dies"
+        );
+        assert!(
+            guard.running.is_empty(),
+            "the dead registration was dropped"
+        );
+        assert_eq!(guard.waiting.len(), 1, "its range came back");
+        assert_eq!(
+            guard.waiting[0].get(),
+            100..110,
+            "the take()ed remainder is queued"
         );
     }
 
