@@ -130,7 +130,7 @@ where
     }
 
     /// Flush the sink, retrying until it succeeds, the session is cancelled, or
-    /// `stall_timeout` has passed since the first failure.
+    /// `stall_timeout` has passed since the last progress.
     ///
     /// A flush error is normally permanent (full disk, EIO), so a session that
     /// keeps failing ends instead of looping forever. `watch_stop` ends the
@@ -139,6 +139,12 @@ where
     /// by `retry_gap` but never closer than [`FLUSH_RETRY_FLOOR`], and never
     /// longer than what is left of the stall window, so the session gives up on
     /// time even when `retry_gap` is huge.
+    ///
+    /// The window restarts on every beat of the progress clock: a sink that
+    /// keeps failing *after* persisting a prefix is still moving, exactly like a
+    /// slow sink on the push path, and cutting it off `stall_timeout` after its
+    /// first failure would abort a download the disk is draining. Only a flush
+    /// that moves nothing ends.
     ///
     /// Events describe attempts rather than state changes: every attempt
     /// reports `Flushing` before it starts and `FlushError` if it fails.
@@ -149,6 +155,10 @@ where
         self.watch_stop.cancel();
         let retry_gap = self.retry_gap.max(FLUSH_RETRY_FLOOR);
         let mut first_failure: Option<Instant> = None;
+        // Last observed beat. A leaf sink beats the clock from its listener on
+        // every partial write, so an unchanged stamp means this attempt moved
+        // nothing.
+        let mut seen_beat = self.clock.stamp();
         loop {
             if self.token.is_cancelled() {
                 return;
@@ -157,6 +167,11 @@ where
             let Err(err) = pusher.flush() else {
                 return;
             };
+            let beat = self.clock.stamp();
+            if beat != seen_beat {
+                seen_beat = beat;
+                first_failure = None;
+            }
             let since = *first_failure.get_or_insert_with(Instant::now);
             let _ = self.tx.send(Event::FlushError(err));
             let mut wait = retry_gap;
@@ -253,6 +268,133 @@ mod tests {
             "a partial write must beat the stall clock: idle {:?} >= {:?}",
             clock.idle(),
             stall_timeout,
+        );
+    }
+
+    /// Persists one chunk per `flush` attempt, beats the clock for it, and
+    /// reports an error until the last one.
+    struct SlowFlush {
+        clock: Arc<ProgressClock>,
+        remaining: Arc<AtomicUsize>,
+    }
+
+    impl Pusher for SlowFlush {
+        type Error = std::io::Error;
+
+        fn set_listener(&mut self, _: ProgressListener) {}
+
+        fn push(&mut self, _: &ProgressEntry, _: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            if self.remaining.load(Ordering::SeqCst) == 0 {
+                return Ok(());
+            }
+            // Slow enough that the whole flush outlives `stall_timeout`.
+            std::thread::sleep(Duration::from_millis(10));
+            self.remaining.fetch_sub(1, Ordering::SeqCst);
+            self.clock.beat();
+            Err(std::io::Error::other("partial flush"))
+        }
+    }
+
+    /// Fails every `flush` without persisting anything.
+    struct DeadFlush;
+
+    impl Pusher for DeadFlush {
+        type Error = std::io::Error;
+
+        fn set_listener(&mut self, _: ProgressListener) {}
+
+        fn push(&mut self, _: &ProgressEntry, _: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            Err(std::io::Error::other("dead flush"))
+        }
+    }
+
+    #[test]
+    fn a_flush_that_keeps_writing_restarts_the_stall_window() {
+        // Each attempt persists a little and beats the clock, so the give-up
+        // window must restart: the whole flush takes well over `stall_timeout`.
+        // A window measured from the first failure would cancel the session at
+        // ~`stall_timeout` with most of the buffer still unwritten.
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let stall_timeout = Duration::from_millis(50);
+        // Eight attempts of ~10 ms are ~90 ms: past the window, and the ninth
+        // attempt sees `remaining == 0` and succeeds.
+        let remaining = Arc::new(AtomicUsize::new(8));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            retry_gap: Duration::ZERO,
+            stall_timeout,
+        };
+        let started = Instant::now();
+        ctx.run(
+            SlowFlush {
+                clock: clock.clone(),
+                remaining: remaining.clone(),
+            },
+            || Received::Closed,
+        );
+
+        assert_eq!(
+            remaining.load(Ordering::SeqCst),
+            0,
+            "the flush must run to completion"
+        );
+        assert!(
+            !token.is_cancelled(),
+            "a flush that is still persisting bytes must not abort the session"
+        );
+        assert!(
+            started.elapsed() > stall_timeout,
+            "the test must outlive the stall window, took {:?}",
+            started.elapsed(),
+        );
+        assert!(
+            stop.is_cancelled(),
+            "the flush still stops the stall watchdog"
+        );
+    }
+
+    #[test]
+    fn a_flush_that_never_moves_still_gives_up_within_the_window() {
+        // The restart must not turn a dead sink into an endless retry: without
+        // a beat the window keeps running from the first failure.
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let stall_timeout = Duration::from_millis(50);
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            retry_gap: Duration::ZERO,
+            stall_timeout,
+        };
+        let started = Instant::now();
+        ctx.run(DeadFlush, || Received::Closed);
+
+        assert!(
+            token.is_cancelled(),
+            "a flush that moves nothing must abort the session"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the flush gave up after {:?}",
+            started.elapsed(),
         );
     }
 }

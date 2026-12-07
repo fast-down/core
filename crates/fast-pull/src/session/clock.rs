@@ -42,6 +42,15 @@ impl ProgressClock {
         let now = millis(self.start.elapsed());
         Duration::from_millis(now.saturating_sub(self.last_ms.load(Ordering::Relaxed)))
     }
+
+    /// The monotonic progress stamp, for a watcher that needs to know whether a
+    /// beat happened since it last looked.
+    ///
+    /// The value only grows, so comparing two stamps answers "did anything move"
+    /// without exposing the atomic or its ordering to another module.
+    pub fn stamp(&self) -> u64 {
+        self.last_ms.load(Ordering::Relaxed)
+    }
 }
 
 fn millis(elapsed: Duration) -> u64 {
