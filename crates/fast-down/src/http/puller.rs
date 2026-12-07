@@ -61,6 +61,43 @@ impl<Client: HttpClient> HttpPuller<Client> {
             file_id,
         }
     }
+
+    /// Produce the response this pull streams: the prefetched one when it can
+    /// serve the request, a freshly issued request otherwise.
+    ///
+    /// The prefetched whole-file response is reused whenever the requested range
+    /// begins at offset 0. That covers both a whole-file request (`range ==
+    /// None`) and a finite ranged slice (`Some(0..end)`): the prefetched body
+    /// starts at 0, so it already contains the requested prefix. A slice with
+    /// `start > 0` cannot be served from a response rooted at 0, so it issues
+    /// its own ranged request and drops the prefetched value (the engine already
+    /// decided this pull is the one allowed to consume it).
+    ///
+    /// The request is issued here, not inside the stream. The stream is lazy, so
+    /// a request issued within it would not start until the first poll —
+    /// `pull` would report success before a single byte was asked for, and a
+    /// caller timing `pull` out would never see the wait. Awaiting here makes
+    /// the request itself observable and cancellable.
+    async fn obtain_response(
+        &self,
+        range: Option<&ProgressEntry>,
+        prefetched: Option<GetResponse<Client>>,
+    ) -> PullResult<GetResponse<Client>, HttpError<Client>> {
+        let prefetched = if range.is_none_or(|r| r.start == 0) {
+            prefetched
+        } else {
+            None
+        };
+        match prefetched {
+            Some(resp) => Ok(resp),
+            None => self
+                .client
+                .get((*self.url).clone(), range.cloned())
+                .send()
+                .await
+                .map_err(|(e, retry)| (HttpError::Request(e), retry)),
+        }
+    }
 }
 
 impl<Client: HttpClient> Debug for HttpPuller<Client> {
@@ -75,256 +112,397 @@ impl<Client: HttpClient> Debug for HttpPuller<Client> {
     }
 }
 
+/// Refuse a response whose body carries a content coding other than identity.
+///
+/// `Accept-Encoding: identity` only negotiates: a server may code the body
+/// anyway, and `reqwest` decodes a coded body when its decompression features
+/// are enabled. Decoded bytes are not the resource's bytes at the offsets the
+/// caller is about to write, so the response is refused before any of it is
+/// streamed. A backend that decodes the body also removes the header, so it
+/// cannot be detected here; it must not decode.
+fn reject_encoding<Client: HttpClient>(
+    current: GetResponse<Client>,
+) -> PullResult<GetResponse<Client>, HttpError<Client>> {
+    let Some(encoding) = content_encoding(current.headers()) else {
+        return Ok(current);
+    };
+    Err((
+        HttpError::ContentEncoding {
+            encoding,
+            resp: current,
+        },
+        None,
+    ))
+}
+
+/// Verify the response's file identity against the expected one.
+///
+/// The check runs on every response — the reused prefetched one and every
+/// freshly requested one. A body that belongs to a different resource is
+/// reported as [`HttpError::MismatchedBody`] rather than streamed: its bytes
+/// would be written into a file that has changed underneath the download.
+///
+/// The identity the response reported is returned with it. A later refusal of
+/// the same response (a resource declared shorter than the requested range)
+/// reports that identity too, so the headers are read only here.
+fn verify_identity<Client: HttpClient>(
+    current: GetResponse<Client>,
+    expected: &FileId,
+) -> PullResult<(GetResponse<Client>, FileId), HttpError<Client>> {
+    let reported = FileId::new(
+        current.headers().get("etag").ok().as_deref(),
+        current.headers().get("last-modified").ok().as_deref(),
+    );
+    if !expected.matches(&reported) {
+        // Content changed underneath us. Surface it instead of streaming a body
+        // that belongs to a different resource.
+        return Err((HttpError::MismatchedBody(reported, current), None));
+    }
+    Ok((current, reported))
+}
+
+/// What a response's `Content-Range` header proves about its body.
+///
+/// The three cases stay distinct because they lead to different decisions: a
+/// missing header is acceptable for a request rooted at 0, while a present one
+/// that proves no offset must be refused — reading it as "absent" would let a
+/// body of unknown origin be written at offset 0.
+#[derive(Clone, Copy)]
+enum ParsedRange {
+    /// No header at all, or a blank value. A blank value is not a header
+    /// either: the prefetch normalizes the same header that way, and
+    /// disagreeing here would refuse, on every attempt, a response the prefetch
+    /// already accepted.
+    Absent,
+    /// A present, non-blank header that is not a byte range.
+    Unparsable,
+    /// A parsed header. It may still name no body offset: the unsatisfied form
+    /// `bytes */<size>` is valid but describes no body, and only a `416` may
+    /// answer with it.
+    Range(ContentRange),
+}
+
+impl ParsedRange {
+    /// The parsed value, when the header parsed at all.
+    const fn content_range(self) -> Option<ContentRange> {
+        match self {
+            Self::Range(range) => Some(range),
+            Self::Absent | Self::Unparsable => None,
+        }
+    }
+
+    /// Whether the response carried a non-blank header, parsed or not.
+    const fn is_present(self) -> bool {
+        !matches!(self, Self::Absent)
+    }
+}
+
+/// Read the response's `Content-Range` once and say what it proves.
+///
+/// A `Content-Range` is the only proof of where a body starts that reaches this
+/// layer. It is parsed once because the offset, the declared span and the
+/// complete length all come from the same value: re-reading it per check would
+/// cost a second parse and let a hypothetical disagreement between calls pick
+/// different answers for one response.
+///
+/// A present but unparseable value is not the same as a missing one: it cannot
+/// prove where the body starts, so it is refused rather than read as "no
+/// header", which would let a request rooted at 0 accept a body of unknown
+/// origin and write it at offset 0.
+fn parse_content_range(headers: &impl HttpHeaders) -> ParsedRange {
+    let raw = headers
+        .get("content-range")
+        .ok()
+        .filter(|raw| !raw.trim().is_empty());
+    raw.map_or(ParsedRange::Absent, |raw| {
+        ContentRange::parse(&raw).map_or(ParsedRange::Unparsable, ParsedRange::Range)
+    })
+}
+
 /// Refuse a response whose body does not start where the request asked.
 ///
 /// A `206` states its offset in `Content-Range`, so any other offset means the
 /// body belongs somewhere else and would be written at the wrong place. A `200`
 /// without the header is fine only for a request rooted at byte 0: the server
 /// ignored `Range` and sent the whole file, which starts there.
-fn reject_wrong_start<Client: HttpClient>(
+const fn reject_wrong_start<Client: HttpClient>(
     resp: GetResponse<Client>,
     requested_start: u64,
     answered_start: Option<u64>,
 ) -> Result<GetResponse<Client>, (HttpError<Client>, Option<Duration>)> {
-    if answered_start.is_some_and(|start| start != requested_start)
-        || (answered_start.is_none() && requested_start > 0)
-    {
-        return Err((
+    match answered_start {
+        // The server echoed the start we asked for: the body begins there.
+        Some(start) if start == requested_start => Ok(resp),
+        // No `Content-Range` start is only acceptable for a request from byte 0;
+        // a plain `200` carries none.
+        None if requested_start == 0 => Ok(resp),
+        // Anything else means the body does not start where we asked.
+        _ => Err((
             HttpError::RangeIgnored {
                 start: requested_start,
                 resp,
             },
             None,
+        )),
+    }
+}
+
+/// Pin the body's start to the requested offset and compute the span this
+/// attempt must cover, or report why the response cannot serve the range.
+///
+/// A `Content-Range` is the only proof of where a body starts that reaches this
+/// layer. When the response carries one, it must name the offset that was asked
+/// for — including 0, both for a whole-file pull and for a slice that starts
+/// there: a server answering `bytes 50-…` to a request rooted at 0 is sending a
+/// different span than the caller is about to write, and the engine would write
+/// it at the requested offset. A response without the header is still fine for
+/// a request rooted at 0: a `200` with the whole body legitimately starts
+/// there. A mid-file request without it is the case the check exists for — the
+/// server ignored `Range` and answered with the whole file. A header that
+/// parsed but names no offset (`bytes */<size>`) proves nothing either, so it
+/// is refused like an unparseable one.
+///
+/// A finite range also says how long the resource must be: `requested_end` is a
+/// half-open byte *position*, and `resource_len` is the resource's total length,
+/// so both are measured from the start of the file and are directly
+/// comparable: `resource_len == requested_end` is exactly enough (byte
+/// `requested_end` itself is not requested). A shorter resource has replaced the
+/// file, so this range can never be delivered: it is reported as the changed
+/// resource instead of letting the body stop short and surface as an endless
+/// short-body `Irrecoverable` downstream.
+///
+/// The remaining bounds all come from the response's own declarations; their
+/// meaning as a [`Span`] is documented there.
+fn accept_span<Client: HttpClient>(
+    current: GetResponse<Client>,
+    range: Option<&ProgressEntry>,
+    parsed: ParsedRange,
+    reported: FileId,
+) -> PullResult<(GetResponse<Client>, Span), HttpError<Client>> {
+    let content_range = parsed.content_range();
+    let requested_start = range.map_or(0, |r| r.start);
+    let answered_start = content_range.and_then(ContentRange::first_byte);
+    if parsed.is_present() && answered_start.is_none() {
+        return Err((
+            HttpError::RangeIgnored {
+                start: requested_start,
+                resp: current,
+            },
+            None,
         ));
     }
-    Ok(resp)
+    let current = reject_wrong_start(current, requested_start, answered_start)?;
+
+    // The absolute offsets this attempt must deliver. A finite range names its
+    // end directly. `u64::MAX` is the "to the end of the resource" sentinel
+    // callers pass when the size is unknown (`0..u64::MAX`), and a whole-file
+    // pull names no end at all — but a `206` reply to either still states the
+    // resource's size in its `Content-Range`, which is then the only expected
+    // end available. With neither, nothing says how long the body should be
+    // and the end cannot be checked.
+    let (start, requested_end) = range.map_or((0, None), |r| (r.start, Some(r.end)));
+    let requested_end = requested_end.filter(|end| *end != u64::MAX);
+    let resource_len = content_range.and_then(ContentRange::complete_length);
+    if let Some(end) = requested_end
+        && let Some(len) = resource_len
+        && len < end
+    {
+        return Err((HttpError::MismatchedBody(reported, current), None));
+    }
+
+    // What the response itself says its body covers: the span of its
+    // `Content-Range`, or its `Content-Length`. Both are measured from the
+    // body's first byte, which the checks above pinned to `start`, so both
+    // can be compared directly with the absolute request offsets. A `200`
+    // has no `Content-Range`, so its `Content-Length` is the only statement
+    // of its length; with neither, nothing says how long the body should be.
+    let declared_len = content_range
+        .and_then(ContentRange::span_len)
+        .or_else(|| declared_body_length(current.headers()));
+    let declared_end = declared_len.map(|len| start.saturating_add(len));
+
+    // Delivery cap. A finite range ends at its own end, or earlier at the
+    // end the response declared, whichever comes first — the puller must
+    // never hand a caller bytes past the range it asked for, and must not
+    // read them either. A whole-file pull (`range == None`, or the
+    // `u64::MAX` sentinel) names no end, so it has no cap. This is the
+    // delivery limit only; the body's own declaration is checked separately
+    // in `complete_stream`, so a response that outgrows it is still reported.
+    let limit = requested_end.map(|end| end.min(declared_end.unwrap_or(u64::MAX)));
+
+    // The absolute end this attempt must reach for a clean finish: the cap
+    // above, else the resource's declared size (`Content-Range` on a `206`),
+    // else the body's own declaration. Without any of them an early stop is
+    // a genuine EOF and a truncated body would pass as a completed download.
+    let expected_end = limit.or(resource_len).or(declared_end);
+
+    Ok((
+        current,
+        Span {
+            start,
+            expected_end,
+            declared_len,
+            limit,
+        },
+    ))
 }
 
 impl<Client: HttpClient> Puller for HttpPuller<Client> {
     type Error = HttpError<Client>;
     type Prefetched = GetResponse<Client>;
-    // The body is one state machine: request, head validation, then a stream whose
-    // every early exit has to report rather than look like a clean EOF.
-    #[allow(clippy::too_many_lines)]
+    /// Fetch the body for `range` and validate its head before streaming it.
+    ///
+    /// The head checks run in this order — content coding, file identity, then
+    /// the body's span — because more than one of them can refuse the same
+    /// response, and the first to fail is the error the caller sees. The
+    /// request's outcome is resolved here rather than in the returned stream,
+    /// so a caller timing `pull` observes (and can cancel) the wait.
     async fn pull(
         &mut self,
         range: Option<&ProgressEntry>,
         prefetched: Option<Self::Prefetched>,
     ) -> PullResult<impl PullStream<Self::Error>, Self::Error> {
-        // Reuse the prefetched whole-file response whenever the requested range
-        // begins at offset 0. That covers both a whole-file request (`range ==
-        // None`) and a finite ranged slice (`Some(0..end)`): the prefetched body
-        // starts at 0, so it already contains the requested prefix. A slice with
-        // `start > 0` cannot be served from a response rooted at 0, so it issues
-        // its own ranged request and drops the prefetched value (the engine
-        // already decided this pull is the one allowed to consume it).
-        let reused = if range.is_none_or(|r| r.start == 0) {
-            prefetched
-        } else {
-            None
-        };
+        let current = self.obtain_response(range, prefetched).await?;
+        let current = reject_encoding(current)?;
+        let (current, reported) = verify_identity(current, &self.file_id)?;
+        let parsed = parse_content_range(current.headers());
+        let (current, span) = accept_span(current, range, parsed, reported)?;
+        Ok(complete_stream(current, span))
+    }
+}
 
-        // Obtain the response here, not inside the stream. The stream is lazy, so a
-        // request issued within it would not start until the first poll — `pull`
-        // would report success before a single byte was asked for, and a caller
-        // timing `pull` out would never see the wait. Awaiting here makes the request
-        // itself observable and cancellable.
-        let current: GetResponse<Client> = match reused {
-            Some(resp) => resp,
-            None => self
-                .client
-                .get((*self.url).clone(), range.cloned())
-                .send()
-                .await
-                .map_err(|(e, retry)| (HttpError::Request(e), retry))?,
-        };
+/// The absolute offsets one attempt's body has to cover, and where it must stop.
+///
+/// Three bounds meet here, and they answer different questions:
+///
+/// * `expected_end` — "is this attempt complete?". A body that ends before it is
+///   a short read, reported as `Irrecoverable`, never as a clean EOF.
+/// * `limit` — "how far may bytes be delivered?". Only a finite range has one;
+///   reaching it ends the pull cleanly and the rest of the body is not read.
+/// * `declared_len` — "did the response outgrow its own announcement?". Checked
+///   before `limit` can cut the excess away, so a broken response is still
+///   reported instead of silently truncated.
+///
+/// In a finite range `expected_end == limit` (the cap is also what completes the
+/// pull); a whole-file pull has neither a cap nor, usually, an expected end.
+#[derive(Clone, Copy)]
+struct Span {
+    /// First byte of the body, in resource coordinates.
+    start: u64,
+    /// Absolute end that decides completion: the body must reach it to end
+    /// cleanly. `None` when nothing declares one, so a genuine EOF of the body
+    /// is the end.
+    expected_end: Option<u64>,
+    /// The length the response declared for its own body (`Content-Range` span,
+    /// else `Content-Length`), so a body that sends past it is refused.
+    declared_len: Option<u64>,
+    /// Absolute end this pull may deliver, from a finite range. `None` for a
+    /// whole-file pull, which has no cap.
+    limit: Option<u64>,
+}
 
-        // `Accept-Encoding: identity` only negotiates: a server may code the body
-        // anyway, and `reqwest` decodes a coded body when its decompression
-        // features are enabled. Decoded bytes are not the resource's bytes at the
-        // offsets the caller is about to write, so the response is refused before
-        // any of it is streamed.
-        if let Some(encoding) = content_encoding(current.headers()) {
-            return Err((
-                HttpError::ContentEncoding {
-                    encoding,
-                    resp: current,
-                },
-                None,
-            ));
-        }
-
-        // File identity is verified for every response — the reused one and every
-        // freshly requested one.
-        let new_file_id = FileId::new(
-            current.headers().get("etag").ok().as_deref(),
-            current.headers().get("last-modified").ok().as_deref(),
-        );
-        if !self.file_id.matches(&new_file_id) {
-            // Content changed underneath us. Surface it instead of streaming a body
-            // that belongs to a different resource.
-            return Err((HttpError::MismatchedBody(new_file_id, current), None));
-        }
-
-        // A `Content-Range` is the only proof of where a body starts that reaches
-        // this layer. When the response carries one, it must name the offset that
-        // was asked for — including 0, both for a whole-file pull and for a slice
-        // that starts there: a server answering `bytes 50-…` to a request rooted
-        // at 0 is sending a different span than the caller is about to write, and
-        // the engine would write it at the requested offset.
-        //
-        // A response without the header is still fine for a request rooted at 0:
-        // a `200` with the whole body legitimately starts there. A mid-file
-        // request without it is the case the check exists for — the server
-        // ignored `Range` and answered with the whole file.
-        // Parse the header once: the offset, the declared span and the complete
-        // length all come from the same value. Re-reading it per check would cost
-        // a second parse and let a hypothetical disagreement between calls pick
-        // different answers for one response.
-        //
-        // A present but unparseable value is not the same as a missing one: it
-        // cannot prove where the body starts, so it is refused. Reading it as
-        // "no header" would let a request rooted at 0 accept a body of unknown
-        // origin and write it at offset 0.
-        //
-        // A blank value is not a header at all: the prefetch normalizes the same
-        // header that way, and disagreeing here would refuse, on every attempt,
-        // a response the prefetch already accepted. The unsatisfied form
-        // `bytes */<size>` parses but names no body offset (only a `416` may
-        // answer with it), so it proves nothing about this body either.
-        let raw_content_range = current
-            .headers()
-            .get("content-range")
-            .ok()
-            .filter(|raw| !raw.trim().is_empty());
-        let content_range = raw_content_range.as_deref().and_then(ContentRange::parse);
-        let requested_start = range.map_or(0, |r| r.start);
-        let answered_start = content_range.and_then(ContentRange::first_byte);
-        if raw_content_range.is_some() && answered_start.is_none() {
-            return Err((
-                HttpError::RangeIgnored {
-                    start: requested_start,
-                    resp: current,
-                },
-                None,
-            ));
-        }
-        let mut current = reject_wrong_start(current, requested_start, answered_start)?;
-
-        // The absolute offsets this attempt must deliver. A finite range names its
-        // end directly. `u64::MAX` is the "to the end of the resource" sentinel
-        // callers pass when the size is unknown (`0..u64::MAX`), and a whole-file
-        // pull names no end at all — but a `206` reply to either still states the
-        // resource's size in its `Content-Range`, which is then the only expected
-        // end available. With neither, nothing says how long the body should be
-        // and the end cannot be checked.
-        let (start, requested_end) = range.map_or((0, None), |r| (r.start, Some(r.end)));
-        let requested_end = requested_end.filter(|end| *end != u64::MAX);
-        // A finite range also says how long the resource must be. `requested_end`
-        // is a half-open byte *position*, and `resource_len` is the resource's
-        // total length, so both are measured from the start of the file and are
-        // directly comparable: `resource_len == requested_end` is exactly enough
-        // (byte `requested_end` itself is not requested). A shorter resource has
-        // replaced the file, so this range can never be delivered: report the
-        // changed resource instead of letting the body stop short and surface as
-        // an endless short-body `Irrecoverable` downstream.
-        let resource_len = content_range.and_then(ContentRange::complete_length);
-        if let Some(end) = requested_end
-            && let Some(len) = resource_len
-            && len < end
-        {
-            return Err((HttpError::MismatchedBody(new_file_id, current), None));
-        }
-        // A `200` has no `Content-Range`, so its `Content-Length` is the only
-        // statement of the expected length; without it an early stop is a clean
-        // EOF and a truncated body passes as a completed download.
-        let declared_body_len = declared_body_length(current.headers());
-        let expected_end = requested_end
-            .or(resource_len)
-            .or_else(|| declared_body_len.map(|len| start.saturating_add(len)));
-
-        Ok(Box::pin(stream! {
-            // One response per call. Retrying is the engine's job: a chunk error ends
-            // this attempt, the engine rebuilds the puller (new client, next local
-            // source IP) and calls `pull` again with its own advanced cursor.
-            // Re-requesting here would pin the retry to the same client and could
-            // never rotate away from a path the server keeps cutting.
-            //
-            // Stream contract: `Ok(None)` (clean termination) is reached ONLY on a
-            // genuine EOF. `current.chunk()` returning `Ok(None)` is not proof of
-            // one: under chunked coding a body that stops early is a clean EOF, so
-            // the end is accepted only when the expected length is unknown or this
-            // attempt has already delivered all of it. A short body is reported as
-            // `Irrecoverable`, which makes the engine drop this stream and re-pull
-            // from the cursor it has already accepted. A failed read reports the
-            // failure and then keeps yielding `Irrecoverable`, so the engine can
-            // never mistake a failed pull for a finished one.
-            let declared_len = content_range.and_then(ContentRange::span_len);
-            let mut yielded: u64 = 0;
-            loop {
-                match current.chunk().await {
-                    Ok(Some(chunk)) => {
-                        let len = chunk.len() as u64;
-                        let delivered = yielded.saturating_add(len);
-                        if let Some(expected) = declared_len
-                            && delivered > expected
-                        {
-                            // The body is longer than the span it announced, so the
-                            // excess belongs to no offset the caller asked for. What
-                            // it did deliver inside the span is still exactly those
-                            // bytes, so hand that prefix over before reporting the
-                            // failure: dropping it too would spend the progress the
-                            // engine has no way to recover from this attempt.
-                            let keep = usize::try_from(expected.saturating_sub(yielded))
-                                .unwrap_or(chunk.len())
-                                .min(chunk.len());
-                            if keep > 0 {
-                                yield Ok(chunk.slice(..keep));
-                            }
-                            yield Err((
-                                HttpError::OverDelivery {
-                                    expected,
-                                    resp: current,
-                                },
-                                None,
-                            ));
-                            loop {
-                                yield Err((HttpError::Irrecoverable, None));
-                            }
-                        }
-                        yielded = delivered;
-                        yield Ok(chunk);
+/// Stream `current`'s body under the puller's EOF contract.
+///
+/// `Ok(None)` — a clean termination — is reached ONLY on a genuine EOF of the
+/// response body. `current.chunk()` returning `Ok(None)` is not proof of one:
+/// under chunked coding a body that stops early is a clean EOF, so the end is
+/// accepted only when the expected length is unknown or this attempt has already
+/// delivered all of it. Every other way the attempt can end (a short body, an
+/// over-delivering one, a failed read) is funnelled through the single tail
+/// below, which reports `Irrecoverable` forever: that makes the engine drop this
+/// stream and re-pull from the cursor it has already accepted, so a truncated
+/// body can never be mistaken for a completed download.
+///
+/// One response per call. Retrying is the engine's job: a chunk error ends this
+/// attempt, the engine rebuilds the puller (new client, next local source IP)
+/// and calls `pull` again with its own advanced cursor. Re-requesting here would
+/// pin the retry to the same client and could never rotate away from a path the
+/// server keeps cutting.
+fn complete_stream<Client: HttpClient>(
+    mut current: GetResponse<Client>,
+    span: Span,
+) -> impl PullStream<HttpError<Client>> {
+    Box::pin(stream! {
+        let mut yielded: u64 = 0;
+        loop {
+            match current.chunk().await {
+                Ok(Some(chunk)) => {
+                    let len = chunk.len() as u64;
+                    // The three bounds, as room left in this attempt:
+                    // `declared_room` is what the response announced minus what
+                    // has been delivered (unbounded when it announced nothing),
+                    // and `limit_room` is the same for the range's own cap. The
+                    // smallest of them decides how much of this chunk may be
+                    // handed over — the slice is computed in one place, whether
+                    // the body is being cut by its own declaration or by the
+                    // pull's end.
+                    let declared_room = span
+                        .declared_len
+                        .map_or(u64::MAX, |declared| declared.saturating_sub(yielded));
+                    let limit_room = span
+                        .limit
+                        .map_or(u64::MAX, |limit| limit.saturating_sub(span.start.saturating_add(yielded)));
+                    let keep = usize::try_from(len.min(declared_room).min(limit_room))
+                        .unwrap_or(chunk.len());
+                    if keep > 0 {
+                        yield Ok(chunk.slice(..keep));
+                        yielded = yielded.saturating_add(keep as u64);
                     }
-                    Ok(None) => {
-                        if let Some(end) = expected_end
-                            && start.saturating_add(yielded) < end
-                        {
-                            // A short body must never look like a clean end: report
-                            // the failure and keep reporting it, so a consumer that
-                            // polls again cannot read `None` as EOF.
-                            loop {
-                                yield Err((HttpError::Irrecoverable, None));
-                            }
-                        }
+                    // A body longer than its own declaration is a broken
+                    // response. The in-span prefix above is still exactly those
+                    // bytes, so it is delivered first: dropping it would make a
+                    // server that always over-delivers by a byte impossible to
+                    // advance past. `expected` is the declared length itself,
+                    // not what was left of it.
+                    if let Some(expected) = span.declared_len
+                        && len > declared_room
+                    {
+                        yield Err((
+                            HttpError::OverDelivery {
+                                expected,
+                                resp: current,
+                            },
+                            None,
+                        ));
+                        break;
+                    }
+                    // The range's own end: once it is reached the pull is
+                    // complete, and the rest of the body is neither delivered
+                    // nor read.
+                    if let Some(limit) = span.limit
+                        && span.start.saturating_add(yielded) >= limit
+                    {
                         return;
                     }
-                    Err(e) => {
-                        // Report the underlying read failure (carries `current` for
-                        // diagnostics). The response is spent, so there is nothing to
-                        // resume from: hand the range back to the engine, which
-                        // re-pulls from the bytes it has already accepted.
-                        yield Err((HttpError::Chunk(e, current), None));
-                        loop {
-                            // `Irrecoverable` is the engine's signal to drop this
-                            // stream and rebuild the puller. Any other error keeps it
-                            // polling — on a spent stream that never resolves again.
-                            yield Err((HttpError::Irrecoverable, None));
-                        }
+                }
+                Ok(None) => {
+                    if let Some(end) = span.expected_end
+                        && span.start.saturating_add(yielded) < end
+                    {
+                        // A short body must never look like a clean end: fall
+                        // through to the tail and keep reporting the failure.
+                        break;
                     }
+                    return;
+                }
+                Err(e) => {
+                    // Report the underlying read failure (carries `current` for
+                    // diagnostics). The response is spent, so there is nothing
+                    // to resume from: hand the range back to the engine, which
+                    // re-pulls from the bytes it has already accepted.
+                    yield Err((HttpError::Chunk(e, current), None));
+                    break;
                 }
             }
-        }))
-    }
+        }
+        // The one place an attempt that did not reach a genuine EOF ends. Every
+        // `break` above lands here; `Irrecoverable` is the engine's signal to
+        // drop this stream and rebuild the puller, and no `Ok(None)` follows, so
+        // a consumer that polls again can never read the truncation as EOF.
+        loop {
+            yield Err((HttpError::Irrecoverable, None));
+        }
+    })
 }
 
 #[cfg(test)]
@@ -721,10 +899,10 @@ mod tests {
     }
 
     /// A finite slice rooted at 0 is served from the prefetched whole-file
-    /// response, just like a whole-file pull: the response already starts at 0.
-    /// The puller hands the whole body over and the engine caps it to the task's
-    /// end; this pins the reuse (no second request), which is the part of that
-    /// cross-crate contract visible from here.
+    /// response, just like a whole-file pull: the response already starts at 0,
+    /// so its body contains the requested prefix. It is cut at the slice's end
+    /// while streaming; this pins the reuse (no second request), which is the
+    /// part of the reuse contract visible from here.
     #[tokio::test]
     async fn a_finite_zero_offset_range_reuses_the_prefetched_response() {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -757,8 +935,79 @@ mod tests {
             }
         }
         assert_eq!(
-            total, 100,
-            "the puller hands over the whole body; the engine caps it to the task end"
+            total, 10,
+            "a reused prefetched body must be cut at the requested end"
+        );
+    }
+
+    /// The prefetched body is the whole file, but the pull only asked for
+    /// `0..10`: the stream delivers those 10 bytes, ends cleanly, and stops
+    /// reading. Handing the rest of the file to the caller would break the
+    /// `Puller::pull` range contract and force every caller to trim it.
+    #[tokio::test]
+    async fn a_reused_prefetch_delivers_only_the_requested_slice() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut puller = HttpPuller::new(
+            Arc::new(Url::parse("http://localhost").unwrap()),
+            // Never used: the prefetched response serves this pull.
+            EndingClient::new(0, None),
+            FileId::new(None, None),
+        );
+        let range = 0..10;
+        let mut stream = Puller::pull(
+            &mut puller,
+            Some(&range),
+            Some(EndingResponse::new(100, None, None).counting_reads(reads.clone())),
+        )
+        .await
+        .expect("the prefetched response serves the slice");
+        let mut total = 0;
+        loop {
+            match stream.try_next().await {
+                Ok(Some(chunk)) => total += chunk.len(),
+                Ok(None) => break,
+                Err(e) => panic!("a slice cut at its end must end cleanly, got {e:?}"),
+            }
+        }
+        assert_eq!(total, 10, "only `start..end` may be delivered");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "the puller must stop at the requested end instead of reading the rest of the file"
+        );
+    }
+
+    /// The cap applies to every finite range, not only to a reused prefetch: a
+    /// ranged request whose body reaches past the requested end (but stays
+    /// within what the response declared) is cut at that end, ends cleanly, and
+    /// does not read the rest.
+    #[tokio::test]
+    async fn a_finite_range_is_cut_at_its_end() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut puller = HttpPuller::new(
+            Arc::new(Url::parse("http://localhost").unwrap()),
+            EndingClient::new(100, None)
+                .with_content_length("100")
+                .counting_reads(reads.clone()),
+            FileId::new(None, None),
+        );
+        let range = 0..10;
+        let mut stream = Puller::pull(&mut puller, Some(&range), None)
+            .await
+            .expect("the ranged request is answered");
+        let mut total = 0;
+        loop {
+            match stream.try_next().await {
+                Ok(Some(chunk)) => total += chunk.len(),
+                Ok(None) => break,
+                Err(e) => panic!("a longer body must be cut cleanly, got {e:?}"),
+            }
+        }
+        assert_eq!(total, 10, "only `start..end` may be delivered");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "the puller must stop at the requested end instead of reading the rest of the body"
         );
     }
 
@@ -949,6 +1198,9 @@ mod tests {
         body_len: usize,
         content_range: Option<&'static str>,
         content_length: Option<&'static str>,
+        /// Optional counter for the body reads, so a test can tell a pull that
+        /// stopped at its end from one that kept reading.
+        reads: Option<Arc<AtomicUsize>>,
     }
     impl EndingClient {
         fn new(body_len: usize, content_range: Option<&'static str>) -> Self {
@@ -956,6 +1208,7 @@ mod tests {
                 body_len,
                 content_range,
                 content_length: None,
+                reads: None,
             }
         }
 
@@ -963,6 +1216,12 @@ mod tests {
         /// whole body is framed rather than chunked.
         fn with_content_length(mut self, length: &'static str) -> Self {
             self.content_length = Some(length);
+            self
+        }
+
+        /// Count the body reads of the response this client produces.
+        fn counting_reads(mut self, reads: Arc<AtomicUsize>) -> Self {
+            self.reads = Some(reads);
             self
         }
     }
@@ -982,11 +1241,11 @@ mod tests {
             let body_len = self.0.body_len;
             let content_range = self.0.content_range;
             let content_length = self.0.content_length;
-            std::future::ready(Ok(EndingResponse::new(
-                body_len,
-                content_range,
-                content_length,
-            )))
+            let mut resp = EndingResponse::new(body_len, content_range, content_length);
+            if let Some(reads) = self.0.reads {
+                resp = resp.counting_reads(reads);
+            }
+            std::future::ready(Ok(resp))
         }
     }
     #[derive(Debug)]
@@ -994,6 +1253,9 @@ mod tests {
         url: Url,
         remaining: usize,
         headers: EndingHeaders,
+        /// Counts the body reads, so a test can tell a pull that stopped at its
+        /// end from one that kept reading the rest of the body.
+        reads: Option<Arc<AtomicUsize>>,
     }
     impl EndingResponse {
         fn new(
@@ -1008,7 +1270,14 @@ mod tests {
                     content_range,
                     content_length,
                 },
+                reads: None,
             }
+        }
+
+        /// Count how many times the body is read from this response.
+        fn counting_reads(mut self, reads: Arc<AtomicUsize>) -> Self {
+            self.reads = Some(reads);
+            self
         }
     }
     /// Only `content-range` and `content-length` are ever present; their values
@@ -1041,6 +1310,9 @@ mod tests {
         fn chunk(
             &mut self,
         ) -> impl Future<Output = Result<Option<Bytes>, Self::ChunkError>> + Send {
+            if let Some(reads) = &self.reads {
+                reads.fetch_add(1, Ordering::SeqCst);
+            }
             let next = match self.remaining {
                 0 => None,
                 remaining => {
@@ -1103,6 +1375,57 @@ mod tests {
             }
         }
         assert_eq!(total, 100);
+    }
+
+    /// Drain a stream that must never end cleanly: whatever it still delivers,
+    /// its first failure and every poll after it must be errors, and `Ok(None)`
+    /// must never appear.
+    async fn assert_never_a_clean_eof<C: HttpClient>(mut stream: impl PullStream<HttpError<C>>) {
+        loop {
+            match stream.try_next().await {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("an attempt that ended early must not produce a clean EOF"),
+                Err(_) => break,
+            }
+        }
+        for _ in 0..3 {
+            let polled = tokio::time::timeout(Duration::from_millis(50), stream.try_next()).await;
+            assert!(
+                matches!(polled, Ok(Err((HttpError::Irrecoverable, None)))),
+                "a dead stream must keep reporting Irrecoverable"
+            );
+        }
+    }
+
+    /// The three ways an attempt can end without a genuine EOF — a body shorter
+    /// than the requested range, a body longer than the span it announced, and a
+    /// failed read — all end in the same `Irrecoverable` tail. None of them may
+    /// ever look like a clean `Ok(None)`, which is what would report a truncated
+    /// download as a completed one.
+    #[tokio::test]
+    async fn every_early_end_is_irrecoverable_not_eof() {
+        let url = Arc::new(Url::parse("http://localhost").unwrap());
+        let range = 0..100;
+
+        // Stops after 50 of the 100 requested bytes.
+        let mut short = HttpPuller::new(
+            url.clone(),
+            EndingClient::new(50, None),
+            FileId::new(None, None),
+        );
+        assert_never_a_clean_eof(Puller::pull(&mut short, Some(&range), None).await.unwrap()).await;
+
+        // Keeps sending past the 50-byte span its `Content-Range` announced.
+        let mut over = HttpPuller::new(
+            url.clone(),
+            EndingClient::new(60, Some("bytes 0-49/200")),
+            FileId::new(None, None),
+        );
+        assert_never_a_clean_eof(Puller::pull(&mut over, Some(&range), None).await.unwrap()).await;
+
+        // The body read itself fails.
+        let mut broken = HttpPuller::new(url, ChunkErrClient, FileId::new(None, None));
+        assert_never_a_clean_eof(Puller::pull(&mut broken, None, None).await.unwrap()).await;
     }
 
     /// Without a range the expected length is unknown, so `Ok(None)` is the only
@@ -1419,6 +1742,63 @@ mod tests {
                 Err((HttpError::Irrecoverable, None))
             ),
             "an over-delivering body must keep reporting the failure, never EOF"
+        );
+    }
+
+    /// The delivery cap must not hide over-delivery: the two limits are
+    /// separate. A body that outgrows the span its own `Content-Range` declared
+    /// is still an error even when the request's end comes first, and the prefix
+    /// handed over before the error stops at the requested end, not at the
+    /// declared span's.
+    #[tokio::test]
+    async fn over_delivery_is_reported_even_when_the_request_ends_sooner() {
+        let url = Url::parse("http://localhost").unwrap();
+        let mut puller = HttpPuller::new(
+            Arc::new(url),
+            EndingClient::new(60, Some("bytes 0-49/200")),
+            FileId::new(None, None),
+        );
+        let range = 0..10;
+        let mut stream = Puller::pull(&mut puller, Some(&range), None).await.unwrap();
+        let prefix = stream
+            .try_next()
+            .await
+            .expect("the prefix is still the requested range")
+            .expect("the prefix must be delivered, not dropped");
+        assert_eq!(
+            prefix.len(),
+            10,
+            "even the over-delivery prefix may not pass the requested end"
+        );
+        assert!(
+            matches!(
+                stream.try_next().await,
+                Err((HttpError::OverDelivery { expected: 50, .. }, None))
+            ),
+            "a 60-byte body over-runs the 50-byte span it announced"
+        );
+    }
+
+    /// The end an attempt has to reach is the shorter of the requested end and
+    /// the end the response declared, so a body that stops earlier than both is
+    /// a short read — never a completed download.
+    #[tokio::test]
+    async fn a_body_shorter_than_the_declared_span_is_irrecoverable() {
+        let url = Url::parse("http://localhost").unwrap();
+        let mut puller = HttpPuller::new(
+            Arc::new(url),
+            EndingClient::new(40, Some("bytes 0-49/200")),
+            FileId::new(None, None),
+        );
+        let range = 0..100;
+        let mut stream = Puller::pull(&mut puller, Some(&range), None).await.unwrap();
+        assert_eq!(stream.try_next().await.unwrap().unwrap().len(), 40);
+        assert!(
+            matches!(
+                stream.try_next().await,
+                Err((HttpError::Irrecoverable, None))
+            ),
+            "40 bytes are short of both the request's 100 and the declared span's 50"
         );
     }
 
