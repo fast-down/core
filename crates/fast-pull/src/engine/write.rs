@@ -108,19 +108,16 @@ where
                         let written = len_before_push.saturating_sub(bytes.len());
                         data = bytes;
                         spin.start += written as u64;
-                        // An empty remainder means the sink took the whole
-                        // chunk: a decorator may be holding it for its next
-                        // flush, and the contract counts that as written.
-                        // Pushing nothing would only report a zero-width range
-                        // and call `push` with an empty buffer, which a sink is
-                        // not required to accept.
-                        //
-                        // Beat: the stall watchdog counts an accepted chunk or a
-                        // completed write as progress, not a successful push, so
-                        // this chunk moved the pipeline even though nothing was
-                        // written.
-                        if data.is_empty() {
+                        // `written > 0` covers both a persisted prefix and a sink
+                        // that accepted the whole chunk (an empty remainder makes
+                        // `written` the full length): either way bytes moved, so
+                        // the stall watchdog must see it. A sink that rejected
+                        // the chunk without persisting anything has `written == 0`
+                        // and must not beat.
+                        if written > 0 {
                             self.clock.beat();
+                        }
+                        if data.is_empty() {
                             break;
                         }
                     }
@@ -175,5 +172,87 @@ where
             }
             std::thread::park_timeout(wait);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::ProgressListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Persists one byte, hands the tail back, and cancels the session so the
+    /// driver returns immediately after that single partial write.
+    struct PartialThenCancel {
+        token: CancellationToken,
+        pushes: Arc<AtomicUsize>,
+    }
+
+    impl Pusher for PartialThenCancel {
+        type Error = std::io::Error;
+
+        fn set_listener(&mut self, _: ProgressListener) {}
+
+        fn push(&mut self, _: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            self.pushes.fetch_add(1, Ordering::SeqCst);
+            // One byte reached the sink before it failed: the prefix is real
+            // progress even though the chunk as a whole was rejected.
+            let rem = bytes.slice(1..);
+            self.token.cancel();
+            Err((std::io::Error::other("partial"), rem))
+        }
+    }
+
+    #[test]
+    fn a_partial_write_beats_the_stall_clock_within_the_timeout() {
+        // Regression: only a fully accepted chunk used to beat the clock, so a
+        // sink that kept persisting a prefix and then failing was judged
+        // stalled even though the `.part` file was still growing.
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+
+        let stall_timeout = Duration::from_millis(100);
+        // Let the session look idle for longer than the whole stall window, as
+        // a slow sink does between two chunks.
+        std::thread::sleep(stall_timeout + Duration::from_millis(100));
+
+        let pushes = Arc::new(AtomicUsize::new(0));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            retry_gap: Duration::ZERO,
+            stall_timeout,
+        };
+        let mut first = true;
+        ctx.run(
+            PartialThenCancel {
+                token: token.clone(),
+                pushes: pushes.clone(),
+            },
+            || {
+                if std::mem::take(&mut first) {
+                    Received::Item((0, 0..10, Bytes::from_static(b"0123456789")))
+                } else {
+                    Received::Closed
+                }
+            },
+        );
+
+        assert_eq!(pushes.load(Ordering::SeqCst), 1);
+        // The watchdog judges a session stalled once `clock.idle() >= timeout`;
+        // the partial write must have moved the clock well inside that window.
+        assert!(
+            clock.idle() < stall_timeout,
+            "a partial write must beat the stall clock: idle {:?} >= {:?}",
+            clock.idle(),
+            stall_timeout,
+        );
     }
 }
