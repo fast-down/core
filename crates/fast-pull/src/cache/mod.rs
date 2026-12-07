@@ -9,6 +9,12 @@
 //! reorders runs into sequential order. [`BufWriterPusher`](crate::BufWriterPusher)
 //! instead mimics `std::io::BufWriter` with a fixed-size contiguous buffer.
 //!
+//! A chunk that overlaps cached entries at other offsets (a re-pushed range)
+//! replaces the overlapped bytes: the entries are clipped or dropped before the
+//! insert, so the cache never holds two copies of the same offsets. Without
+//! that, the eviction order would decide which copy reaches the sink and a
+//! stale one could overwrite a newer one.
+//!
 //! # Dropping
 //!
 //! A decorator can hold up to `high_watermark` bytes plus one accepted chunk:

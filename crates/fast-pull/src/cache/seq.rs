@@ -4,7 +4,7 @@ use crate::{ProgressEntry, ProgressListener, Pusher};
 use bytes::Bytes;
 use std::collections::BTreeMap;
 
-use super::util::rebuffer_tail;
+use super::util::{insert_chunk, rebuffer_tail};
 
 /// Pusher wrapper that reorders out-of-order chunks into sequential order.
 ///
@@ -107,10 +107,7 @@ impl<P: Pusher> Pusher for CacheSeqPusher<P> {
             return Err((e, bytes));
         }
 
-        self.cache_size += bytes.len();
-        if let Some(old_bytes) = self.cache.insert(range.start, bytes) {
-            self.cache_size -= old_bytes.len();
-        }
+        insert_chunk(&mut self.cache, &mut self.cache_size, range.start, bytes);
 
         if self.cache_size >= self.high_watermark
             && let Err(e) = self.evict_until(self.low_watermark)
@@ -131,7 +128,9 @@ impl<P: Pusher> Pusher for CacheSeqPusher<P> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use crate::utils::testkit::{FailingSink, PartialSink, RecordingSink, TricklingSink, bb};
+    use crate::utils::testkit::{
+        FailingSink, PartialSink, RecordingSink, TricklingSink, bb, check_overlapping_repush,
+    };
     use std::sync::atomic::Ordering;
 
     #[test]
@@ -156,6 +155,13 @@ mod tests {
         assert_eq!(pushes.len(), 1);
         assert_eq!(&pushes[0].1[..], b"BBBBBBBBBB");
         drop(pushes);
+    }
+
+    #[test]
+    fn overlapping_repush_replaces_the_bytes_it_covers() {
+        // A re-pushed range must clip the cached entries it overlaps instead of
+        // sitting next to them, or the eviction order decides which copy wins.
+        check_overlapping_repush(CacheSeqPusher::new);
     }
 
     #[test]

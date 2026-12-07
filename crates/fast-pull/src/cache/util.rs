@@ -39,6 +39,70 @@ pub fn runs_longest_first(cache: &BTreeMap<u64, Bytes>) -> Vec<(u64, usize)> {
     runs
 }
 
+/// Insert `bytes` at `start`, clipping every cached entry it overlaps.
+///
+/// The cache is keyed by the chunk start, so a plain `insert` only replaces a
+/// chunk with the same start: a chunk that overlaps a cached one at a different
+/// offset would leave both in the map, and the eviction order would then decide
+/// which bytes reach the sink — possibly the stale ones. This helper keeps the
+/// map free of overlaps instead:
+///
+/// * an entry fully inside the new chunk is dropped;
+/// * an entry that starts before `start` is truncated there;
+/// * the part of an entry that reaches past the new chunk's end is re-inserted
+///   under that offset, as a [`Bytes::slice`] so no byte is copied;
+/// * an entry with the same start is replaced, keeping any tail past the new
+///   chunk's end.
+///
+/// `cache_size` stays equal to the sum of the cached lengths. A chunk with no
+/// bytes is a no-op.
+pub(super) fn insert_chunk(
+    cache: &mut BTreeMap<u64, Bytes>,
+    cache_size: &mut usize,
+    start: u64,
+    bytes: Bytes,
+) {
+    if bytes.is_empty() {
+        return;
+    }
+    let end = start + bytes.len() as u64;
+
+    // Entries never overlap and are keyed by their start, so everything that
+    // intersects `[start, end)` is a contiguous run ending at `end`. Walking
+    // backwards stops as soon as an entry ends before `start`: every earlier
+    // entry ends even earlier. Each intersecting entry contributes the pieces
+    // outside the new chunk; the rest is replaced.
+    let mut covered = Vec::new();
+    let mut keep = Vec::new();
+    for (&k, piece) in cache.range(..end).rev() {
+        let len = piece.len() as u64;
+        if k + len <= start {
+            break;
+        }
+        covered.push(k);
+        if k < start {
+            let keep_len = usize::try_from(start - k).unwrap_or(piece.len());
+            keep.push((k, piece.slice(..keep_len)));
+        }
+        if k + len > end {
+            let tail_at = usize::try_from(end - k).unwrap_or(piece.len());
+            keep.push((end, piece.slice(tail_at..)));
+        }
+    }
+
+    for k in covered {
+        if let Some(old) = cache.remove(&k) {
+            *cache_size -= old.len();
+        }
+    }
+    for (k, piece) in keep {
+        *cache_size += piece.len();
+        cache.insert(k, piece);
+    }
+    *cache_size += bytes.len();
+    cache.insert(start, bytes);
+}
+
 /// Re-buffer the tail an inner `push` refused, at the offset just past the
 /// bytes it did write. `total_len` is the length of the chunk that was pushed.
 pub fn rebuffer_tail(
@@ -61,6 +125,7 @@ pub fn rebuffer_tail(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::testkit::bb;
 
     #[test]
     fn equal_length_runs_are_ordered_by_start() {
@@ -84,5 +149,89 @@ mod tests {
         cache.insert(10, Bytes::from_static(b"bbbb"));
         cache.insert(100, Bytes::from_static(b"c"));
         assert_eq!(runs_longest_first(&cache), vec![(10, 4), (0, 2), (100, 1)]);
+    }
+
+    /// The cached lengths must add up to `cache_size` after every insert.
+    fn assert_accounted(cache: &BTreeMap<u64, Bytes>, cache_size: usize) {
+        let total: usize = cache.values().map(Bytes::len).sum();
+        assert_eq!(total, cache_size, "cache_size must equal the cached bytes");
+    }
+
+    #[test]
+    fn insert_chunk_clips_the_entry_it_lands_inside() {
+        // A re-pushed range must not leave the old bytes behind: the map would
+        // then hold two copies of the same offsets and the eviction order would
+        // decide which one reaches the sink.
+        let mut cache = BTreeMap::new();
+        let mut cache_size = 0;
+        insert_chunk(&mut cache, &mut cache_size, 0, bb(&"a".repeat(100)));
+        insert_chunk(&mut cache, &mut cache_size, 20, bb(&"b".repeat(40)));
+
+        assert_eq!(
+            cache.keys().copied().collect::<Vec<_>>(),
+            vec![0, 20, 60],
+            "the old chunk is split around the new one"
+        );
+        assert_eq!(cache[&0].len(), 20);
+        assert_eq!(cache[&20].len(), 40);
+        assert_eq!(cache[&60].len(), 40);
+        assert!(cache[&0].iter().all(|&b| b == b'a'));
+        assert!(cache[&20].iter().all(|&b| b == b'b'));
+        assert!(cache[&60].iter().all(|&b| b == b'a'));
+        assert_eq!(cache_size, 100);
+        assert_accounted(&cache, cache_size);
+    }
+
+    #[test]
+    fn insert_chunk_drops_every_entry_a_larger_chunk_covers() {
+        let mut cache = BTreeMap::new();
+        let mut cache_size = 0;
+        insert_chunk(&mut cache, &mut cache_size, 0, bb(&"a".repeat(100)));
+        insert_chunk(&mut cache, &mut cache_size, 20, bb(&"b".repeat(40)));
+        insert_chunk(&mut cache, &mut cache_size, 0, bb(&"c".repeat(200)));
+
+        assert_eq!(cache.len(), 1, "the new chunk covers every cached offset");
+        assert_eq!(cache[&0].len(), 200);
+        assert_eq!(cache_size, 200);
+        assert_accounted(&cache, cache_size);
+    }
+
+    #[test]
+    fn insert_chunk_keeps_the_tail_of_the_chunk_it_starts_in() {
+        // Same start, shorter chunk: the bytes past the new end stay cached
+        // instead of being dropped with the replaced entry.
+        let mut cache = BTreeMap::new();
+        let mut cache_size = 0;
+        insert_chunk(&mut cache, &mut cache_size, 0, bb(&"a".repeat(100)));
+        insert_chunk(&mut cache, &mut cache_size, 0, bb(&"b".repeat(40)));
+
+        assert_eq!(cache.keys().copied().collect::<Vec<_>>(), vec![0, 40]);
+        assert_eq!(cache[&0].len(), 40);
+        assert!(cache[&0].iter().all(|&b| b == b'b'));
+        assert!(cache[&40].iter().all(|&b| b == b'a'));
+        assert_eq!(cache_size, 100);
+        assert_accounted(&cache, cache_size);
+    }
+
+    #[test]
+    fn insert_chunk_is_a_noop_for_an_empty_chunk() {
+        let mut cache = BTreeMap::new();
+        let mut cache_size = 0;
+        insert_chunk(&mut cache, &mut cache_size, 10, Bytes::new());
+        assert!(cache.is_empty());
+        assert_eq!(cache_size, 0);
+    }
+
+    #[test]
+    fn insert_chunk_keeps_adjacent_entries_apart() {
+        // `end == start` of the next entry is not an overlap: the two chunks
+        // must stay separate entries.
+        let mut cache = BTreeMap::new();
+        let mut cache_size = 0;
+        insert_chunk(&mut cache, &mut cache_size, 0, bb("abcd"));
+        insert_chunk(&mut cache, &mut cache_size, 4, bb("efgh"));
+        assert_eq!(cache.keys().copied().collect::<Vec<_>>(), vec![0, 4]);
+        assert_eq!(cache_size, 8);
+        assert_accounted(&cache, cache_size);
     }
 }
