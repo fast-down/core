@@ -11,8 +11,10 @@
 //!
 //! # Dropping
 //!
-//! A decorator can hold up to `high_watermark` bytes that the caller was told
-//! were accepted. Dropping it discards them without an error, exactly as
+//! A decorator can hold up to `high_watermark` bytes plus one accepted chunk:
+//! a push below the watermark is buffered even if eviction then runs, and a
+//! chunk larger than the watermark is buffered whole. Dropping it discards the
+//! buffered bytes without an error, exactly as
 //! [`BufWriterPusher`](crate::BufWriterPusher) discards its buffer: the `Drop`
 //! impl of neither type flushes. A caller that manages the sink itself must call
 //! [`flush`](crate::Pusher::flush) before dropping it; the engines do that on

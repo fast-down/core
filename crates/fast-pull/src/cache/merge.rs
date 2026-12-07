@@ -15,14 +15,13 @@ use super::util::{rebuffer_tail, runs_longest_first};
 /// [`BytesMut`] before being pushed. This minimizes write calls to the inner pusher
 /// at the cost of an extra memory copy.
 ///
-/// A failed eviction is retried before the next chunk is accepted: that chunk is
-/// handed back to the caller instead of being buffered, so a sink that keeps
-/// failing cannot grow the cache to more than the high watermark plus the chunk
-/// being accepted (a single chunk larger than the watermark is buffered whole,
-/// so it is its own bound). The retry happens whatever the buffered size is,
-/// because an eviction that fails halfway leaves fewer bytes buffered than it
-/// started with (only the unwritten tail is put back), which would otherwise
-/// drop the cache below the watermark and let the next push through.
+/// While the buffered size is at or above the high watermark, a failed eviction
+/// is retried before the next chunk is accepted: that chunk is handed back to
+/// the caller instead of being buffered. A partial eviction can leave the
+/// buffered size below the watermark (only the unwritten tail is put back), so a
+/// push below it is accepted normally; the bound is therefore the high watermark
+/// plus one accepted chunk (a single chunk larger than the watermark is buffered
+/// whole, so it is its own bound).
 #[derive(Debug)]
 pub struct CacheMergePusher<P> {
     inner: P,
@@ -128,6 +127,11 @@ impl<P: Pusher> Pusher for CacheMergePusher<P> {
     }
 
     fn push(&mut self, range: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
+        debug_assert_eq!(
+            bytes.len() as u64,
+            range.end - range.start,
+            "push content length must equal the range length"
+        );
         if bytes.is_empty() {
             return Ok(());
         }

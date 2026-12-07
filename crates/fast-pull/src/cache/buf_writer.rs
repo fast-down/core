@@ -97,6 +97,11 @@ impl<P: Pusher> Pusher for BufWriterPusher<P> {
     }
 
     fn push(&mut self, range: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
+        debug_assert_eq!(
+            bytes.len() as u64,
+            range.end - range.start,
+            "push content length must equal the range length"
+        );
         if bytes.is_empty() {
             return Ok(());
         }
