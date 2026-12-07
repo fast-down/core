@@ -49,12 +49,26 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
     /// speed for as long as the caller does not drain it. The final flush retries
     /// are floored at a millisecond, so a zero gap cannot spin there.
     pub retry_gap: Duration,
-    /// Maximum time to wait for bytes before aborting and re-pulling a range.
+    /// Maximum time for one pull attempt to produce its stream, and for each
+    /// subsequent wait for the next chunk.
     ///
-    /// Covers both the request itself and each wait for the next chunk.
-    /// [`Duration::ZERO`] disables it: a request then waits indefinitely, so a
-    /// session that never delivers anything is ended only by
-    /// [`stall_timeout`](Self::stall_timeout) or cancellation.
+    /// The request timer starts when the request is issued and includes DNS
+    /// resolution, the TCP connect, the TLS handshake and waiting for the
+    /// response headers; it ends only once `pull` has returned a stream. It is
+    /// per attempt and does not cover the backoff before the retry.
+    ///
+    /// It is independent of the HTTP layer's `connect_timeout`. If it is shorter
+    /// than `connect_timeout`, a connection that is merely slow is cut by this
+    /// timeout first, and the worker then retries after
+    /// [`retry_gap`](Self::retry_gap) (immediately when that gap is zero). That
+    /// is a valid way to fail fast, but against a source whose handshake
+    /// legitimately takes longer than this value the retry can be cut at the
+    /// same point forever and the download never finishes.
+    ///
+    /// [`Duration::ZERO`] disables the guard: a request then waits indefinitely,
+    /// so a source that accepts the connection but never sends a response head
+    /// has no upper bound; only [`stall_timeout`](Self::stall_timeout) or
+    /// cancellation ends the session.
     pub pull_timeout: Duration,
     /// Capacity of the bounded pull→push queue; backpressure when full.
     ///
@@ -110,11 +124,14 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
 /// A panic in a worker or in the blocking push driver cancels the session
 /// instead of letting a truncated download look like a clean one: a dead worker
 /// would otherwise just stop advancing its cursor, and the push driver would
-/// flush and finish. The panicking worker's unclaimed interval is put back into
-/// the queue first as a best effort, so a survivor can pick it up if one is
-/// still running. Normal cancellation via `abort()` makes every worker leave its
-/// range and the push driver return without flushing, so buffered bytes are
-/// discarded and the file is left incomplete. Either ending is observed by
+/// flush and finish. The panicking worker does not hand its unclaimed interval
+/// on itself; `fast-steal`'s liveness sweep (`sweep_dead`, run at the top of
+/// `steal`/`add`/`set_threads`) reclaims it into `waiting`. Because the panic
+/// already cancelled the session, however, no survivor claims it: the reclaim
+/// keeps the queue consistent, not the download running. Normal cancellation
+/// via `abort()` makes every worker leave its range and the push driver return
+/// without flushing, so buffered bytes are discarded and the file is left
+/// incomplete. Either ending is observed by
 /// draining `event_chain`, because the senders are dropped when the last side
 /// exits.
 ///
@@ -357,7 +374,6 @@ where
         // a plain OS thread (a GUI thread, for example), where `tokio::spawn`
         // would panic *after* the queue already took the range out of `waiting`.
         self.rt.spawn(async move {
-            let _panic_guard = PanicGuard(panic_token);
             let mut mode = engine::Mode::Shared(engine::Shared {
                 puller,
                 prefetched,
@@ -374,6 +390,12 @@ where
                 max_speculative,
                 current: 0..0,
             });
+            // Declared after `mode` on purpose: locals drop in reverse, so the
+            // guard cancels before the mode drops its queue senders during an
+            // unwind. A plain `let _ = ...` would bind nothing and drop at once;
+            // this binding lives to the end of the task. On a normal exit it does
+            // nothing, because `Drop` only cancels while panicking.
+            let _panic_guard = PanicGuard(panic_token);
             mode.drive().await;
         });
         TokioHandle { id, token }
