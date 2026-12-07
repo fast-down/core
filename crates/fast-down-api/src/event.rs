@@ -242,7 +242,13 @@ pub enum Event {
     Flushing,
     /// Flushing / syncing the sink failed.
     FlushError(TaskError),
-    /// Worker `id` completed its assigned range and exited.
+    /// Worker `id` left its pull loop and exited.
+    ///
+    /// Not a completion marker. `Finished` says the worker ran out of work, not
+    /// that its range was completed: a cancel that races the end of that loop
+    /// does not suppress it, so a cancelled or aborted run can still report one,
+    /// while a worker stopped at a cancellation point reports nothing. Judge the
+    /// run by [`Event::Terminated`], or by the coverage in [`DownloadStats`].
     Finished(WorkerId),
 
     /// The run has ended. Sent exactly once, as the last event on the channel.
@@ -419,7 +425,9 @@ pub enum WorkerState {
     Pulling,
     /// Handing a pulled range to the writer.
     Pushing,
-    /// Completed its work and exited.
+    /// Exited its pull loop. Not a completion marker: a worker of a cancelled
+    /// or aborted session can report this too, so read the coverage in
+    /// [`DownloadStats`] (or the run's [`TerminationReason`]) for completeness.
     Finished,
     /// Its fetch exceeded the time budget; the range will be re-pulled.
     TimedOut,

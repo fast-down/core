@@ -31,48 +31,75 @@ pub enum Event<PullError, PushError> {
     PullTimeout(WorkerId),
     /// A worker pulled a range into memory (not yet written).
     PullProgress(WorkerId, ProgressEntry),
-    /// A worker is handing a pulled range to the sink.
+    /// A pulled range is being handed to the sink (carries the worker that
+    /// pulled it).
     ///
     /// Sent before every push attempt of that chunk, including retries, so one
     /// chunk can produce several of these with an advancing start.
+    ///
+    /// Emitted by the session's single write driver, **not** by the worker, so
+    /// the write side does not share the worker's event order: this can arrive
+    /// after that worker's next `Pulling`/`PullProgress` (it re-claims as soon as
+    /// the chunk is queued) and after its `Finished`. Do not use it as a
+    /// per-worker state; correlate write events by range instead.
     Pushing(WorkerId, ProgressEntry),
-    /// A worker failed to write a range to the sink.
+    /// A write attempt failed.
     ///
     /// The range is the one handed to the sink for this attempt (already shifted
     /// past the bytes an earlier attempt wrote). With a cache decorator the range
     /// that actually failed may lie elsewhere, and the reported one is not a
     /// statement about which bytes are bad.
+    ///
+    /// Emitted by the write driver, with the same ordering caveat as
+    /// [`Pushing`](Self::Pushing).
     PushError(WorkerId, ProgressEntry, PushError),
     /// A range was successfully written to the sink.
     ///
     /// A buffering decorator reports the range it flush-wrote, which may be
     /// merged with neighbouring ranges and later than the push that buffered the
-    /// bytes.
+    /// bytes. Such a report can therefore arrive *after*
+    /// [`Flushing`](Self::Flushing), which is not a terminal marker for the
+    /// write side. Emitted by the write driver, with the same ordering caveat as
+    /// [`Pushing`](Self::Pushing).
     PushProgress(ProgressEntry),
     /// The sink is being flushed.
     ///
-    /// Sent before every flush attempt, including retries.
+    /// Sent before every flush attempt, including retries, so a session whose
+    /// flush keeps failing reports one per attempt.
+    ///
+    /// Not a completion marker: a buffering decorator emits
+    /// [`PushProgress`](Self::PushProgress) for the ranges it writes *during*
+    /// this flush, after this event.
     Flushing,
     /// Flushing the sink failed.
     ///
     /// Sent for every failed attempt, so a flush that keeps failing reports one
     /// event per retry.
     FlushError(PushError),
-    /// A worker completed its assigned range and exited.
+    /// A worker left its pull loop and exited.
     ///
-    /// Sent only when a worker runs out of work. It describes the **pull side**:
-    /// every byte of the range has been handed to the write queue, but the sink
-    /// may still be writing them. `Pushing` / `PushProgress` for that worker's
-    /// last chunks can therefore arrive *after* this event, and a buffering
-    /// decorator reports their data on the final `Flush*`. It is not a
-    /// statement that the bytes reached the destination.
+    /// Sent when a worker runs out of work: the sequential engine's stream
+    /// ended, or a shared worker found nothing left to claim and steal. It
+    /// describes the **pull side**: every byte the worker took has been handed
+    /// to the write queue, but the sink may still be writing them. `Pushing` /
+    /// `PushProgress` for that worker's last chunks can therefore arrive *after*
+    /// this event, and a buffering decorator reports their data on the final
+    /// `Flush*`. It is not a statement that the bytes reached the destination.
     ///
-    /// A cancelled worker (an [`abort`](crate::DownloadResult::abort), a
+    /// Nor is it a statement that the **range** was completed. A cancellation
+    /// that lands between the last chunk and this exit — an
+    /// [`abort`](crate::DownloadResult::abort), a
     /// [`set_threads`](crate::DownloadResult::set_threads) shrink, a
-    /// stall-timeout cancellation) exits without one. A speculative twin that
-    /// drains the shared range reports it; a twin whose peer drained the range
-    /// first is cancelled and normally exits without one (it can still observe
-    /// the emptied range before the cancellation lands and report it too).
+    /// stall-timeout cancellation — no longer suppresses the event, so a
+    /// cancelled or aborted session can contain one. A worker stopped at a
+    /// cancellation point (a cancelled request, an abandoned attempt, a stalled
+    /// stream) normally exits without one. A speculative twin that drains the
+    /// shared range reports it; a twin whose peer drained the range first is
+    /// cancelled the same way (it can still observe the emptied range before
+    /// the cancellation lands and report it too).
+    ///
+    /// Judge completeness by draining the event chain first and then reading
+    /// [`is_aborted`](crate::DownloadResult::is_aborted) — never by this event.
     Finished(WorkerId),
     /// No progress was made for the session's stall timeout, so the session was
     /// cancelled. Carries the configured timeout.

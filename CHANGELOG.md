@@ -42,6 +42,10 @@ made before it was introduced.
   forever when `stall_timeout` is off.
 - **`fast-pull`**: eviction drains runs of equal length in offset order, so
   which run goes first no longer depends on the sort's tie-breaking.
+- **`fast-pull`**: `Event::Finished` now means "the worker exited", not "the
+  range is complete". A cancellation that races the end of a worker's pull loop
+  no longer suppresses it, so an aborted session can carry one; drain the events
+  and read `is_aborted()` to tell a complete download from an interrupted one.
 - **`fast-down`**: `PrefetchOptions::probe_timeout` bounds the range probe as a
   whole, retries included, instead of each attempt; attempts stop once it is
   spent.

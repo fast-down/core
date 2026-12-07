@@ -104,12 +104,24 @@ impl StatsTracker {
                 self.pull.record(range);
             }
             fast_down::Event::Pushing(id, _) => {
+                // Emitted by the write driver, not by the worker, so it can be a
+                // late event for a chunk the worker has already moved past (it
+                // re-claims right after queueing). The state is advisory: a
+                // `Pushing` may overwrite a newer `Pulling` until the worker's
+                // next event arrives. See `fast_pull::Event::Pushing`.
                 self.workers.entry(*id).or_default().state = WorkerState::Pushing;
             }
             fast_down::Event::PullTimeout(id) => {
                 self.workers.entry(*id).or_default().state = WorkerState::TimedOut;
             }
             fast_down::Event::Finished(id) => {
+                // The worker exited; this is **not** a completion marker. A
+                // cancel that races the end of a worker's pull loop still
+                // reports `Finished` (see `fast_pull::Event::Finished`), so a
+                // worker of an aborted session can end up in this state. It is
+                // a per-worker display hint only: whether the run completed
+                // comes from the reported coverage and the run's
+                // `TerminationReason`, never from this state.
                 self.workers.entry(*id).or_default().state = WorkerState::Finished;
             }
             // The write side's coverage belongs to the persisted record, which
@@ -272,6 +284,28 @@ mod tests {
         assert_eq!(s.workers[&1].state, WorkerState::Finished);
         assert_eq!(s.workers[&2].state, WorkerState::Pulling);
         assert_eq!(s.pull.downloaded, 250, "aggregate is the sum");
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn a_finished_worker_does_not_make_the_snapshot_complete() {
+        // `Finished` marks the worker's exit, not a completed range: a cancelled
+        // session can report it while the coverage stays partial. Only the
+        // written ranges move `push`, so a worker in `Finished` must not be
+        // read as "the file is done".
+        let mut t = tracker(1000);
+        t.observe(&TestEvent::PullProgress(0, 0..400));
+        t.observe(&TestEvent::Finished(0));
+        t.set_written(400);
+
+        let s = t.snapshot(Instant::now(), &[0u64..400]);
+        assert_eq!(s.workers[&0].state, WorkerState::Finished);
+        assert_eq!(s.push.downloaded, 400, "coverage is whatever was written");
+        assert!((s.push.percent - 40.0).abs() < f64::EPSILON);
+        assert!(
+            s.push.percent < 100.0,
+            "an exited worker is not completeness"
+        );
     }
 
     #[test]
