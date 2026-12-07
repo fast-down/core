@@ -187,11 +187,26 @@ pub struct Config {
     #[config(partial_attr(serde(default)))]
     pub retry_gap: Duration,
 
-    /// Pull timeout. Recommended: `5s`
+    /// Maximum time for one pull attempt to produce its stream, and for each
+    /// subsequent wait for the next chunk. Recommended: `5s`
     ///
-    /// If no bytes are received within `pull_timeout` after sending the request,
-    /// the connection is dropped and re-established. This helps TCP detect
-    /// congestion and can improve download speed.
+    /// The request timer starts when the request is issued and includes DNS
+    /// resolution, the TCP connect, the TLS handshake and waiting for the
+    /// response headers; it ends only once the pull has a stream. It is per
+    /// attempt and does not cover the backoff before a retry, which uses
+    /// [`Config::retry_gap`].
+    ///
+    /// This is independent of [`Config::connect_timeout`]. If `pull_timeout` is
+    /// shorter, a connection that is merely slow is cut by it first, and the
+    /// engine retries after `retry_gap` (immediately when that gap is zero):
+    /// faster failure, at the cost of never finishing against a source whose
+    /// handshake legitimately exceeds it. `ZERO` disables the guard, so a source
+    /// that accepts the connection but never sends a response head has no upper
+    /// bound; [`Config::stall_timeout`] or cancellation is then the only way out.
+    ///
+    /// Only the ranged (multi-threaded) path applies this. The single-stream
+    /// fallback has no per-request timeout and relies on
+    /// [`Config::stall_timeout`] alone.
     #[config(default = Duration::from_secs(5))]
     #[config(partial_attr(serde(with = "humantime_serde::option")))]
     #[config(partial_attr(serde(default)))]
