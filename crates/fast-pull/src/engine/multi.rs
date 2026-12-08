@@ -31,7 +31,16 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
     /// Every range must satisfy `start <= end`; an inverted range (`start >
     /// end`) panics while the session is being built (see [`download_multi`]).
     pub download_chunks: I,
-    /// Number of concurrent workers.
+    /// Target number of concurrent workers.
+    ///
+    /// Each worker is one `tokio` task, not an OS thread, and the pool grows to
+    /// this many workers only while there is work to hand them: ranges waiting
+    /// in the queue are taken first, then the fattest running range is split in
+    /// half, and a split is refused once a half would be smaller than
+    /// [`min_chunk_size`](Self::min_chunk_size). The value is clamped to at least
+    /// `1`. Neither this crate nor `fast-steal` imposes an upper bound, so a
+    /// large value with a small `min_chunk_size` really does spawn that many
+    /// tasks — callers taking it from untrusted input must bound it themselves.
     pub concurrent: usize,
     /// Delay before retrying a failed pull or push.
     ///
@@ -59,36 +68,66 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
     ///
     /// It is independent of the HTTP layer's `connect_timeout`. If it is shorter
     /// than `connect_timeout`, a connection that is merely slow is cut by this
-    /// timeout first, and the worker then retries after
-    /// [`retry_gap`](Self::retry_gap) (immediately when that gap is zero). That
-    /// is a valid way to fail fast, but against a source whose handshake
-    /// legitimately takes longer than this value the retry can be cut at the
-    /// same point forever and the download never finishes.
+    /// timeout first. A timeout is **not** followed by
+    /// [`retry_gap`](Self::retry_gap): the wait already consumed this budget, and
+    /// waiting again would only double the interval. The worker rebuilds the
+    /// puller and re-requests the range straight away (`retry_gap` paces request
+    /// failures and stream errors, not this stall). That is a valid way to fail
+    /// fast, but against a source whose handshake legitimately takes longer than
+    /// this value the retry can be cut at the same point forever and the download
+    /// never finishes.
     ///
     /// [`Duration::ZERO`] disables the guard: a request then waits indefinitely,
     /// so a source that accepts the connection but never sends a response head
     /// has no upper bound; only [`stall_timeout`](Self::stall_timeout) or
     /// cancellation ends the session.
     pub pull_timeout: Duration,
-    /// Capacity of the bounded pull→push queue; backpressure when full.
+    /// Capacity of the bounded pull→push queue, counted in **slots**, not bytes.
     ///
-    /// `0` is treated as `1`. The value is clamped to `1..=u32::MAX`, the
-    /// largest bound the underlying channel accepts, and the queue
-    /// **immediately preallocates that many slots**: a huge value is a huge
-    /// upfront allocation, not a hint.
+    /// A full queue applies backpressure: the workers wait instead of producing
+    /// another chunk. The bytes are not bounded by this value — each slot holds
+    /// one chunk handed over by the puller, and a chunk may pin the whole buffer
+    /// it was sliced from — so the in-flight memory is about
+    /// `push_queue_cap × chunk size` (8 KiB frames are tens of MiB, 0.5 MiB ones
+    /// can be GiB). The puller decides the chunk size; this crate does not cap
+    /// it.
+    ///
+    /// `0` is treated as `1`. The value is clamped to `1..=1048576` slots, and
+    /// the queue **immediately preallocates every slot** (tens of bytes each, so
+    /// the maximum is about 64 MiB): a huge value is an upfront allocation, not a
+    /// hint.
     pub push_queue_cap: usize,
     /// Give up once the session has made no progress for this long.
     ///
-    /// Progress is a pulled chunk or a completed write; errors and new attempts
-    /// are not progress by themselves. The window starts when the session starts,
-    /// so `stall_timeout` has to exceed the time to first byte (DNS, connect,
-    /// TLS), or the first request of every range is killed before it can deliver
-    /// anything. The same window bounds retrying a final flush from its first
-    /// failure. [`Duration::ZERO`] disables the guard.
+    /// Progress is a pulled chunk, a completed write, or the prefix a failed
+    /// write already persisted (a leaf sink also reports every partial write
+    /// through its progress listener); errors and new attempts are not progress
+    /// by themselves. The window starts when the session starts, so
+    /// `stall_timeout` has to exceed the time to first byte (DNS, connect, TLS),
+    /// or the first request of every range is killed before it can deliver
+    /// anything.
+    ///
+    /// Retrying a final flush is bounded by the same window, but measured from
+    /// the last progress rather than from the first failure: every beat restarts
+    /// it, so a flush whose sink reports the bytes it persists is never cut off;
+    /// only a flush that reports nothing is abandoned after `stall_timeout`.
+    ///
+    /// [`Duration::ZERO`] disables the guard.
     pub stall_timeout: Duration,
     /// Minimum size (bytes) of a range handed to a worker when stealing.
+    ///
+    /// Clamped to at least `1` (`0` means `1`). A range is only split while
+    /// `remain / 2 >= min_chunk_size`, so this bounds how many pieces a range can
+    /// be cut into — it is a lower bound on the work per request, not the size of
+    /// the chunks the puller returns. The live value (see
+    /// [`DownloadResult::set_min_chunk_size`](crate::DownloadResult::set_min_chunk_size))
+    /// also paces the splits a later pool growth performs.
     pub min_chunk_size: u64,
     /// Maximum number of workers allowed to speculatively share one range.
+    ///
+    /// A value of `0` or `1` disables speculative sharing: without it, a worker
+    /// that cannot split a range (its remainder is too small for
+    /// [`min_chunk_size`](Self::min_chunk_size)) finds nothing to steal there.
     pub max_speculative: usize,
 }
 
@@ -170,12 +209,10 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
         })
     });
     // The channel asserts `1 <= capacity <= u32::MAX` (and normalises 0 to 1),
-    // so clamp to that bound here instead of panicking inside `crossfire`. The
-    // queue preallocates the capacity immediately, so this is a real allocation
-    // bound rather than a throughput hint.
-    let push_queue_cap = options
-        .push_queue_cap
-        .clamp(1, usize::try_from(u32::MAX).unwrap_or(usize::MAX));
+    // but its upper bound is not a sensible option bound: every slot is
+    // preallocated here, and `u32::MAX` slots would be about 256 GiB. Clamp to
+    // the crate's own limit instead; see `MAX_PUSH_QUEUE_SLOTS`.
+    let push_queue_cap = engine::push_queue_slots(options.push_queue_cap);
     let (tx_push, rx_push) =
         mpsc::bounded_async_blocking::<(WorkerId, ProgressEntry, Bytes)>(push_queue_cap);
 
@@ -2251,5 +2288,99 @@ mod tests {
             "the session must already be aborted when the event channel closes"
         );
         assert!(result.is_aborted());
+    }
+
+    /// An [`Executor`] that keeps the armed task instead of spawning a worker, so
+    /// a test can shrink that task's range and then drive
+    /// [`crate::engine::run_stream`] against it directly.
+    struct RetainedTaskExecutor {
+        task: Mutex<Option<ArmedTask>>,
+        next_id: AtomicUsize,
+    }
+
+    impl Executor for RetainedTaskExecutor {
+        type Handle = TokioHandle;
+        fn execute(&self, task: ArmedTask, _: TaskQueue<Self::Handle>) -> Self::Handle {
+            *self.task.lock() = Some(task);
+            let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+            TokioHandle {
+                id,
+                token: CancellationToken::new(),
+            }
+        }
+    }
+
+    /// A body may keep arriving after a steal has split the rest of the range
+    /// away. Once the victim's cursor reaches the shared end, every further byte
+    /// is outside its range — the split owns it or a twin already delivered it —
+    /// so the attempt must end there instead of downloading the tail a second
+    /// time and only then reporting `Ok(None)`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_range_split_down_to_the_cursor_stops_reading_the_tail() {
+        use fast_steal::Claim;
+        use std::convert::Infallible;
+
+        let queue = TaskQueue::new(std::iter::once(0..100u64));
+        let executor = RetainedTaskExecutor {
+            task: Mutex::new(None),
+            next_id: AtomicUsize::new(0),
+        };
+        let _ = queue.set_threads(1, 1, Some(&executor));
+        let task = executor
+            .task
+            .lock()
+            .take()
+            .expect("the queue must hand the worker its task");
+
+        // The worker has delivered 0..40, then growth splits the rest at the
+        // midpoint: `40..70` stays here and `70..100` becomes another worker's
+        // range. A twin sharing this cursor then claims `40..70`, leaving the
+        // shared range empty while the victim's local cursor is still at 40.
+        assert_eq!(task.safe_add_start(0, 40), Claim::Span(0..40));
+        let _ = queue.set_threads(2, 1, Some(&executor));
+        assert_eq!(task.get(), 40..70);
+        assert_eq!(task.safe_add_start(40, 30), Claim::Last(40..70));
+        assert_eq!(task.get(), 70..70);
+
+        let (tx, _events) = mpmc::unbounded_async::<Event<Infallible, Infallible>>();
+        let (tx_push, _rx_push) =
+            mpsc::bounded_async_blocking::<(WorkerId, ProgressEntry, Bytes)>(8);
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let ctx = crate::engine::StreamCtx {
+            task: &task,
+            task_queue: &queue,
+            id: 0,
+            tx: &tx,
+            tx_push: &tx_push,
+            clock: &clock,
+            worker_token: &token,
+            pull_timeout: Duration::ZERO,
+            cfg_retry_gap: Duration::ZERO,
+        };
+
+        // What the victim's body still holds: chunks covering 40..100. Only the
+        // four needed to catch up with the emptied range may be read; the tail
+        // that belongs to the split must stay unread.
+        let read = Arc::new(AtomicUsize::new(0));
+        let counter = read.clone();
+        let stream =
+            stream::iter((0..6).map(|_| {
+                Ok::<_, (Infallible, Option<Duration>)>(Bytes::from_static(b"0123456789"))
+            }))
+            .inspect(move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            });
+
+        let exit = crate::engine::run_stream(stream, 40, &ctx).await;
+        assert!(
+            matches!(exit, crate::engine::StreamExit::Claim { rebuild: false }),
+            "a range emptied by a twin and a steal is a clean end, not a failed client"
+        );
+        assert_eq!(
+            read.load(Ordering::SeqCst),
+            4,
+            "the victim must stop at the emptied range instead of reading the stolen tail"
+        );
     }
 }

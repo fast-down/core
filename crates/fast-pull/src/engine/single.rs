@@ -38,20 +38,34 @@ pub struct DownloadOptions {
     /// speed for as long as the caller does not drain it. The final flush retries
     /// are floored at a millisecond, so a zero gap cannot spin there.
     pub retry_gap: Duration,
-    /// Capacity of the bounded pull→push queue; backpressure when full.
+    /// Capacity of the bounded pull→push queue, counted in **slots**, not bytes.
     ///
-    /// `0` is treated as `1`. The value is clamped to `1..=u32::MAX`, the
-    /// largest bound the underlying channel accepts, and the queue
-    /// **immediately preallocates that many slots**: a huge value is a huge
-    /// upfront allocation, not a hint.
+    /// A full queue applies backpressure: the pull task waits instead of
+    /// producing another chunk. The bytes are not bounded by this value — each
+    /// slot holds one chunk handed over by the puller, and a chunk may pin the
+    /// whole buffer it was sliced from — so the in-flight memory is about
+    /// `push_queue_cap × chunk size`. The puller decides the chunk size; this
+    /// crate does not cap it.
+    ///
+    /// `0` is treated as `1`. The value is clamped to `1..=1048576` slots, and
+    /// the queue **immediately preallocates every slot** (tens of bytes each, so
+    /// the maximum is about 64 MiB): a huge value is an upfront allocation, not a
+    /// hint.
     pub push_queue_cap: usize,
     /// Give up once the session has made no progress for this long.
     ///
-    /// Progress is a pulled chunk or a completed write; errors and new attempts
-    /// are not progress by themselves. The window starts when the session starts,
-    /// so `stall_timeout` has to exceed the time to first byte (DNS, connect,
-    /// TLS), or the first request is killed before it can deliver anything. The
-    /// same window bounds retrying a final flush from its first failure.
+    /// Progress is a pulled chunk, a completed write, or the prefix a failed
+    /// write already persisted (a leaf sink also reports every partial write
+    /// through its progress listener); errors and new attempts are not progress
+    /// by themselves. The window starts when the session starts, so
+    /// `stall_timeout` has to exceed the time to first byte (DNS, connect, TLS),
+    /// or the first request is killed before it can deliver anything.
+    ///
+    /// Retrying a final flush is bounded by the same window, but measured from
+    /// the last progress rather than from the first failure: every beat restarts
+    /// it, so a flush whose sink reports the bytes it persists is never cut off;
+    /// only a flush that reports nothing is abandoned after `stall_timeout`.
+    ///
     /// [`Duration::ZERO`] disables the guard.
     pub stall_timeout: Duration,
     /// How many consecutive restarts may fail to beat the furthest byte reached
@@ -146,12 +160,10 @@ pub fn download_single<R: Puller, W: Pusher>(
     });
 
     // The channel asserts `1 <= capacity <= u32::MAX` (and normalises 0 to 1),
-    // so clamp to that bound here instead of panicking inside `crossfire`. The
-    // queue preallocates the capacity immediately, so this is a real allocation
-    // bound rather than a throughput hint.
-    let push_queue_cap = options
-        .push_queue_cap
-        .clamp(1, usize::try_from(u32::MAX).unwrap_or(usize::MAX));
+    // but its upper bound is not a sensible option bound: every slot is
+    // preallocated here, and `u32::MAX` slots would be about 256 GiB. Clamp to
+    // the crate's own limit instead; see `MAX_PUSH_QUEUE_SLOTS`.
+    let push_queue_cap = engine::push_queue_slots(options.push_queue_cap);
     let (tx_push, rx_push) = spsc::bounded_async_blocking::<(ProgressEntry, Bytes)>(push_queue_cap);
     let push_thread = Arc::new(std::sync::OnceLock::new());
     let push_handle = tokio::task::spawn_blocking({

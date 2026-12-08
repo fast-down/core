@@ -34,6 +34,25 @@ use tokio_util::sync::CancellationToken;
 /// Worker id reported by the one pull task of a sequential session.
 const SEQUENTIAL_ID: usize = 0;
 
+/// Upper bound on the pull→push queue's slot count.
+///
+/// The queue allocates every slot when the session is built, not as chunks
+/// arrive, so accepting the underlying channel's own `u32::MAX` bound would
+/// reserve about 256 GiB for a single mistyped option (and abort the process
+/// when the allocation fails). `2^20` slots is already about 64 MiB of
+/// preallocated slots and far more in-flight chunks than any working session
+/// keeps; the bytes those slots pin are bounded separately by the chunk size
+/// (see each engine's `DownloadOptions::push_queue_cap`).
+pub const MAX_PUSH_QUEUE_SLOTS: usize = 1 << 20;
+
+/// Clamp a requested `push_queue_cap` to `1..=MAX_PUSH_QUEUE_SLOTS`.
+///
+/// Both engines use this so the documented bound and the actual channel bound
+/// cannot drift apart.
+pub fn push_queue_slots(requested: usize) -> usize {
+    requested.clamp(1, MAX_PUSH_QUEUE_SLOTS)
+}
+
 /// Consecutive restarts that failed to get further than the best attempt.
 ///
 /// An attempt is productive only when it reaches past the furthest byte any
@@ -608,6 +627,26 @@ where
                     Claim::Span(span) => (span, false),
                     Claim::Last(span) => (span, true),
                     Claim::Exhausted => {
+                        // Nothing is claimable. Two shapes reach this arm:
+                        //
+                        // * a speculative twin advanced the shared cursor past
+                        //   our local one (`start < end`); the bytes we just read
+                        //   are already accounted for, but a later chunk can still
+                        //   map to a span the twin has not taken, so keep reading;
+                        // * the range itself is empty (`start >= end`): a twin
+                        //   drained it to the end, or a steal split the remaining
+                        //   half away, and our catch-up cursor has reached what is
+                        //   left of `end`. `safe_add_start` only refuses a local
+                        //   start that runs *ahead* of the shared cursor, so here
+                        //   `start == range.start == end`, i.e. every byte the body
+                        //   still holds lies outside this range — the twin
+                        //   delivered it or the split owns it. Reading it would
+                        //   only download it a second time and delay the claim
+                        //   that finds fresh work, so end the attempt cleanly. The
+                        //   puller itself is not at fault, hence no rebuild.
+                        if start >= ctx.task.get().end {
+                            return StreamExit::Claim { rebuild: false };
+                        }
                         start += len;
                         continue;
                     }
@@ -675,5 +714,22 @@ where
                 // instead of requesting the range again.
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_PUSH_QUEUE_SLOTS, push_queue_slots};
+
+    #[test]
+    fn push_queue_slots_clamps_both_ends() {
+        // `0` is what a caller leaves behind when it means "no queue"; the
+        // channel itself normalises it to one slot, so the clamp must too.
+        assert_eq!(push_queue_slots(0), 1);
+        assert_eq!(push_queue_slots(1), 1);
+        assert_eq!(push_queue_slots(1024), 1024);
+        // The channel's own bound (`u32::MAX` slots) is about 256 GiB of
+        // preallocated slots; a typo must not reach it.
+        assert_eq!(push_queue_slots(usize::MAX), MAX_PUSH_QUEUE_SLOTS);
     }
 }
