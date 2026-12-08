@@ -106,7 +106,7 @@ pub async fn build_pipeline(
                 && info.fast_download
                 && config.write_method == WriteMethod::Mmap;
             let pusher = if use_mmap {
-                MmapFilePusher::new(&file, info.size, config.sync_all)
+                MmapFilePusher::new(file, info.size, config.sync_all)
                     .await
                     .map(BoxPusher::new)
             } else {

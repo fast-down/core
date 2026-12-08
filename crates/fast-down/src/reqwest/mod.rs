@@ -629,9 +629,8 @@ mod tests {
 
     /// Create an empty temp file of `size` bytes and map it for writing.
     ///
-    /// The returned pusher owns the mapping, so the `File` handle is dropped
-    /// here: both `mmap` and Windows file mappings keep the underlying object
-    /// alive independently of the descriptor used to create them.
+    /// The returned pusher owns the `File` too, so `flush` can `sync_all` the
+    /// very file it mapped.
     #[cfg(feature = "file")]
     async fn temp_mmap_target(
         tag: &str,
@@ -648,7 +647,7 @@ mod tests {
             .open(&path)
             .await
             .unwrap();
-        let pusher = fast_pull::MmapFilePusher::new(&file, size, false)
+        let pusher = fast_pull::MmapFilePusher::new(file, size, false)
             .await
             .unwrap();
         (pusher, path)

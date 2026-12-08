@@ -9,18 +9,25 @@ use memmap2::MmapMut;
 /// Delegates writes to the OS via `MmapMut`. The file size is fixed at
 /// construction time via `file.set_len(size)`, which also **truncates or
 /// extends** an existing file, so stale bytes past `size` do not survive.
-/// On [`flush`](Pusher::flush), if `sync_all` is true an `fsync` is performed;
-/// otherwise the flush is a no-op and writeback is left to the OS.
+/// On [`flush`](Pusher::flush) the mapping's dirty pages are pushed to the file
+/// and the file is `fsync`ed only when `sync_all` was requested at construction;
+/// otherwise writeback is left to the OS and no descriptor is kept.
 pub struct MmapFilePusher {
+    /// Must drop before `file`: the mapping releases its view of the file's
+    /// pages, and closing the descriptor first would be the wrong order on
+    /// Windows.
     mmap: MmapMut,
-    sync_all: bool,
+    /// The file the mapping belongs to, kept only when `sync_all` opted in to
+    /// a per-flush `fsync`. Without it the mapping still holds the pages, so no
+    /// descriptor is needed and none is retained.
+    file: Option<std::fs::File>,
     listener: Option<ProgressListener>,
 }
 
 impl std::fmt::Debug for MmapFilePusher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MmapFilePusher")
-            .field("sync_all", &self.sync_all)
+            .field("sync_all", &self.file.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -28,57 +35,34 @@ impl MmapFilePusher {
     /// # Errors
     /// 1. Returns an error if `fs::set_len` fails.
     /// 2. Returns an error if `MmapMut::map_mut` fails.
-    pub async fn new(file: &tokio::fs::File, size: u64, sync_all: bool) -> std::io::Result<Self> {
+    ///
+    /// Takes the file by value: the mapping and the later `sync_all` both need
+    /// it, and owning it here means a cancelled build future cannot close a
+    /// borrowed descriptor while the mapping task is still queued.
+    pub async fn new(file: tokio::fs::File, size: u64, sync_all: bool) -> std::io::Result<Self> {
         file.set_len(size).await?;
-        // Map from a descriptor the blocking closure owns: the caller's `file`
-        // can be dropped if the build future is cancelled while the mapping task
-        // is still queued, and a descriptor borrowed from it could then be
-        // closed (or reused for an unrelated file) before the mapping runs.
-        // Duplicating only the descriptor keeps that ownership transfer to one
-        // `dup`, instead of routing a whole `File` through the blocking pool
-        // twice (`try_clone().await` + `into_std().await`). The mapping keeps its
-        // own reference to the file object, so the handle is needed only until
-        // `map_mut` returns.
-        let std_file = dup_file(file)?;
-        let mmap = tokio::task::spawn_blocking(move || unsafe {
+        // Convert before the blocking hop: `spawn_blocking` cannot await, and
+        // `set_len` has already flushed any pending async write state.
+        let file = file.into_std().await;
+        // The file is moved into the blocking closure and comes back out with
+        // the mapping. The mapping keeps its own reference to the object, but
+        // holding the `File` here as well is what lets `flush` call `sync_all`
+        // on the very file that was mapped.
+        let (mmap, file) = tokio::task::spawn_blocking(move || {
             // SAFETY: the file is owned by this closure and stays open for the
             // call; the returned mapping holds its own reference to the object.
-            MmapMut::map_mut(&std_file)
+            let mmap = unsafe { MmapMut::map_mut(&file) }?;
+            Ok::<_, std::io::Error>((mmap, file))
         })
         .await
         .map_err(std::io::Error::other)??;
         Ok(Self {
             mmap,
-            sync_all,
+            // Keep the descriptor only when a per-flush `fsync` was asked for;
+            // the mapping alone keeps the pages reachable otherwise.
+            file: sync_all.then_some(file),
             listener: None,
         })
-    }
-}
-
-/// Duplicate `file`'s descriptor into an owned [`std::fs::File`].
-///
-/// `try_clone_to_owned` creates a *new* descriptor with a single owner, so
-/// dropping it can neither close the caller's handle nor race a descriptor
-/// number that was reused after the caller dropped theirs. The borrow keeps the
-/// source valid for the duration of the duplicate.
-fn dup_file(file: &tokio::fs::File) -> std::io::Result<std::fs::File> {
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsFd;
-        Ok(std::fs::File::from(file.as_fd().try_clone_to_owned()?))
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsHandle;
-        Ok(std::fs::File::from(file.as_handle().try_clone_to_owned()?))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = file;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "a memory-mapped pusher needs a Unix or Windows descriptor",
-        ))
     }
 }
 
@@ -119,20 +103,17 @@ impl Pusher for MmapFilePusher {
         }
         Ok(())
     }
-    /// Data is already in the shared mapping, visible to any other reader.
-    ///
-    /// Only `sync_all` forces the dirty pages out; otherwise this is a no-op so
-    /// the writeback is left to the OS instead of blocking the download on
-    /// `msync`/`FlushViewOfFile`. The mapping keeps the pages reachable until the
-    /// pusher is dropped, so they cannot be lost to a missing user-space buffer,
-    /// but without `sync_all` they are written back lazily: `Ok` here does not
-    /// survive a crash or power loss.
+    /// With `sync_all` the dirty pages are `msync`ed and the file `fsync`ed, so
+    /// the bytes survive a crash. Without it this is a no-op, as before:
+    /// writeback is left to the OS, the data is visible through the page cache
+    /// either way, and a rename does not need it on disk — so the common path
+    /// stays off a per-flush syscall and keeps no descriptor open.
     fn flush(&mut self) -> Result<(), Self::Error> {
-        if self.sync_all {
-            self.mmap.flush()
-        } else {
-            Ok(())
-        }
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
+        self.mmap.flush()?;
+        file.sync_all()
     }
 }
 
@@ -151,7 +132,7 @@ mod tests {
         let file_path = temp_file.path();
 
         // Initialize MmapFilePusher with a file size of 10 bytes
-        let mut pusher = MmapFilePusher::new(&temp_file.reopen().unwrap().into(), 10, false)
+        let mut pusher = MmapFilePusher::new(temp_file.reopen().unwrap().into(), 10, false)
             .await
             .unwrap();
 
@@ -175,7 +156,7 @@ mod tests {
         // The `Debug` impl and the `sync_all == true` branch of `flush`.
         let temp_file = NamedTempFile::new().unwrap();
         let file_path = temp_file.path().to_path_buf();
-        let mut pusher = MmapFilePusher::new(&temp_file.reopen().unwrap().into(), 10, true)
+        let mut pusher = MmapFilePusher::new(temp_file.reopen().unwrap().into(), 10, true)
             .await
             .unwrap();
         let _ = format!("{pusher:?}");
@@ -193,7 +174,7 @@ mod tests {
     async fn test_listener_invoked_on_push() {
         // `set_listener` stores the callback and `push` invokes it.
         let temp_file = NamedTempFile::new().unwrap();
-        let mut pusher = MmapFilePusher::new(&temp_file.reopen().unwrap().into(), 10, false)
+        let mut pusher = MmapFilePusher::new(temp_file.reopen().unwrap().into(), 10, false)
             .await
             .unwrap();
         let seen = Arc::new(Mutex::new(None::<ProgressEntry>));
@@ -208,7 +189,7 @@ mod tests {
     #[tokio::test]
     async fn test_mmap_pusher_rejects_a_range_outside_the_mapping() {
         let temp_file = NamedTempFile::new().unwrap();
-        let mut pusher = MmapFilePusher::new(&temp_file.reopen().unwrap().into(), 10, false)
+        let mut pusher = MmapFilePusher::new(temp_file.reopen().unwrap().into(), 10, false)
             .await
             .unwrap();
         let (err, unwritten) = pusher
@@ -227,7 +208,7 @@ mod tests {
         // pusher. `MmapMut::map_mut` on a zero-length file returns EINVAL on Unix,
         // so this probes whether `new(0)` is a latent break for 0-byte resources.
         let temp_file = NamedTempFile::new().unwrap();
-        let result = MmapFilePusher::new(&temp_file.reopen().unwrap().into(), 0, false).await;
+        let result = MmapFilePusher::new(temp_file.reopen().unwrap().into(), 0, false).await;
         assert!(
             result.is_ok(),
             "zero-length download should construct an mmap pusher, got: {result:?}"
