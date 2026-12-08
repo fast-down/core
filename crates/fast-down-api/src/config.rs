@@ -233,8 +233,9 @@ pub struct Config {
     /// The same window also bounds retrying a final flush, but it restarts on
     /// every beat of the progress clock (for a leaf sink, every byte its flush
     /// reports as written): a flush that keeps reporting a prefix is never cut
-    /// off, and one that reports nothing is abandoned after `stall_timeout`. That
-    /// case ends with
+    /// off, and one that reports nothing is abandoned after `stall_timeout`,
+    /// reporting [`Event::Stalled`](crate::Event::Stalled) like the watchdog.
+    /// That case ends with
     /// [`TerminationReason::Failed`](crate::TerminationReason::Failed) when
     /// every byte was already written, and with `Incomplete` otherwise (the
     /// unflushed tail is re-fetched on resume). The `.part`/`.fd` pair is left
@@ -314,6 +315,13 @@ pub struct Config {
     ///        it falls back to [`WriteMethod::Std`].
     ///     3. Dirty pages are handed to the OS to write back lazily; only
     ///        [`Config::sync_all`] forces them out at the end of the download.
+    ///     4. A full disk **cannot be reported through mmap**: the mapping is
+    ///        created before its blocks are allocated, so on Unix a write to an
+    ///        unbacked page raises `SIGBUS` (killing the process) and on Windows
+    ///        the failure surfaces later during writeback, without an error the
+    ///        pusher can return. Prefer [`WriteMethod::Std`] when the file size
+    ///        cannot be trusted, or when the volume may fill: its writes return
+    ///        `ENOSPC` as an ordinary error.
     /// - [`WriteMethod::Std`] has the best compatibility. Out-of-order chunks are
     ///   re-ordered into sequential order by the cache layer before being written.
     pub write_method: WriteMethod,

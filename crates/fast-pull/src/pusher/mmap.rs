@@ -12,6 +12,20 @@ use memmap2::MmapMut;
 /// On [`flush`](Pusher::flush) the mapping's dirty pages are pushed to the file
 /// and the file is `fsync`ed only when `sync_all` was requested at construction;
 /// otherwise writeback is left to the OS and no descriptor is kept.
+///
+/// # A full disk cannot be reported
+///
+/// `set_len` sets the file's length, not its allocated blocks. A later write to
+/// a page the filesystem cannot back because the volume is full fails inside
+/// the kernel, not in this pusher: on Unix the fault is a **`SIGBUS`** that
+/// kills the process, and on Windows the allocation failure only surfaces during
+/// deferred writeback. [`push`](Pusher::push) has no error path for either (its
+/// only error is a range outside the mapping), and without `sync_all` the
+/// [`flush`](Pusher::flush) is a no-op, so a run can finish believing it wrote
+/// bytes that were never stored. Treat the mapped `size` as trusted — reserve it
+/// first, or choose [`StdFilePusher`](crate::StdFilePusher), whose writes report
+/// `ENOSPC` as a normal error — whenever the size or the free space cannot be
+/// relied on.
 pub struct MmapFilePusher {
     /// Must drop before `file`: the mapping releases its view of the file's
     /// pages, and closing the descriptor first would be the wrong order on
