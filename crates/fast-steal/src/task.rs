@@ -329,10 +329,10 @@ impl Task {
     /// The split only proceeds when both halves are at least `min_chunk_size`,
     /// i.e. `remain / 2 >= min_chunk_size`. That test runs *inside* the
     /// compare-and-swap loop against the same atomic snapshot the commit
-    /// observes, so a concurrent cursor-sharer (`share_state`) advancing `start`
-    /// between the call and the commit cannot leak a half smaller than
-    /// `min_chunk_size`. When the range is too small to split under
-    /// `min_chunk_size`, returns `None` without modifying `self`.
+    /// observes, so a concurrent claimant advancing `start` between the call and
+    /// the commit cannot leak a half smaller than `min_chunk_size`. When the
+    /// range is too small to split under `min_chunk_size`, returns `None` without
+    /// modifying `self`.
     ///
     /// The threshold is `remain / 2 < min` rather than `remain < min * 2`: the
     /// latter doubles `min` and saturates for `min > u64::MAX / 2`, which made
@@ -410,21 +410,27 @@ impl Task {
             }
         }
     }
-    /// Returns `true` when both handles share the same progress cursor.
+    /// An opaque key for the progress cursor, comparable across handles.
     ///
-    /// This is the relation `Task` used to express through `PartialEq`. It is now
-    /// a named question because the other one — [`same_identity`](Task::same_identity)
-    /// — has the same shape but a different answer for a speculative twin.
-    /// Identity of the shared cursor, for set lookups by the queue.
-    ///
-    /// Two handles with the same key share progress; `same_cursor` compares the
-    /// same pointer, so the key is enough for a sweep to ask whether any live
-    /// registration still owns the range.
+    /// Two handles yield the same key exactly when
+    /// [`same_cursor`](Task::same_cursor) holds, which lets the queue ask "does
+    /// any live registration still own this cursor?" with one `BTreeSet` lookup
+    /// instead of comparing every pair. The number is a pointer value: it orders
+    /// keys and means nothing else, and it must not be stored past the cursors it
+    /// was taken from, because a freed address can be reused. A sweep only uses
+    /// keys while it holds the handles that own those cursors.
     #[must_use]
     pub(crate) fn cursor_key(&self) -> usize {
         Arc::as_ptr(&self.inner.state) as usize
     }
 
+    /// Returns `true` when both handles drive the same progress cursor.
+    ///
+    /// Every clone, and every [`ArmedTask::handle`], shares its owner's cursor; a
+    /// speculative twin shares a *peer's* cursor while keeping an identity of its
+    /// own (see [`same_identity`](Task::same_identity)). The question this answers
+    /// is "would one handle observe a claim made through the other", which is what
+    /// the queue's reclaim and speculative-sharing rules key off.
     #[must_use]
     pub(crate) fn same_cursor(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner.state, &other.inner.state)

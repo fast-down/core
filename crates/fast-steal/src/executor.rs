@@ -56,17 +56,20 @@ pub trait Executor {
     ///   `set_threads` claims the range, takes a
     ///   [`handle`](ArmedTask::handle) of the same identity and only then calls
     ///   this method; when it returns it checks that handle. Dropping `task`
-    ///   inside `execute` therefore puts the range back into the queue and stops
-    ///   the growth, instead of leaving it behind a registration no worker is
-    ///   left to sweep. That is exactly what a runtime which has already shut
-    ///   down does to `spawn` — the future is shut down without being polled —
-    ///   so this path needs no special case here. A worker that runs and exits
-    ///   before the check is unaffected: its cursor is empty, so there is
-    ///   nothing to reclaim and the slot stays free. Keeping the value alive
-    ///   instead only delays the reclaim for as long as it lives. Capture
-    ///   whatever the spawn needs up front (e.g. a runtime handle when the
-    ///   executor is constructed) so this method cannot fail, and never panic
-    ///   here.
+    ///   inside `execute` *without running it* therefore puts the range back into
+    ///   the queue and stops the growth, instead of leaving it behind a
+    ///   registration no worker is left to sweep. That is exactly what a runtime
+    ///   which has already shut down does to `spawn` — the future is shut down
+    ///   without being polled — so this path needs no special case here. A worker
+    ///   that *ran* and then exited before the check — drained its range, or
+    ///   claimed a prefix and then panicked — is not that case: the range it did
+    ///   not claim is reclaimed and growth goes on, because the runtime has just
+    ///   shown that it can run workers. The queue tells the two apart by the
+    ///   cursor: only one nobody claimed from still reports the handed range.
+    ///   Keeping the value alive instead only delays the reclaim for as long as it
+    ///   lives. Capture whatever the spawn needs up front (e.g. a runtime handle
+    ///   when the executor is constructed) so this method cannot fail, and never
+    ///   panic here.
     fn execute(&self, task: ArmedTask, task_queue: TaskQueue<Self::Handle>) -> Self::Handle;
 }
 
@@ -83,6 +86,14 @@ pub trait Handle {
     /// do not synchronously call back into the queue. Cancellation may be
     /// cooperative (a signal the worker observes at its next await point); the
     /// queue does not require the worker to have stopped when this returns.
+    ///
+    /// **Do not panic.** The queue calls this while holding its lock, with the
+    /// surplus registrations already drained out of the running set; their tasks
+    /// are still on the stack (in a local buffer and inside the `Drain` iterator)
+    /// and are only pushed back onto the waiting queue after the loop. An unwind
+    /// here drops every one of them, so the ranges those workers had not claimed
+    /// are lost for the rest of the session — the same hazard as a panic in
+    /// [`Executor::execute`], for the same reason.
     ///
     /// **Cancellation must not lose progress the worker already claimed but has
     /// not published yet.** A worker advances its cursor with

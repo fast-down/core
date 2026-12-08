@@ -14,14 +14,17 @@
 1. `no_std` support
 2. Ultra-fine-grained work stealing for maximum throughput
 3. Safe Rust — no `unsafe` code
-4. Core paths covered by tests for stability and reliability
+4. Core paths covered by tests, on both lock backends
 
 ## Features
 
 - `std` (default) — backs the queue's lock with `parking_lot::Mutex`.
 - `spin` — for `no_std`: build with `--no-default-features --features spin` to use
   `spin::Mutex`; the crate then needs `alloc` too, and `portable-atomic` is a
-  dependency either way (`spin` only swaps the queue's lock).
+  dependency either way (`spin` only swaps the queue's lock). The queue calls
+  `Executor::execute`, `Handle::abort` and `Handle::is_self` while holding that
+  lock, so with `spin` those must never block, and `spin::Mutex` is not
+  interrupt-safe: do not use the queue from an interrupt handler.
 
 Exactly one lock backend must be enabled; with both, `std` wins.
 
@@ -159,8 +162,10 @@ async fn main() {
             next_id: AtomicUsize::new(0),
         };
         let task_queue = TaskQueue::new(pre_data.iter().cloned());
-        // `threads` is a target, not a promise: it spawns at most this many and
-        // stops early once no range is left to hand out.
+        // `threads` is a target, not a promise: it *registers* at most this many
+        // workers and stops early once no range is left to hand out. `execute`
+        // itself may run more than `threads` times, because a worker that exits
+        // before it can be registered frees its slot again.
         task_queue.set_threads(8, 1, Some(&executor)).unwrap();
         // Shrinking aborts the surplus workers at their yield point; whatever
         // they had not claimed goes back to `waiting` for the survivors.
@@ -211,36 +216,45 @@ leave a span that no worker will ever claim again.
 - `StealOutcome::Refilled` — `*task` now holds fresh work and the worker is
   re-registered against it. "Fresh" is what the queue handed out, not a promise
   that work remains: a speculative twin can drain the shared cursor first.
-- `StealOutcome::NoWork` — the worker was registered but nothing was stealable.
-  It is deregistered as a side effect (it is leaving), and only a later
-  [`TaskQueue::set_threads`] registers it again.
+- `StealOutcome::NoWork` — the worker was registered but nothing was stealable:
+  `waiting` was empty and no registered cursor could be split or take another
+  sharer. It is deregistered as a side effect (it is leaving), and that is
+  permanent: no later call re-registers that worker. Only a later
+  [`TaskQueue::set_threads`] gets work moving again, and it does so by spawning a
+  **new** worker through `Executor::execute`.
 - `StealOutcome::Unregistered` — `id` matches no live registration, or `task` is
   not that worker's registered task. No work is handed out and the caller's
   state is unchanged (dead registrations are still swept first).
 
 Only `Refilled` means "more work". Treating `Unregistered` as a harmless
 "nothing to do" makes a broken `is_self` look like an empty queue and strands
-work; `NoWork` genuinely means the queue had nothing for this worker.
+work; `NoWork` genuinely means the queue had nothing for this worker at that
+moment, so a worker that gets it must exit.
 
 ### `set_threads`
 
 [`TaskQueue::set_threads`] takes a worker target (`threads`), a minimum split
 size, and an optional executor:
 
-- `threads` is a target and an upper bound **for that call**, not a promise.
-  Growth drains `waiting`, then splits the fattest running range, and stops as
-  soon as both run dry; it returns `Some(())` even when fewer workers were
-  spawned than requested. `0` is clamped to one, and there is no constant upper
-  bound (with `min_chunk_size == 1` the ceiling is one worker per remaining
+- `threads` is a target and an upper bound on how many workers **that call
+  registers**, not a promise. Growth drains `waiting`, then splits the fattest
+  running range, and stops as soon as both run dry; it returns `Some(())` even
+  when fewer workers were registered than requested. `Executor::execute` itself
+  may be called more than `threads` times, because a spawn that exits or is
+  dropped before it can be registered frees its slot again. `0` is clamped to
+  one, and there is no constant upper bound on the target (with
+  `min_chunk_size == 1` the ceiling is `threads` or one worker per remaining
   unit), so callers must bound untrusted values themselves.
 - A worker that exits through `StealOutcome::NoWork` is **not** replaced
-  automatically. The live pool can sit below the target until the next
-  `set_threads` call; the queue never spawns a worker on its own.
+  automatically, and it is never re-registered. The live pool can sit below the
+  target until the next `set_threads` call, which fills it with new workers; the
+  queue never spawns a worker on its own.
 - Shrinking aborts the surplus workers and returns their not-yet-claimed ranges
   to `waiting` for the survivors. `Handle::abort` must be cooperative — it may
   signal the worker but must not synchronously terminate a future that has
   already claimed a span, because that span is past the cursor and no sweep can
-  reclaim it.
+  reclaim it — and it must not panic: the drained ranges are still on the stack,
+  and an unwind loses them.
 - `Executor::execute` is called while the queue's lock is held, for both the
   `waiting` drain and every split, so it must not re-enter the queue.
 
