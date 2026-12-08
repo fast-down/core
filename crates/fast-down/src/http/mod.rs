@@ -263,6 +263,12 @@ pub enum HttpError<Client: HttpClient> {
     #[error("the HTTP request did not answer within {0:?}")]
     Timeout(Duration),
     /// Reading a response body chunk failed.
+    ///
+    /// The response is spent: the number of bytes lost to the failed read is
+    /// unknown, so the puller ends the attempt and reports
+    /// [`Irrecoverable`](Self::Irrecoverable) on any later poll. The engine
+    /// therefore classifies this as an unusable stream, drops it and retries the
+    /// range on a freshly built puller.
     #[error(
         "HTTP chunk read failed: {}\n  response: {}",
         _0,
@@ -421,7 +427,18 @@ impl<Client: HttpClient> std::fmt::Debug for HttpError<Client> {
 
 impl<C: HttpClient> PullerError for HttpError<C> {
     fn is_irrecoverable(&self) -> bool {
-        matches!(self, Self::Irrecoverable)
+        // `Chunk` and `OverDelivery` are reported after the response has been
+        // (or must be) abandoned: `complete_stream` only continues with the
+        // `Irrecoverable` tail, which would produce a second error and a second
+        // backoff for one bad body. Report them as an unusable stream up front
+        // so the engine drops this response, rebuilds the puller and re-pulls
+        // the range exactly once. Reading on would also be unsafe: the number of
+        // bytes lost to a failed read is unknown, and the engine continues at
+        // the last *delivered* byte.
+        matches!(
+            self,
+            Self::Irrecoverable | Self::Chunk(..) | Self::OverDelivery { .. }
+        )
     }
 }
 
@@ -742,7 +759,7 @@ mod tests {
     }
 
     #[test]
-    fn is_irrecoverable_only_for_variant() {
+    fn is_irrecoverable_classifies_spent_streams() {
         assert!(HttpError::<MockClient>::Irrecoverable.is_irrecoverable());
         assert!(!HttpError::<MockClient>::Request(MockErr).is_irrecoverable());
         assert!(
@@ -750,7 +767,11 @@ mod tests {
                 .is_irrecoverable(),
             "a timed-out attempt is retried like a reset"
         );
-        assert!(!HttpError::<MockClient>::Chunk(MockErr, MockResponse::new()).is_irrecoverable());
+        assert!(
+            HttpError::<MockClient>::Chunk(MockErr, MockResponse::new()).is_irrecoverable(),
+            "a failed chunk read leaves the response spent: polling the same stream \
+             would only report Irrecoverable next"
+        );
         assert!(
             !HttpError::<MockClient>::MismatchedBody(
                 FileId::new(Some("x"), None),
@@ -767,12 +788,13 @@ mod tests {
             "a range-ignoring server may answer correctly on the retry"
         );
         assert!(
-            !HttpError::<MockClient>::OverDelivery {
+            HttpError::<MockClient>::OverDelivery {
                 expected: 50,
                 resp: MockResponse::new()
             }
             .is_irrecoverable(),
-            "an over-delivering server may answer the retry with the right span"
+            "the over-delivering response is abandoned after its in-span prefix; \
+             the retry may answer with the right span"
         );
         assert!(
             !HttpError::<MockClient>::UnexpectedContentRange {
