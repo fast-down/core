@@ -51,7 +51,8 @@ pub trait Puller: Send + Sync + Clone + 'static {
     /// whole source (`range == None`) or one whose `range` starts at offset 0 can
     /// consume it; any other pull must drop it instead of returning a body rooted
     /// at the wrong offset. The engine owns the value until it hands it to one
-    /// pull and drops it when no pull can consume it. The returned
+    /// pull, and drops it as soon as no task can consume it (at the latest when
+    /// the session ends). The returned
     /// [`PullStream`] yields [`Bytes`] chunks; each error carries an optional
     /// retry delay that the engine honors via its retry backoff. Implementors
     /// must be `Clone` so workers can be spawned and work can be stolen/retried.

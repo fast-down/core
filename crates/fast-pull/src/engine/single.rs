@@ -64,7 +64,8 @@ pub struct DownloadOptions {
     /// Retrying a final flush is bounded by the same window, but measured from
     /// the last progress rather than from the first failure: every beat restarts
     /// it, so a flush whose sink reports the bytes it persists is never cut off;
-    /// only a flush that reports nothing is abandoned after `stall_timeout`.
+    /// only a flush that reports nothing is abandoned after `stall_timeout`,
+    /// reporting [`Event::Stalled`] exactly like the watchdog does.
     ///
     /// [`Duration::ZERO`] disables the guard.
     pub stall_timeout: Duration,

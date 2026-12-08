@@ -110,7 +110,8 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
     /// Retrying a final flush is bounded by the same window, but measured from
     /// the last progress rather than from the first failure: every beat restarts
     /// it, so a flush whose sink reports the bytes it persists is never cut off;
-    /// only a flush that reports nothing is abandoned after `stall_timeout`.
+    /// only a flush that reports nothing is abandoned after `stall_timeout`,
+    /// reporting [`Event::Stalled`] exactly like the watchdog does.
     ///
     /// [`Duration::ZERO`] disables the guard.
     pub stall_timeout: Duration,
@@ -134,9 +135,12 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
 /// Start a multi-threaded concurrent download with work-stealing.
 ///
 /// `prefetched` is a response opened ahead of time. Only a task whose range
-/// starts at byte 0 can consume it; every other task issues its own request,
-/// and an unused value is dropped with the session instead of pinning its body
-/// and connection.
+/// starts at byte 0 and covers at least one byte can consume it; every other
+/// task issues its own request. An unused value is released when the session's
+/// write driver exits — after every worker has dropped its sender on a normal
+/// run, or as soon as a cancelled session's driver returns — instead of pinning
+/// its body and connection until the caller drops the last
+/// [`DownloadResult`](crate::DownloadResult) handle.
 ///
 /// # Completion
 ///
@@ -219,6 +223,21 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
     let (tx_push, rx_push) =
         mpsc::bounded_async_blocking::<(WorkerId, ProgressEntry, Bytes)>(push_queue_cap);
 
+    // A prefetched response is rooted at byte 0, so only a task starting there
+    // with at least one byte to fetch can consume it. Scan the whole list rather
+    // than its first entry: ranges are routinely listed out of order, so a later
+    // `0..end` may be the one that can use the response. Collecting leaves the
+    // iterator untouched for the queue (inspecting must not consume a range);
+    // the list is one entry per range, so the extra memory is O(ranges), not
+    // O(bytes).
+    let tasks: Vec<ProgressEntry> = options.download_chunks.collect();
+    let prefetched = prefetched.filter(|_| {
+        tasks
+            .iter()
+            .any(|range| range.start == 0 && range.start < range.end)
+    });
+    let prefetched = Arc::new(Mutex::new(prefetched));
+
     let push_thread = Arc::new(OnceLock::new());
     let push_handle = tokio::task::spawn_blocking({
         let push_thread = push_thread.clone();
@@ -227,6 +246,7 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
         let tx = tx.clone();
         let clock = clock.clone();
         let flush_guard = flush_guard.clone();
+        let prefetched = prefetched.clone();
         move || {
             let _ = push_thread.set(std::thread::current());
             // The write driver's own panic guard. A panic here must abort the
@@ -254,6 +274,14 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
                 Err(RecvTimeoutError::Timeout) => Received::Timeout,
                 Err(RecvTimeoutError::Disconnected) => Received::Closed,
             });
+            // The driver only leaves after every worker dropped its `tx_push`
+            // sender (a normal end) or at the cancellation point of an aborted
+            // session. Either way no pull can consume the prefetched response
+            // any more, so release it here instead of keeping it alive inside
+            // the executor until the caller drops the last `DownloadResult`
+            // handle. An already-consumed value has left the slot, so the
+            // `take` is a no-op then.
+            drop(prefetched.lock().take());
         }
     });
 
@@ -288,28 +316,13 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
     });
 
     let min_chunk_size = Arc::new(AtomicU64::new(options.min_chunk_size.max(1)));
-    // A prefetched response is rooted at byte 0, so only a task starting there
-    // can consume it. Zero-width tasks carry no work (the queue drops them), so
-    // look past them: if the first real task starts later, release the response
-    // now instead of pinning its unread body and connection for the session.
-    let mut tasks = options.download_chunks.peekable();
-    let first_task_starts_at_zero = loop {
-        match tasks.peek() {
-            None => break false,
-            Some(range) if range.start == range.end => {
-                tasks.next();
-            }
-            Some(range) => break range.start == 0,
-        }
-    };
-    let prefetched = prefetched.filter(|_| first_task_starts_at_zero);
     let rt = tokio::runtime::Handle::current();
     let executor: TokioExecutor<R, W::Error> = TokioExecutor {
         token: token.clone(),
         tx: tx.downgrade(),
         tx_push: tx_push.downgrade(),
         puller,
-        prefetched: Arc::new(Mutex::new(prefetched)),
+        prefetched,
         id: AtomicUsize::new(0),
         retry_gap: options.retry_gap,
         pull_timeout: options.pull_timeout,
@@ -318,7 +331,7 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
         max_speculative: options.max_speculative,
         rt,
     };
-    let task_queue = TaskQueue::new(tasks);
+    let task_queue = TaskQueue::new(tasks.into_iter());
     let _ = task_queue.set_threads(options.concurrent, options.min_chunk_size, Some(&executor));
     spawn_stall_watch(
         &tx,
@@ -390,8 +403,8 @@ where
     token: CancellationToken,
     puller: R,
     /// The prefetched response, shared with every worker: only the task whose
-    /// range starts at byte 0 takes it, and an unused one is dropped with the
-    /// executor.
+    /// range starts at byte 0 takes it, and an unused one is released when the
+    /// session's write driver exits (see [`download_multi`]).
     prefetched: Arc<Mutex<Option<R::Prefetched>>>,
     retry_gap: Duration,
     pull_timeout: Duration,
@@ -2195,13 +2208,12 @@ mod tests {
         })
         .await
         .expect("the session must end");
-        // The executor owns an untouched prefetched value for as long as the
-        // result handle lives, so only its drop releases the last one.
+        // The driver releases an unconsumed value when the session ends, so
+        // read the flag before dropping the handle: the release no longer
+        // waits for the last `DownloadResult` clone.
+        let dropped = dropped.load(Ordering::SeqCst);
         drop(result);
-        (
-            received.load(Ordering::SeqCst),
-            dropped.load(Ordering::SeqCst),
-        )
+        (received.load(Ordering::SeqCst), dropped)
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2231,6 +2243,68 @@ mod tests {
         let (received, dropped) = run_prefetch_probe(&[100..200], 256, true).await;
         assert!(!received, "no 0-start task may receive the response");
         assert!(dropped, "the unused response must be dropped");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::single_range_in_vec_init)]
+    async fn an_out_of_order_task_list_keeps_the_prefetched_response() {
+        // The first task starts at 100, but the second one starts at 0 and can
+        // consume the response. Deciding from the first entry alone (the old
+        // behaviour) dropped the response before any worker could use it.
+        let (received, dropped) = run_prefetch_probe(&[100..200, 0..100], 200, false).await;
+        assert!(
+            received,
+            "the later 0-start task must receive the prefetched response"
+        );
+        assert!(dropped, "the consumed response must be dropped after use");
+    }
+
+    /// An unconsumed prefetch must be released when the session ends, not when
+    /// the caller drops the handle: the executor remains alive inside every
+    /// `DownloadResult` clone for as long as one exists.
+    #[tokio::test]
+    async fn an_unconsumed_prefetch_is_released_at_session_end() {
+        // A current-thread runtime on purpose: nothing polls a worker between
+        // building the session and the abort below, so the value stays in its
+        // slot and only the write driver's exit can release it.
+        let data = build_mock_data(256);
+        let received = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let puller = PrefetchProbe {
+            inner: MockPuller::new(&data),
+            received: received.clone(),
+        };
+        let result = download_multi(
+            puller,
+            Some(ProbePrefetch(dropped.clone())),
+            MemPusher::with_capacity(data.len()),
+            DownloadOptions {
+                concurrent: 1,
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 16,
+                download_chunks: std::iter::once(0..data.len() as u64),
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout: Duration::from_secs(60),
+                min_chunk_size: 1,
+                max_speculative: 1,
+            },
+        );
+        result.abort();
+        timeout(Duration::from_secs(5), async {
+            while result.event_chain().recv().await.is_ok() {}
+        })
+        .await
+        .expect("an aborted session must still end");
+        assert!(
+            !received.load(Ordering::SeqCst),
+            "the aborted session must not have pulled"
+        );
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the write driver must release an unconsumed prefetch at session end"
+        );
+        // Deliberately still alive: the release must not wait for this handle.
+        drop(result);
     }
 
     // A panic in the final flush must abort the session before the event channel

@@ -156,7 +156,9 @@ where
     /// keeps failing *after* persisting a prefix is still moving, exactly like a
     /// slow sink on the push path, and cutting it off `stall_timeout` after its
     /// first failure would abort a download the disk is draining. Only a flush
-    /// that moves nothing ends.
+    /// that moves nothing ends, and it reports [`Event::Stalled`] before
+    /// cancelling — the same signal the watchdog sends, so a consumer can tell an
+    /// engine timeout from a caller's `abort()`.
     ///
     /// Events describe attempts rather than state changes: every attempt
     /// reports `Flushing` before it starts and `FlushError` if it fails.
@@ -198,6 +200,12 @@ where
             if !self.stall_timeout.is_zero() {
                 let elapsed = since.elapsed();
                 if elapsed >= self.stall_timeout {
+                    // Same report the watchdog makes, and for the same reason:
+                    // the session was cancelled by its own stall window, not by
+                    // the caller. The watchdog is already stopped by now, so
+                    // without this the only signal would be a stream of
+                    // `FlushError`s followed by `is_aborted()`.
+                    let _ = self.tx.send(Event::Stalled(self.stall_timeout));
                     self.token.cancel();
                     return;
                 }
@@ -398,7 +406,7 @@ mod tests {
         let clock = Arc::new(ProgressClock::new());
         let token = CancellationToken::new();
         let stop = CancellationToken::new();
-        let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let stall_timeout = Duration::from_millis(50);
         let guard = FlushGuard::new();
         let ctx = Ctx {
@@ -421,6 +429,23 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "the flush gave up after {:?}",
             started.elapsed(),
+        );
+
+        // The give-up must be observable as a stall, not just as a cancelled
+        // token: a caller that distinguishes an engine timeout from its own
+        // `abort()` reads `Stalled`. The watchdog has already been stopped by
+        // the time the flush runs, so this event can only come from here.
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert!(
+            events.iter().any(|e| matches!(e, Event::FlushError(_))),
+            "the failed flush attempts must still be reported"
+        );
+        assert!(
+            matches!(events.last(), Some(Event::Stalled(t)) if *t == stall_timeout),
+            "the flush give-up must end with Stalled({stall_timeout:?}), got: {events:?}",
         );
     }
 
