@@ -11,7 +11,9 @@ use std::{sync::Arc, vec::Vec};
 /// Supports random-access writes via `copy_from_slice` for non-sequential ranges.
 /// A chunk whose length does not match its range is rejected with
 /// [`std::io::ErrorKind::InvalidInput`] instead of being written truncated or
-/// panicking.
+/// panicking. Growth uses `try_reserve`, so an offset the allocator cannot
+/// satisfy is reported as the same error instead of aborting the process; there
+/// is no fixed size cap beyond what the allocator accepts.
 #[derive(Default)]
 pub struct MemPusher {
     /// The shared buffer the pusher writes into.
@@ -104,9 +106,32 @@ impl Pusher for MemPusher {
         }
         let mut guard = self.receive.lock();
         if start == guard.len() {
+            // Fallible growth: an offset the allocator cannot satisfy must not
+            // abort the process, and there is no fixed cap here.
+            if let Err(err) = guard.try_reserve(content.len()) {
+                return Err((
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("cannot grow the buffer by {} bytes: {err}", content.len()),
+                    ),
+                    content,
+                ));
+            }
             guard.extend_from_slice(&content);
         } else {
             if guard.len() < end {
+                // A real allocation failure must surface as an error; `resize`
+                // would abort the process instead.
+                let additional = end - guard.len();
+                if let Err(err) = guard.try_reserve(additional) {
+                    return Err((
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("cannot grow the buffer to {end} bytes: {err}"),
+                        ),
+                        content,
+                    ));
+                }
                 guard.resize(end, 0);
             }
             guard[start..end].copy_from_slice(&content);

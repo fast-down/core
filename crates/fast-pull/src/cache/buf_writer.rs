@@ -35,7 +35,6 @@ use bytes::{Bytes, BytesMut};
 /// most `capacity` bytes) is discarded without an error, which matches the engine's
 /// abort semantics (an aborted session is supposed to drop its unflushed buffer).
 /// Any other caller must call [`flush`](Pusher::flush) itself.
-#[derive(Debug)]
 pub struct BufWriterPusher<P> {
     inner: P,
     buf: BytesMut,
@@ -43,6 +42,19 @@ pub struct BufWriterPusher<P> {
     /// Start offset of the currently buffered contiguous run. The next-write
     /// position is always `run_start + buf.len()` while a run is buffered.
     run_start: u64,
+}
+
+impl<P: Pusher> std::fmt::Debug for BufWriterPusher<P> {
+    /// Deliberately does not print the buffered bytes: the buffer can hold the
+    /// whole download window (tens of MiB with the default configuration), and
+    /// `Bytes`/`BytesMut`'s own `Debug` would dump it into every log line.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BufWriterPusher")
+            .field("capacity", &self.capacity)
+            .field("buffered", &self.buf.len())
+            .field("run_start", &self.run_start)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<P: Pusher> BufWriterPusher<P> {
@@ -72,10 +84,11 @@ impl<P: Pusher> BufWriterPusher<P> {
         let start = self.run_start;
         let len = self.buf.len();
         // `BytesMut::split()` yields the filled prefix as a `Bytes` (O(1)) and
-        // advances `self.buf` past it, so `self.buf` is left empty while keeping
-        // whatever capacity the run did not fill (none when it filled the buffer
-        // exactly). The next run reuses that tail capacity instead of
-        // reallocating, and no copy is involved either way.
+        // advances `self.buf` past it, so `self.buf` is left empty with
+        // `capacity - len` bytes of tail capacity. Only a run that stopped
+        // short of `capacity` leaves anything for the next run to reuse; a run
+        // that filled the buffer exactly leaves no capacity, and the next run's
+        // first `extend_from_slice` must allocate a fresh buffer.
         let chunk: Bytes = self.buf.split().freeze();
         match self.inner.push(&(start..start + len as u64), chunk) {
             Ok(()) => Ok(()),
@@ -455,5 +468,24 @@ mod tests {
         let l = log.lock().unwrap();
         assert_eq!(l.len(), 1);
         assert_eq!(l[0], (0, 4, b"abcd".to_vec()));
+    }
+
+    #[test]
+    fn debug_reports_capacity_and_position_but_not_the_payload() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut bp = BufWriterPusher::new(RecordingPusher { log }, 1024);
+        bp.push(&(0..13), Bytes::from_static(b"secretpayload"))
+            .unwrap();
+        let text = format!("{bp:?}");
+        assert!(text.contains("capacity"), "missing capacity: {text}");
+        assert!(text.contains("13"), "missing buffered length: {text}");
+        assert!(
+            !text.contains("secretpayload"),
+            "Debug must not print the buffered payload: {text}"
+        );
+        assert!(
+            !text.contains("115, 101, 99"),
+            "Debug must not print a byte list either: {text}"
+        );
     }
 }
