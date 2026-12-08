@@ -24,7 +24,8 @@ use super::util::{insert_chunk, rebuffer_tail};
 /// buffered size below the watermark (only the unwritten tail is put back), so a
 /// push below it is accepted normally; the bound is therefore the high watermark
 /// plus one accepted chunk (a single chunk larger than the watermark is buffered
-/// whole, so it is its own bound).
+/// whole, so it is its own bound). When `low_watermark` exceeds `high_watermark`
+/// the effective bound is the low watermark plus one chunk instead.
 #[derive(Debug)]
 pub struct CacheSeqPusher<P> {
     inner: P,
@@ -40,11 +41,11 @@ impl<P: Pusher> CacheSeqPusher<P> {
     /// Eviction to the inner pusher triggers once the buffered size reaches
     /// `high_watermark`, and stops once it falls back to `low_watermark`.
     ///
-    /// `low_watermark` is normally below `high_watermark`. A `low_watermark`
-    /// above it does not make `high_watermark` irrelevant: eviction is still
-    /// *triggered* at `high_watermark`, and once a pass starts it keeps draining
-    /// the run that continues the chunk it just wrote (see the struct docs), so
-    /// the larger watermarks only leave the non-contiguous remainder behind.
+    /// `low_watermark` must not exceed `high_watermark`. A larger one makes
+    /// `high_watermark` irrelevant: `evict_until` returns while the buffered size
+    /// is at or below `low_watermark`, so a pass started at the high watermark
+    /// stops before writing anything and the buffer keeps growing until it passes
+    /// the low watermark, which then acts as the sole watermark.
     pub const fn new(inner: P, high_watermark: usize, low_watermark: usize) -> Self {
         Self {
             inner,

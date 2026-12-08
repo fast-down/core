@@ -24,7 +24,18 @@ pub type PullResult<T, E> = Result<T, (E, Option<Duration>)>;
 /// Abstraction over a data source that can be pulled (downloaded) in chunks.
 ///
 /// Implementors produce a [`PullStream`] of bytes, optionally restricted to a
-/// specific byte range. Cloning is required for retry and work-stealing scenarios.
+/// specific byte range.
+///
+/// Cloning is how the engine rebuilds after a failed or stalled attempt, and how
+/// workers are spawned and work is stolen, so a clone must be cheap, safe to use
+/// concurrently, and **independently usable**: for a network source, a fresh
+/// client and, where applicable, the next local source address — not a handle
+/// that shares the failed attempt's state. Rebuilding through `clone` is the
+/// engine's only way to leave a rejected or wedged client behind, so an
+/// implementation that always aliases one will retry the same broken path
+/// forever. (`Clone` cannot report a failure; an implementation whose rebuild can
+/// fail must fall back to something usable, accepting exactly that retry
+/// behaviour.)
 pub trait Puller: Send + Sync + Clone + 'static {
     /// Error produced while pulling.
     type Error: PullerError;
@@ -36,11 +47,11 @@ pub trait Puller: Send + Sync + Clone + 'static {
     ///
     /// Passing `None` for `range` requests the entire source. `prefetched` is
     /// the value the engine received for this pull, if any: a response that was
-    /// opened ahead of time and can replace the request. Only a pull whose
-    /// `range` starts at offset 0 can consume it; any other pull must drop it
-    /// instead of returning a body rooted at the wrong offset. The engine owns
-    /// the value until it hands it to one pull and drops it when no pull can
-    /// consume it. The returned
+    /// opened ahead of time and can replace the request. Only a pull for the
+    /// whole source (`range == None`) or one whose `range` starts at offset 0 can
+    /// consume it; any other pull must drop it instead of returning a body rooted
+    /// at the wrong offset. The engine owns the value until it hands it to one
+    /// pull and drops it when no pull can consume it. The returned
     /// [`PullStream`] yields [`Bytes`] chunks; each error carries an optional
     /// retry delay that the engine honors via its retry backoff. Implementors
     /// must be `Clone` so workers can be spawned and work can be stolen/retried.
@@ -57,6 +68,18 @@ pub trait Puller: Send + Sync + Clone + 'static {
     ///   steal or speculate on each other's ranges. Every call must start at the
     ///   beginning of `range` and must not depend on state left by an earlier,
     ///   abandoned call.
+    /// * A clean end (`Ok(None)`) means the requested range has been **delivered
+    ///   in full** (for `range == None`, that the source itself ended). A short
+    ///   body must report an error instead, because
+    ///   [`download_single`](crate::single::download_single) treats `Ok(None)` as
+    ///   the end of the download; only a stream that stopped short of the
+    ///   furthest byte an *earlier* attempt reached is caught and restarted.
+    /// * An error with [`is_irrecoverable() == false`](PullerError::is_irrecoverable)
+    ///   must **not have skipped any bytes**: the stream has to continue exactly
+    ///   at the byte after the last chunk it delivered. The engine writes every
+    ///   chunk it receives directly after the last delivered byte, so a puller
+    ///   that drops a span and keeps yielding silently shifts the rest of the
+    ///   range.
     fn pull(
         &mut self,
         range: Option<&ProgressEntry>,

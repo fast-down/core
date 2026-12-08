@@ -3,12 +3,19 @@
 use crate::ProgressEntry;
 use bytes::Bytes;
 
-/// A callback invoked whenever a chunk has been successfully written to its
-/// destination (disk / memory).
+/// A callback invoked whenever bytes reach the destination (disk / memory).
 ///
-/// Leaf sinks (`StdFilePusher`, `MmapFilePusher`, `MemPusher`) store this and
-/// call it from their [`Pusher::push`] success path. The alias exists so the
-/// `Box<dyn Fn...>` parameter does not trip `clippy::type_complexity`.
+/// It reports what was written, not what was accepted: a whole chunk for
+/// `MmapFilePusher` and `MemPusher`, but one call per underlying `write` for
+/// `StdFilePusher`. One [`Pusher::push`] may therefore fire it zero, one or
+/// several times — before `push` returns, and even when `push` then returns
+/// `Err` with the unwritten remainder, because the prefix it reported is really
+/// on disk. Consumers that need one report per chunk must merge the ranges
+/// themselves rather than assume a single call.
+///
+/// Leaf sinks store this and call it directly from their writes; wrappers must
+/// forward it to the inner sink. The alias exists so the `Box<dyn Fn...>`
+/// parameter does not trip `clippy::type_complexity`.
 pub type ProgressListener = Box<dyn FnMut(ProgressEntry) + Send + 'static>;
 
 /// Abstraction over a data sink that receives pushed byte chunks.
@@ -69,11 +76,14 @@ pub trait Pusher: Send + 'static {
     /// and then retried after
     /// [`retry_gap`](crate::multi::DownloadOptions::retry_gap), however many
     /// times it recurs: this trait has no "permanent failure" signal, so a sink
-    /// that fails forever is ended only by
+    /// that rejects the whole chunk every time is ended only by
     /// [`stall_timeout`](crate::multi::DownloadOptions::stall_timeout), and with
-    /// a zero gap and a zero timeout not at all. The reported range is the one
-    /// handed to the sink for that attempt — already shifted past the bytes an
-    /// earlier attempt wrote — so a chunk can produce several `Pushing` /
+    /// a zero gap and a zero timeout not at all. A sink that keeps persisting a
+    /// prefix and then failing does not hit that bound: the written prefix counts
+    /// as progress (and a leaf sink reports it through the listener), so it is
+    /// treated as a slow sink rather than a dead one. The reported range is the
+    /// one handed to the sink for that attempt — already shifted past the bytes
+    /// an earlier attempt wrote — so a chunk can produce several `Pushing` /
     /// `PushError` events, and with a cache decorator the range that actually
     /// failed may lie elsewhere.
     ///
@@ -89,16 +99,29 @@ pub trait Pusher: Send + 'static {
     ///
     /// The default implementation is a no-op. File-backed pushers use this to
     /// issue `fsync` / `flush` on the underlying file.
+    ///
+    /// # What a failed flush promises
+    ///
+    /// The engine retries a failed flush after its
+    /// [`retry_gap`](crate::multi::DownloadOptions::retry_gap), never closer than
+    /// 1 ms, until it succeeds, the session is cancelled, or the stall window
+    /// (measured from the last progress) expires. `Err` carries no remainder, so
+    /// everything not written must stay buffered for the next call, and a later
+    /// `Ok` must mean that everything left the pusher; a partial flush that
+    /// forgot its tail would lose it silently. Returning `Ok` when nothing is
+    /// buffered is always fine.
     #[allow(clippy::missing_errors_doc)]
     fn flush(&mut self) -> Result<(), Self::Error> {
         Ok(())
     }
-    /// Install a callback that fires whenever a chunk has been successfully
-    /// pushed to its destination.
+    /// Install a callback that fires whenever bytes reach the destination.
     ///
-    /// The default implementation is a no-op. Leaf sinks override this to store
-    /// the callback; every wrapper **must** override this to forward it to its
-    /// inner pusher, otherwise progress events are silently dropped.
+    /// This is the per-write report described on [`ProgressListener`], not a
+    /// per-chunk or per-`push` notification: it may fire several times while one
+    /// chunk is written, and before a `push` that later returns `Err`. The
+    /// default implementation is a no-op. Leaf sinks override this to store the
+    /// callback; every wrapper **must** override this to forward it to its inner
+    /// pusher, otherwise progress events are silently dropped.
     #[allow(clippy::needless_pass_by_value)]
     #[allow(unused_variables)]
     fn set_listener(&mut self, cb: ProgressListener) {}

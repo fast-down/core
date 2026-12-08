@@ -22,6 +22,12 @@ use super::util::{insert_chunk, rebuffer_tail, runs_longest_first};
 /// push below it is accepted normally; the bound is therefore the high watermark
 /// plus one accepted chunk (a single chunk larger than the watermark is buffered
 /// whole, so it is its own bound).
+///
+/// Reaching `low_watermark` stops the *pushing*, not the coalescing: a run still
+/// split across several chunks is merged and put back for a later pass, while a
+/// run that is already one chunk is left alone. That keeps later passes cheap at
+/// the cost of one allocation and copy per not-yet-merged run left behind — so a
+/// pass that writes nothing can still allocate as much as the remaining cache.
 #[derive(Debug)]
 pub struct CacheMergePusher<P> {
     inner: P,

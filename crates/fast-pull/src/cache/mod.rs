@@ -19,7 +19,10 @@
 //!
 //! A decorator can hold up to `high_watermark` bytes plus one accepted chunk:
 //! a push below the watermark is buffered even if eviction then runs, and a
-//! chunk larger than the watermark is buffered whole. Dropping it discards the
+//! chunk larger than the watermark is buffered whole (with the documented
+//! `low_watermark <= high_watermark`; a larger `low_watermark` stops eviction
+//! there instead, so the bound becomes `low_watermark` plus one chunk).
+//! Dropping it discards the
 //! buffered bytes without an error, exactly as
 //! [`BufWriterPusher`](crate::BufWriterPusher) discards its buffer: the `Drop`
 //! impl of neither type flushes. A caller that manages the sink itself must call

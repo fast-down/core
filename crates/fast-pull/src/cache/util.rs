@@ -68,10 +68,12 @@ pub(super) fn insert_chunk(
     let end = start + bytes.len() as u64;
 
     // Entries never overlap and are keyed by their start, so everything that
-    // intersects `[start, end)` is a contiguous run ending at `end`. Walking
-    // backwards stops as soon as an entry ends before `start`: every earlier
-    // entry ends even earlier. Each intersecting entry contributes the pieces
-    // outside the new chunk; the rest is replaced.
+    // intersects `[start, end)` has a key below `end`. Walking backwards stops
+    // at the first entry that ends at or before `start`: every earlier entry
+    // ends even earlier, so nothing before it can intersect. The entries in
+    // between need not be contiguous — gaps are fine and are left alone — so the
+    // walk must not stop at the first gap. Each intersecting entry contributes
+    // the pieces outside the new chunk; the rest is replaced.
     let mut covered = Vec::new();
     let mut keep = Vec::new();
     for (&k, piece) in cache.range(..end).rev() {

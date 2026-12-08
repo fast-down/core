@@ -74,11 +74,11 @@ where
     PullError: Send + Unpin + 'static,
     PushError: Send + Unpin + 'static,
 {
-    /// Cancel all workers immediately.
+    /// Cancel the session's root token.
     ///
-    /// Safe to call multiple times and safe to call while other clones of the
-    /// owning [`DownloadResult`] are still alive. The implicit drop-based
-    /// cancellation (on the last clone) becomes a no-op once this has run.
+    /// Every worker, the write driver and the pull side observe it at their next
+    /// cancellation point; this call does not wait for them and cannot interrupt
+    /// a `push` or `flush` already in progress.
     pub fn abort(&self) {
         self.abort_token.cancel();
     }
@@ -94,7 +94,8 @@ where
 
     /// Set the live minimum chunk size used when a worker next steals work.
     ///
-    /// A no-op for single-threaded sessions, which have no worker pool.
+    /// Stored clamped to at least `1`, so `0` means `1`. A no-op for
+    /// single-threaded sessions, which have no worker pool.
     pub fn set_min_chunk_size(&self, min_chunk_size: u64) {
         if let Some(live) = &self.min_chunk_size {
             live.store(min_chunk_size.max(1), Ordering::Relaxed);
@@ -123,7 +124,8 @@ where
 ///
 /// Cheaply cloneable shared handle. The underlying download keeps running as
 /// long as **any** clone is alive, and is cancelled only once the last clone is
-/// dropped. An explicit [`abort`](Self::abort) cancels immediately.
+/// dropped. An explicit [`abort`](Self::abort) signals every task to stop at its
+/// next cancellation point without waiting for them.
 ///
 /// `DownloadResult` wraps `Arc<DownloadResultInner>` and exposes the session
 /// methods (`abort`, `set_threads`, `set_min_chunk_size`, `is_aborted`) and
@@ -218,8 +220,13 @@ where
 
     /// Access the stream of [`Event`]s emitted during the session.
     ///
-    /// The receiver closes once the last clone of this handle is dropped or the
-    /// session is aborted, so draining it is a natural way to observe progress.
+    /// The receiver disconnects once every sender is gone: on the normal path
+    /// when the download completes (the write driver is the last holder), and
+    /// after an abort or panic only once the workers and the driver have wound
+    /// down — `abort()` itself only signals, so events already in flight can
+    /// still arrive. Draining the receiver is therefore how completion is
+    /// awaited. Dropping the last handle cancels the session and drops the
+    /// receiver with it.
     #[must_use]
     pub fn event_chain(&self) -> &MAsyncRx<mpmc::List<Event<PullError, PushError>>> {
         &self.inner.event_chain
@@ -233,7 +240,8 @@ where
     /// driver: the underlying `RecvFuture` is only `Send` through a hand-written
     /// impl that the `async fn` auto-trait leak check does not see through, so
     /// awaiting it inline reintroduces a spurious `higher-ranked lifetime error`.
-    /// No allocation.
+    /// No allocation when an event is already queued; a call that has to park
+    /// registers a waker, which allocates one `Arc` per `recv()` future.
     pub fn recv(
         &self,
     ) -> impl std::future::Future<Output = Result<Event<PullError, PushError>, crossfire::RecvError>>
@@ -242,7 +250,12 @@ where
         self.inner.event_chain.recv()
     }
 
-    /// Cancel all workers immediately.
+    /// Cancel all workers.
+    ///
+    /// Each worker, the write driver and the pull side stops at its next
+    /// cancellation point. This does not wait for them: a `push` or `flush`
+    /// already in progress runs to completion (and its listener may still fire),
+    /// and the sink is dropped once the driver observes the signal.
     ///
     /// Safe to call multiple times and safe to call while other clones of the
     /// owning [`DownloadResult`] are still alive. The implicit drop-based
@@ -292,9 +305,10 @@ where
     ///
     /// Bounds how finely a running worker may split a range to take a share of a
     /// peer's work: a range is only halved when at least `min_chunk_size * 2`
-    /// bytes remain. The new value takes effect on the next steal — there is no
-    /// need to also call [`set_threads`](Self::set_threads) — and it is also the
-    /// granularity used to split ranges the next time the pool grows.
+    /// bytes remain. `0` is stored as `1`. The new value takes effect on the next
+    /// steal — there is no need to also call [`set_threads`](Self::set_threads) —
+    /// and it is also the granularity used to split ranges the next time the pool
+    /// grows.
     ///
     /// A no-op for single-threaded sessions, which have no worker pool.
     pub fn set_min_chunk_size(&self, min_chunk_size: u64) {
@@ -677,8 +691,9 @@ mod tests {
             },
         );
 
-        // Never resize to zero: that collapses the pool and finalizes the
-        // session, which is a separate contract from mid-flight churn.
+        // Never resize to zero: `0` is clamped to one worker by the scheduler,
+        // but the churn schedule is meant to span real pool sizes, so it stays
+        // in 1..=8 rather than spending turns on the clamp.
         let churner = result.clone();
         let probe = receive.clone();
         let total = mock_data.len();
