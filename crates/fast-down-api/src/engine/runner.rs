@@ -507,7 +507,7 @@ async fn drive(
     }
 
     // 5. Rename the finished `.part` into place and drop the `.fd`.
-    finalize(&config, &final_path, &tmp_path, &fd_path, tx).await
+    finalize(&config, &record, &final_path, &tmp_path, &fd_path, tx).await
 }
 
 /// Report why a failing start policy refuses to run.
@@ -1015,13 +1015,42 @@ async fn drive_session(
 
 /// Rename the finished `.part` into place and drop the `.fd`, honouring
 /// `overwrite` (uniquify the final name when it is `false`).
+///
+/// Before the rename the `.part` is measured once more against
+/// [`Record::recorded_end`]. The sink wrote through its own handle, which this
+/// layer cannot reach, so a `.part` truncated or replaced while the session was
+/// open would otherwise be renamed (or a zero-filled replacement renamed) as if
+/// the download were complete. A short file is reported as the same
+/// [`StateError::Truncated`] a resume probe would raise and is never renamed.
+/// The check is length-only: `MmapFilePusher` keeps no descriptor unless
+/// `sync_all` was requested, so the inode cannot be compared here, and a
+/// same-length corruption (an mmap write that could not allocate) is invisible.
 async fn finalize(
     config: &Config,
+    record: &Record,
     final_path: &Path,
     tmp_path: &Path,
     fd_path: &Path,
     tx: &Tx,
 ) -> TerminationReason {
+    let recorded_end = record.recorded_end();
+    match fs::metadata(tmp_path).await {
+        Ok(meta) if meta.len() >= recorded_end => {}
+        Ok(meta) => {
+            let _ = tx.send(Event::ResumeError(StateError::Truncated {
+                actual_size: meta.len(),
+                recorded_size: recorded_end,
+            }));
+            return TerminationReason::Failed;
+        }
+        Err(error) => {
+            let _ = tx.send(Event::ResumeError(StateError::PartUnreadable {
+                path: tmp_path.to_path_buf(),
+                error,
+            }));
+            return TerminationReason::Failed;
+        }
+    }
     let target = if config.overwrite {
         final_path.to_path_buf()
     } else {
@@ -1432,6 +1461,62 @@ mod tests {
         assert!(
             reprobe_part(&record, None).await.is_none(),
             "a run with no `.fd` to resume has nothing to re-measure"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A `.part` truncated while the session was open must not be renamed as a
+    /// completed download. The sink has already dropped its handle by the time
+    /// `finalize` runs, so this last measurement is the only guard the API layer
+    /// has (the pusher exposes no path for an inode check).
+    #[tokio::test]
+    async fn finalize_refuses_to_rename_a_truncated_part() {
+        let dir = std::env::temp_dir().join(format!("fd_runner_finalize_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let final_path = dir.join("out.bin");
+        let tmp_path = dir.join("out.bin.part");
+        let fd_path = dir.join("out.bin.fd");
+        tokio::fs::write(&tmp_path, vec![0u8; 16]).await.unwrap();
+
+        let mut record = Record::new(download_url(), PartialConfig::default());
+        record.size = 64;
+        record.set_progress(vec![0..64]);
+
+        let config = Config {
+            overwrite: true,
+            ..Config::default()
+        };
+        let (tx, rx) = create_channel();
+        let reason = finalize(&config, &record, &final_path, &tmp_path, &fd_path, &tx).await;
+        drop(tx);
+
+        assert_eq!(
+            reason,
+            TerminationReason::Failed,
+            "a short .part must not be reported as a completed download"
+        );
+        assert!(!final_path.exists(), "the short .part must not be renamed");
+        assert!(
+            tmp_path.exists(),
+            "the bytes stay under the .part name for a later retry or inspection"
+        );
+
+        let mut truncated = None;
+        while let Ok(event) = rx.recv().await {
+            if let Event::ResumeError(StateError::Truncated {
+                actual_size,
+                recorded_size,
+            }) = event
+            {
+                truncated = Some((actual_size, recorded_size));
+            }
+        }
+        assert_eq!(
+            truncated,
+            Some((16, 64)),
+            "the refusal must carry the same Truncated verdict a resume probe reports"
         );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;

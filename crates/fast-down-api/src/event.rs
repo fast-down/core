@@ -164,6 +164,13 @@ pub enum Event {
     /// mismatch ([`StartMode::Resume`](crate::StartMode::Resume), and
     /// [`StartMode::Forced`](crate::StartMode::Forced) when a forced resume
     /// would be unsound) report it here so the caller can decide what to do.
+    ///
+    /// Also emitted at the very end of a run that was about to rename its
+    /// finished `.part`: if the file is found shorter than the recorded progress
+    /// (or cannot be measured), the rename is refused and the run fails, so a
+    /// `.part` truncated while the session was open cannot be published as a
+    /// complete download. The payload is [`StateError::Truncated`] or
+    /// [`StateError::PartUnreadable`] in that case.
     ResumeError(StateError),
     /// Another run already owns the same `.fd`/`.part` pair, in this process or
     /// in another one.
