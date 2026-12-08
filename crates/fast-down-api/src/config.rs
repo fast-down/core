@@ -255,8 +255,9 @@ pub struct Config {
     /// [`Config::stall_timeout`] from firing. Every attempt that ends without
     /// getting past the furthest byte reached so far counts here — a failed
     /// request, an irrecoverable stream error, or a stream that ends early — and
-    /// once this many pile up the run is cancelled and the download is reported
-    /// as incomplete.
+    /// after this many pile up the run makes one more attempt; when that one also
+    /// makes no progress the run is cancelled and the download is reported as
+    /// incomplete. `1` therefore means a single retry.
     ///
     /// Only the single-stream path is bounded. A ranged (`fast_download`)
     /// download runs several workers and has no equivalent counter, so an

@@ -88,6 +88,20 @@ made before it was introduced.
   touched stops it.
 - **`fast-pull`**: a failing flush stops when the stall window expires instead of
   sleeping a longer `retry_gap` past it.
+- **`fast-pull`**: a source that keeps delivering empty chunks no longer pins the
+  sequential pull task inside one poll. The empty-chunk branch yields and the
+  sequential loop checks its token, so `abort()` and the stall watchdog end the
+  session; the shared engine's empty-chunk branch yields too, so it cannot starve
+  a single-threaded runtime.
+- **`fast-pull`**: the sequential engine stops pulling once the push queue
+  disconnects (the write driver exited) instead of reading the rest of the source
+  into a queue nobody drains.
+- **`fast-pull`**: the stall watchdog and the final flush can no longer both
+  decide the end of a session. A watchdog that loses to a flush already running
+  no longer cancels it, and a flush that lost to the watchdog does not run.
+- **`fast-pull`**: a shared worker whose range a twin already drained stops at
+  the first chunk instead of reading the rest of the body only to catch up with a
+  cursor that has nothing left to claim.
 - **`fast-pull`**: `InvertIter` clamps entries that run past the resource size,
   so no worker asks for a range beyond the end of the file.
 - **`fast-pull`**: `Box<dyn AnyError>` forwards `source()`, so a type-erased
