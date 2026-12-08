@@ -158,10 +158,17 @@ pub struct Config {
     #[config(default = 8 * 1024 * 1024)]
     pub cache_low_watermark: usize,
 
-    /// Write queue capacity. Recommended: `10240`
+    /// Write queue capacity, counted in **chunks** (queue slots), not bytes.
+    /// Recommended: `10240`
     ///
-    /// If download threads fill the write queue, backpressure is applied to
-    /// slow down downloads and prevent excessive memory usage.
+    /// When the download threads fill the write queue, backpressure slows the
+    /// downloads down instead of letting the queue grow without bound. The bytes
+    /// held are not bounded by this value: each slot carries one chunk handed
+    /// over by the puller, and a chunk may pin the whole buffer it was sliced
+    /// from, so the in-flight memory is roughly `write_queue_cap × chunk size`.
+    /// The queue also preallocates every slot when the run starts, so a huge
+    /// value is an upfront allocation rather than a hint; values are clamped to
+    /// `1..=1048576` and `0` is treated as `1`.
     #[config(default = 10240)]
     pub write_queue_cap: usize,
 
@@ -193,16 +200,18 @@ pub struct Config {
     /// The request timer starts when the request is issued and includes DNS
     /// resolution, the TCP connect, the TLS handshake and waiting for the
     /// response headers; it ends only once the pull has a stream. It is per
-    /// attempt and does not cover the backoff before a retry, which uses
-    /// [`Config::retry_gap`].
+    /// attempt and does not include any backoff before the retry.
     ///
     /// This is independent of [`Config::connect_timeout`]. If `pull_timeout` is
-    /// shorter, a connection that is merely slow is cut by it first, and the
-    /// engine retries after `retry_gap` (immediately when that gap is zero):
-    /// faster failure, at the cost of never finishing against a source whose
-    /// handshake legitimately exceeds it. `ZERO` disables the guard, so a source
-    /// that accepts the connection but never sends a response head has no upper
-    /// bound; [`Config::stall_timeout`] or cancellation is then the only way out.
+    /// shorter, a connection that is merely slow is cut by it first. A timeout is
+    /// not followed by [`Config::retry_gap`]: the wait already consumed this
+    /// budget, so the worker rebuilds and re-requests the range without an extra
+    /// backoff (`retry_gap` paces request failures and stream errors, not this
+    /// stall). That is faster failure, at the cost of never finishing against a
+    /// source whose handshake legitimately exceeds it. `ZERO` disables the guard,
+    /// so a source that accepts the connection but never sends a response head
+    /// has no upper bound; [`Config::stall_timeout`] or cancellation is then the
+    /// only way out.
     ///
     /// Only the ranged (multi-threaded) path applies this. The single-stream
     /// fallback has no per-request timeout and relies on
@@ -212,16 +221,20 @@ pub struct Config {
     #[config(partial_attr(serde(default)))]
     pub pull_timeout: Duration,
 
-    /// Give up once no chunk has arrived for this long. Recommended: `60s`
+    /// Give up once the run has made no progress for this long. Recommended: `60s`
     ///
-    /// Counted from the last accepted chunk, not from the last failure: a burst
-    /// of retries inside the window keeps the download alive, while a source
-    /// that has stopped producing bytes ends the run with
+    /// Counted from the last progress — an accepted chunk, a completed write, or
+    /// the prefix a failed write already persisted — not from the last failure: a
+    /// burst of retries inside the window keeps the download alive, while a
+    /// source that has stopped producing bytes ends the run with
     /// [`Event::Stalled`](crate::Event::Stalled) and
     /// [`TerminationReason::Incomplete`](crate::TerminationReason::Incomplete).
     ///
-    /// The same window also bounds retrying a final flush that keeps failing.
-    /// That case ends with
+    /// The same window also bounds retrying a final flush, but it restarts on
+    /// every beat of the progress clock (for a leaf sink, every byte its flush
+    /// reports as written): a flush that keeps reporting a prefix is never cut
+    /// off, and one that reports nothing is abandoned after `stall_timeout`. That
+    /// case ends with
     /// [`TerminationReason::Failed`](crate::TerminationReason::Failed) when
     /// every byte was already written, and with `Incomplete` otherwise (the
     /// unflushed tail is re-fetched on resume). The `.part`/`.fd` pair is left

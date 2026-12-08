@@ -74,6 +74,18 @@ made before it was introduced.
 
 ### Fixed
 
+- **`fast-steal`**: the liveness sweep no longer leaves a worker that died
+  between its two reads registered as a zombie. It repeats until one snapshot
+  finds no dead entry, so the pool count it feeds is right and the reclaimed
+  ranges do not wait for the next call.
+- **`fast-steal`**: `steal` now tries every cursor that can take another
+  speculative sharer, not just the fattest one. A full cursor no longer reports
+  `NoWork` while a smaller one was shareable — which deregistered the worker for
+  good and shrank the pool permanently.
+- **`fast-steal`**: a spawn whose worker claimed part of its range and then
+  exited is no longer mistaken for a runtime that drops spawns. Growth goes on
+  and the unclaimed remainder is reclaimed; only a spawn whose cursor was never
+  touched stops it.
 - **`fast-pull`**: a failing flush stops when the stall window expires instead of
   sleeping a longer `retry_gap` past it.
 - **`fast-pull`**: `InvertIter` clamps entries that run past the resource size,
