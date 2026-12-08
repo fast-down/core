@@ -22,7 +22,7 @@
 - `spin` — for `no_std`: build with `--no-default-features --features spin` to use
   `spin::Mutex`; the crate then needs `alloc` too, and `portable-atomic` is a
   dependency either way (`spin` only swaps the queue's lock). The queue calls
-  `Executor::execute`, `Handle::abort` and `Handle::is_self` while holding that
+  `Executor::execute` and `Handle::abort` while holding that
   lock, so with `spin` those must never block, and `spin::Mutex` is not
   interrupt-safe: do not use the queue from an interrupt handler.
 
@@ -39,10 +39,7 @@ can never drop a span that was claimed but not published.
 
 ```rust
 use fast_steal::{ArmedTask, Claim, Executor, Handle, StealOutcome, TaskQueue};
-use std::{
-    collections::HashMap,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::collections::HashMap;
 use tokio::{runtime::Handle as RuntimeHandle, sync::mpsc, task::AbortHandle};
 
 /// Spawns workers on the runtime captured when the executor is built.
@@ -50,20 +47,14 @@ struct TokioExecutor {
     rt: RuntimeHandle,
     tx: mpsc::UnboundedSender<(u64, u64)>,
     speculative: usize,
-    // Hands out a distinct id per spawned worker. That id is the worker's
-    // *only* registration key with the queue -- see `is_self` below.
-    next_id: AtomicUsize,
 }
 
 #[derive(Clone)]
 struct TokioHandle {
-    id: usize,
     abort: AbortHandle,
 }
 
 impl Handle for TokioHandle {
-    type Id = usize;
-
     fn abort(&mut self) {
         // Cooperative cancellation: the worker can only be aborted where its
         // future suspends, and it yields only *between* publishing one unit and
@@ -71,21 +62,12 @@ impl Handle for TokioHandle {
         // the claimed-but-unwritten span.
         self.abort.abort();
     }
-
-    // Must report `true` for the id of the worker this handle was returned for.
-    // Get this wrong (e.g. always `false`) and `steal` cannot authenticate the
-    // caller: it reports `StealOutcome::Unregistered`, so the worker exits while
-    // the queue may still hold work.
-    fn is_self(&self, id: &Self::Id) -> bool {
-        self.id == *id
-    }
 }
 
 impl Executor for TokioExecutor {
     type Handle = TokioHandle;
 
     fn execute(&self, mut task: ArmedTask, task_queue: TaskQueue<Self::Handle>) -> Self::Handle {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let tx = self.tx.clone();
         let speculative = self.speculative;
         // `execute` runs while the queue's internal lock is held: never touch
@@ -104,10 +86,10 @@ impl Executor for TokioExecutor {
                 let current = task.get();
                 if current.start >= current.end {
                     // `Refilled` is the only outcome that hands this worker more
-                    // work; `NoWork` and `Unregistered` both end its loop.
-                    if task_queue.steal(&id, &mut task, 1, speculative)
-                        != StealOutcome::Refilled
-                    {
+                    // work; `NoWork` and `Unregistered` both end its loop. The
+                    // `ArmedTask` itself is the caller's identity: it cannot be
+                    // cloned, so another worker cannot impersonate this one.
+                    if task_queue.steal(&mut task, 1, speculative) != StealOutcome::Refilled {
                         break;
                     }
                     continue;
@@ -126,7 +108,6 @@ impl Executor for TokioExecutor {
             }
         });
         TokioHandle {
-            id,
             abort: handle.abort_handle(),
         }
     }
@@ -159,13 +140,10 @@ async fn main() {
             rt: RuntimeHandle::current(),
             tx,
             speculative,
-            next_id: AtomicUsize::new(0),
         };
         let task_queue = TaskQueue::new(pre_data.iter().cloned());
         // `threads` is a target, not a promise: it *registers* at most this many
-        // workers and stops early once no range is left to hand out. `execute`
-        // itself may run more than `threads` times, because a worker that exits
-        // before it can be registered frees its slot again.
+        // workers and stops early once no range is left to hand out.
         task_queue.set_threads(8, 1, Some(&executor)).unwrap();
         // Shrinking aborts the surplus workers at their yield point; whatever
         // they had not claimed goes back to `waiting` for the survivors.
@@ -194,7 +172,7 @@ async fn main() {
 
 ### `Claim`
 
-[`Task::safe_add_start`] atomically advances the shared cursor and reports what
+[`ArmedTask::safe_add_start`] atomically advances the shared cursor and reports what
 the caller got:
 
 - `Claim::Span(range)` — claimed `range`; work may remain after it.
@@ -222,14 +200,21 @@ leave a span that no worker will ever claim again.
   permanent: no later call re-registers that worker. Only a later
   [`TaskQueue::set_threads`] gets work moving again, and it does so by spawning a
   **new** worker through `Executor::execute`.
-- `StealOutcome::Unregistered` — `id` matches no live registration, or `task` is
-  not that worker's registered task. No work is handed out and the caller's
-  state is unchanged (dead registrations are still swept first).
+- `StealOutcome::Unregistered` — no registration has the identity of the
+  `ArmedTask` passed: the worker has already left (a failed steal, a shrink, a
+  liveness sweep), or the value was never handed out. No work is handed out and
+  the caller's state is unchanged (dead registrations are still swept first).
 
 Only `Refilled` means "more work". Treating `Unregistered` as a harmless
-"nothing to do" makes a broken `is_self` look like an empty queue and strands
-work; `NoWork` genuinely means the queue had nothing for this worker at that
-moment, so a worker that gets it must exit.
+"nothing to do" would let a worker that already left download a range the queue
+no longer associates with it; `NoWork` genuinely means the queue had nothing for
+this worker at that moment, so a worker that gets it must exit.
+
+Both calls take the `ArmedTask` itself, never an id: it is the one value the
+queue moved into `Executor::execute`, it is not `Clone`, and it carries its
+registration's identity. A `Task` clone shares that identity but would let an
+observer stand in for another worker, so neither `steal` nor `cancel_task`
+accepts one.
 
 ### `set_threads`
 
@@ -239,9 +224,9 @@ size, and an optional executor:
 - `threads` is a target and an upper bound on how many workers **that call
   registers**, not a promise. Growth drains `waiting`, then splits the fattest
   running range, and stops as soon as both run dry; it returns `Some(())` even
-  when fewer workers were registered than requested. `Executor::execute` itself
-  may be called more than `threads` times, because a spawn that exits or is
-  dropped before it can be registered frees its slot again. `0` is clamped to
+  when fewer workers were registered than requested. Every spawn is registered,
+  including one a dead runtime drops (it is swept later), so `Executor::execute`
+  runs at most until the pool reaches `threads`. `0` is clamped to
   one, and there is no constant upper bound on the target (with
   `min_chunk_size == 1` the ceiling is `threads` or one worker per remaining
   unit), so callers must bound untrusted values themselves.
@@ -258,6 +243,6 @@ size, and an optional executor:
 - `Executor::execute` is called while the queue's lock is held, for both the
   `waiting` drain and every split, so it must not re-enter the queue.
 
-[`Task::safe_add_start`]: https://docs.rs/fast-steal/latest/fast_steal/struct.Task.html#method.safe_add_start
+[`ArmedTask::safe_add_start`]: https://docs.rs/fast-steal/latest/fast_steal/struct.ArmedTask.html#method.safe_add_start
 [`TaskQueue::steal`]: https://docs.rs/fast-steal/latest/fast_steal/struct.TaskQueue.html#method.steal
 [`TaskQueue::set_threads`]: https://docs.rs/fast-steal/latest/fast_steal/struct.TaskQueue.html#method.set_threads

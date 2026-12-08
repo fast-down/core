@@ -16,14 +16,14 @@ use alloc::{
 use core::{fmt, ops::Range};
 // One lock backend is always in use. Its critical sections are not as short as
 // they look: `set_threads` calls user code (`Executor::execute`,
-// `Handle::abort`) while holding it, and `steal`/`cancel_task` call
-// `Handle::is_self` there. With `std`, `parking_lot` parks waiters instead of
-// spinning them; a `no_std` build (the `spin` feature) spins. The `spin` backend
-// therefore requires `execute`, `abort` and `is_self` never to block -- a
-// blocking one starves every other worker, and on a single core without
-// preemption deadlocks the pool -- and `spin::Mutex` is not interrupt-safe, so
-// the queue must not be used from an interrupt handler. Exactly one backend is
-// required.
+// `Handle::abort`) while holding it, and `steal`/`cancel_task` compare the
+// caller's `ArmedTask` identity against every registration there. With `std`,
+// `parking_lot` parks waiters instead of spinning them; a `no_std` build (the
+// `spin` feature) spins. The `spin` backend therefore requires `execute` and
+// `abort` never to block -- a blocking one starves every other worker, and on a
+// single core without preemption deadlocks the pool -- and `spin::Mutex` is not
+// interrupt-safe, so the queue must not be used from an interrupt handler.
+// Exactly one backend is required.
 #[cfg(feature = "std")]
 use parking_lot::Mutex;
 #[cfg(all(not(feature = "std"), feature = "spin"))]
@@ -36,10 +36,10 @@ compile_error!(
 /// What [`TaskQueue::steal`] did with the caller's task.
 ///
 /// Reported instead of a `bool` so the three cases stay distinguishable: a
-/// worker that was never registered is a programming error, whereas a worker
+/// worker that is no longer registered is a programming error, whereas a worker
 /// that found no work is simply leaving. Both used to look like `false`, so a
-/// broken [`Handle::is_self`](crate::Handle::is_self) was indistinguishable from
-/// an empty queue.
+/// caller the queue had already deregistered was indistinguishable from an
+/// empty queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[must_use]
 pub enum StealOutcome {
@@ -49,15 +49,17 @@ pub enum StealOutcome {
     /// and no registered cursor could be split or take another speculative
     /// sharer. It has been deregistered as a side effect (it is leaving), and
     /// that is permanent: no later call re-registers *this* worker, and `steal`
-    /// reports [`Unregistered`](StealOutcome::Unregistered) for its id from then
-    /// on. Only a later [`set_threads`](TaskQueue::set_threads) puts work back in
-    /// motion, and the worker it needs is a **new** one spawned through
-    /// [`Executor::execute`](crate::Executor::execute).
+    /// reports [`Unregistered`](StealOutcome::Unregistered) for the same
+    /// `ArmedTask` from then on. Only a later [`set_threads`](TaskQueue::set_threads)
+    /// puts work back in motion, and the worker it needs is a **new** one spawned
+    /// through [`Executor::execute`](crate::Executor::execute).
     NoWork,
-    /// The caller was registered but `task` is not its registered task, or `id`
-    /// matches no registered worker. The caller's registration and `*task` are
-    /// untouched and no work is handed out; dead registrations are still swept
-    /// first, because `steal` reaps them before it authenticates the caller.
+    /// The queue holds no registration for the identity of the `ArmedTask` the
+    /// caller passed: the worker is not registered (never was, or has already
+    /// left through `NoWork`, a shrink, or a liveness sweep). The caller's
+    /// `*task` and every registration are untouched and no work is handed out;
+    /// dead registrations are still swept first, because `steal` reaps them
+    /// before it authenticates the caller.
     Unregistered,
 }
 
@@ -227,59 +229,6 @@ impl<H: Handle> TaskQueueInner<H> {
     }
 }
 
-/// What became of the worker a growth step handed to
-/// [`Executor::execute`](crate::Executor::execute).
-enum Spawned {
-    /// The value reached a live worker; its handle belongs in `running`.
-    Live,
-    /// No worker is registered for the value any more and nothing was lost: it
-    /// drained its range, or claimed a prefix and then exited (a panic, a
-    /// cancellation, a future the runtime dropped) with the rest reclaimed. The
-    /// slot stays free, so growth goes on.
-    Finished,
-    /// The value was dropped without ever being run: its cursor came back exactly
-    /// as it was handed over. Growth stops here, because a runtime that drops a
-    /// spawn inline drops every later one the same way.
-    Abandoned,
-}
-
-/// Classifies a growth step from the handle taken *before* `execute` ran,
-/// returning any unclaimed range to `waiting`.
-///
-/// [`Task::is_alive`] alone is ambiguous. A worker that really ran and exited
-/// before this check also reports `false`, and that spawn did count. The cursor
-/// disambiguates: a value whose cursor still reports exactly the bounds it was
-/// handed was never polled -- a runtime that has already shut down drops the
-/// future without running it -- while one whose cursor moved (or is already
-/// empty) was claimed from, so a worker did run. Either way the queue is the only
-/// other owner of whatever is left, so the unclaimed remainder is `take`n back
-/// into `waiting`.
-///
-/// Both bounds are compared, not just `start`: a claim only advances `start`, and
-/// `end` only shrinks (through `split_two`), so an untouched cursor is the only
-/// one that still reports the handed range. Such a worker cannot be registered
-/// yet, so no `steal` can have split it from under the comparison.
-fn classify_spawn(registered: &Task, handed: &Range<u64>, waiting: &mut VecDeque<Task>) -> Spawned {
-    if registered.is_alive() {
-        return Spawned::Live;
-    }
-    let untouched = registered.get() == *handed;
-    match registered.take() {
-        // The whole handed range came back: no worker ever ran it.
-        Some(range) if untouched => {
-            waiting.push_back(Task::new(range));
-            Spawned::Abandoned
-        }
-        // Claimed from before exiting: the runtime is healthy, so only the
-        // remainder is reclaimed and growth continues.
-        Some(range) => {
-            waiting.push_back(Task::new(range));
-            Spawned::Finished
-        }
-        None => Spawned::Finished,
-    }
-}
-
 impl<H: Handle> TaskQueue<H> {
     /// Creates a queue from an iterator of `start..end` ranges, each wrapped in its
     /// own [`Task`].
@@ -326,7 +275,7 @@ impl<H: Handle> TaskQueue<H> {
     /// [`ArmedTask::handle`](crate::ArmedTask::handle)) is accepted but wrong:
     /// the next [`steal`](TaskQueue::steal) or growth `take`s the cursor's whole
     /// remainder for another worker, emptying it underneath its live owner,
-    /// whose next [`safe_add_start`](Task::safe_add_start) then reports
+    /// whose next [`safe_add_start`](ArmedTask::safe_add_start) then reports
     /// [`Claim::Exhausted`](crate::Claim::Exhausted).
     #[must_use]
     pub fn add(&self, task: Task) -> bool {
@@ -335,10 +284,13 @@ impl<H: Handle> TaskQueue<H> {
         guard.waiting.push_back(task);
         live
     }
-    /// Tries to refill `task` with more work for the worker identified by `id`.
+    /// Tries to refill `task` with more work for the worker that owns it.
     ///
-    /// The caller must pass its own currently-held [`Task`] plus `id` (compared via
-    /// [`Handle::is_self`](crate::Handle::is_self)). The function first hands out a
+    /// The caller's *identity* is the `ArmedTask` it passes: the value the queue
+    /// moved into [`Executor::execute`](crate::Executor::execute), which is not
+    /// cloneable and therefore cannot be produced by anyone else. `steal` finds
+    /// the caller's registration by that identity (`same_identity`, not the
+    /// cursor range) and refills it. The function first hands out a
     /// pending task from the waiting queue; if none is available it steals a half
     /// range from the busiest running task via `Task::split_two`
     /// (when each half would still be at least `min_chunk_size` long). If that
@@ -362,22 +314,19 @@ impl<H: Handle> TaskQueue<H> {
     ///
     /// # Preconditions
     ///
-    /// - `id` must be the id of a worker the queue registered (a handle returned
-    ///   by [`Executor::execute`](crate::Executor::execute) from this queue), and
-    ///   that entry must still be registered. `steal` authenticates the caller
-    ///   solely through [`Handle::is_self`](crate::Handle::is_self), which it calls
-    ///   under the queue lock for the registered entries, stopping at the first
-    ///   match; see that method's contract for what such a predicate may do.
-    /// - **`task` must be the value the queue handed that worker.** It is the
+    /// - **`task` must be the value this queue handed the worker.** It is the
     ///   [`ArmedTask`] moved into
     ///   [`Executor::execute`](crate::Executor::execute); the queue keeps a
     ///   [`Task`] handle of the same identity alongside and replaces it on a
-    ///   refill, so a caller passing any other value would overwrite another
-    ///   worker's registration and strand its range. This is enforced at run
-    ///   time, not only under `debug_assertions`. A mismatch reports
+    ///   refill. `steal` looks that registration up by identity under the queue
+    ///   lock, so an `ArmedTask` the queue never registered -- a fresh value, or
+    ///   the value of a worker that has already left -- reports
     ///   [`Unregistered`](StealOutcome::Unregistered) and changes nothing.
-    ///   Identity is what counts (`same_identity`): sharing the progress cursor
-    ///   is not enough, because a speculative twin has its own registration.
+    ///   There is nothing to pair against: the registration *is* the caller's
+    ///   current task, so "not registered" and "registered against another task"
+    ///   are the same answer. Identity is what counts (`same_identity`): sharing
+    ///   the progress cursor is not enough, because a speculative twin has its
+    ///   own registration.
     /// - **`task` should be exhausted.** Once the caller is authenticated,
     ///   whatever is still unclaimed in its task is first taken and put back
     ///   into the queue, whatever the outcome, so a caller that skips this
@@ -415,17 +364,16 @@ impl<H: Handle> TaskQueue<H> {
     ///   reclaim always ends in [`Refilled`](StealOutcome::Refilled) instead,
     ///   because the non-empty range it puts back into `waiting` is reached by
     ///   the drain below.
-    /// - [`Unregistered`](StealOutcome::Unregistered): `id` matches no
-    ///   registered worker, or `task` is not that worker's registered task. E.g.
-    ///   [`Handle::is_self`](crate::Handle::is_self) misidentifies its worker, a
-    ///   previous `NoWork` already deregistered it, or the caller passed a peer's
-    ///   task. Nothing about the caller changes: no worker is deregistered, no
-    ///   work is handed out, and `*task` keeps its previous value. The sweep
-    ///   above still ran, so dead registrations may have been dropped and their
-    ///   orphaned unclaimed ranges moved to `waiting`.
+    /// - [`Unregistered`](StealOutcome::Unregistered): no registration has this
+    ///   `ArmedTask`'s identity. That is a worker that has already left (a
+    ///   previous `NoWork`, a shrink, a liveness sweep), or a value the queue
+    ///   never handed out; the queue cannot tell those apart and need not, because
+    ///   neither is a live worker. Nothing about the caller changes: no worker is
+    ///   deregistered, no work is handed out, and `*task` keeps its previous
+    ///   value. The sweep above still ran, so dead registrations may have been
+    ///   dropped and their orphaned unclaimed ranges moved to `waiting`.
     pub fn steal(
         &self,
-        id: &H::Id,
         task: &mut ArmedTask,
         min_chunk_size: u64,
         max_speculative: usize,
@@ -433,19 +381,19 @@ impl<H: Handle> TaskQueue<H> {
         let min_chunk_size = min_chunk_size.max(1);
         let mut guard = self.inner.lock();
         guard.sweep_dead();
-        let Some(worker_idx) = guard.running.iter().position(|(_, h)| h.is_self(id)) else {
+        let Some(worker_idx) = guard
+            .running
+            .iter()
+            .position(|(registered, _)| registered.same_identity(task.as_task()))
+        else {
             return StealOutcome::Unregistered;
         };
-        // Authenticated: only now is there a registration to validate the
-        // caller's task against. An `Unregistered` caller above has already
-        // returned, so it cannot disturb the queue.
-        if !guard.running[worker_idx].0.same_identity(task.as_task()) {
-            return StealOutcome::Unregistered;
-        }
+        // The identity lookup *is* the authentication: the registration is the
+        // caller's current task, so no separate id/task pairing can disagree.
         // `*task` is about to be overwritten. Hand anything it still holds back
         // to the queue so a caller that skipped the exhaustion precondition
         // cannot silently drop a range: the queue is the only other owner.
-        if let Some(range) = task.take() {
+        if let Some(range) = task.as_task().take() {
             guard.waiting.push_back(Task::new(range));
         }
         let mut found = false;
@@ -490,10 +438,11 @@ impl<H: Handle> TaskQueue<H> {
     /// - **`threads` is the target for this call and an upper bound on how many
     ///   workers it may *register*.** It can stop short when `waiting` is empty
     ///   and the fattest range can no longer be split, so a `Some(())` return does
-    ///   not promise that many live workers. [`Executor::execute`] may be called
-    ///   **more** times than that: a spawn that comes back finished or abandoned
-    ///   (both below) frees its slot again and the loop keeps handing out what is
-    ///   still waiting. `set_threads(0, ..)` keeps one worker rather than pausing
+    ///   not promise that many live workers. Every spawn is registered
+    ///   unconditionally (a value the runtime dropped is registered dead and
+    ///   swept later), so the loop calls [`Executor::execute`](crate::Executor::execute)
+    ///   only until `running` reaches `threads`. `set_threads(0, ..)` keeps one
+    ///   worker rather than pausing
     ///   the pool, and there is no constant upper bound on the target: with
     ///   `min_chunk_size == 1` (or unset) the ceiling is `threads` or one worker
     ///   per remaining unit, whichever is smaller. [`Executor::execute`] is called
@@ -505,7 +454,8 @@ impl<H: Handle> TaskQueue<H> {
     /// - **A worker that exits via [`StealOutcome::NoWork`] is not replaced
     ///   automatically, and it is never re-registered.** Finding nothing removes
     ///   its entry for good: `steal` reports
-    ///   [`Unregistered`](StealOutcome::Unregistered) for that id from then on,
+    ///   [`Unregistered`](StealOutcome::Unregistered) for its `ArmedTask` from
+    ///   then on,
     ///   and the queue never spawns a replacement on its own. Only a later
     ///   `set_threads` call grows the pool again, by spawning **new** workers
     ///   through the executor; the live pool can therefore stay below the target
@@ -540,21 +490,16 @@ impl<H: Handle> TaskQueue<H> {
     ///   returns `Ok` having spawned fewer workers, leaving the shortfall for a
     ///   later call to fill. It returns `None` only when growth is needed *right
     ///   now* and no `executor` was supplied.
-    /// - **A spawn the runtime drops inline stops the growth; one that ran and
-    ///   exited does not.** If [`Executor::execute`] drops the value without
-    ///   polling it — a runtime that has already shut down does exactly that to
-    ///   `spawn` — nothing was claimed, the range it was given is put back into
-    ///   `waiting`, and no further worker is spawned, because every later one
-    ///   would be dropped the same way. The range is therefore preserved for the
-    ///   next `set_threads` call rather than stranded behind a registration no
-    ///   sweep is left to visit. A worker that *ran* and then exited — drained its
-    ///   range, claimed a prefix and panicked, or observed a cancellation — is not
-    ///   this case: the range it did not claim is reclaimed and growth goes on,
-    ///   because the runtime has just shown that it can run workers. The cursor
-    ///   tells the two apart: only an untouched one still reports the range it was
-    ///   handed. A reclaimed remainder is strictly smaller than the range that was
-    ///   handed out (a claim moves `start`), so the loop cannot hand the same
-    ///   range out forever.
+    /// - **Growth spawns until it runs out of work.** Each step claims a range
+    ///   (from `waiting`, or a half split off the fattest running task) and calls
+    ///   [`Executor::execute`] on it, registering the returned handle
+    ///   unconditionally. There is no classification of the spawn: a value the
+    ///   runtime drops without running it is registered dead, and a later
+    ///   liveness sweep (`steal`, `add`, or the next `set_threads`) reclaims its
+    ///   unclaimed range into `waiting`. The loop therefore stops when `waiting`
+    ///   is empty and no live task can be split, or when `threads` is reached —
+    ///   and a runtime that drops every spawn fills the remaining slots with dead
+    ///   entries, leaving their ranges to the sweep.
     /// - **Shrink puts the aborted workers' unclaimed ranges back into `waiting`.**
     ///   Every worker beyond `threads` has [`Handle::abort`] called on it and
     ///   its registered `Task` is pushed onto `waiting`, so a surviving worker's
@@ -610,58 +555,35 @@ impl<H: Handle> TaskQueue<H> {
         let len = guard.running.len();
         if len < threads {
             let executor = executor?;
-            // Set when a spawn came back abandoned: the runtime is gone, so the
-            // split loop below must not shred live ranges into halves that would
-            // be dropped the same way.
-            let mut abandoned = false;
             // Same filter and cursor handshake as `steal`'s waiting drain: claim
             // each range with `take`, skipping exhausted tasks instead
             // of spending a spawn slot on them. Taking the range also dedupes
             // registrations that alias one cursor -- the first empties it, the
             // rest come back empty.
-            while guard.running.len() < threads {
-                let Some(task) = guard.waiting.pop_front() else {
-                    break;
-                };
+            while guard.running.len() < threads
+                && let Some(task) = guard.waiting.pop_front()
+            {
                 let Some(range) = task.take() else {
                     continue;
                 };
                 // The worker's lifetime travels with the value moved into
                 // `execute`; the queue registers a plain handle of the same
                 // identity, which reads the same alive flag without owning it.
-                let armed = ArmedTask::new(range.clone());
+                // A runtime that drops the value inline leaves a dead
+                // registration here; the next sweep reclaims its range.
+                let armed = ArmedTask::new(range);
                 let registered = armed.handle();
                 let handle = executor.execute(armed, self.clone());
-                match classify_spawn(&registered, &range, &mut guard.waiting) {
-                    Spawned::Live => guard.running.push_back((registered, handle)),
-                    // The worker ran and exited before the check: the slot is
-                    // free again, so keep growing for the ranges still waiting.
-                    Spawned::Finished => {}
-                    // The runtime is gone; every later spawn would be dropped
-                    // inline too, and the split loop would only shred live
-                    // ranges for nothing.
-                    Spawned::Abandoned => {
-                        abandoned = true;
-                        break;
-                    }
-                }
+                guard.running.push_back((registered, handle));
             }
-            while !abandoned
-                && guard.running.len() < threads
+            while guard.running.len() < threads
                 && let Some(steal_task) = guard.fattest(None)
                 && let Some(range) = steal_task.split_two(min_chunk_size)
             {
-                let armed = ArmedTask::new(range.clone());
+                let armed = ArmedTask::new(range);
                 let registered = armed.handle();
                 let handle = executor.execute(armed, self.clone());
-                match classify_spawn(&registered, &range, &mut guard.waiting) {
-                    Spawned::Live => guard.running.push_back((registered, handle)),
-                    Spawned::Finished => {}
-                    // `split_two` already shrank the live task's `end`, so the
-                    // half is covered by neither that task nor a worker: it is
-                    // back in `waiting` now, and growing stops here.
-                    Spawned::Abandoned => break,
-                }
+                guard.running.push_back((registered, handle));
             }
         } else if len > threads {
             let mut temp = Vec::with_capacity(len - threads);
@@ -681,30 +603,34 @@ impl<H: Handle> TaskQueue<H> {
         }
         Some(())
     }
-    /// Aborts every running task equal to `task` that does not belong to the
-    /// worker `id`.
+    /// Aborts every running task that shares `armed`'s progress cursor and does
+    /// not belong to the worker that owns `armed`.
     ///
-    /// The call is a no-op unless `id` identifies a currently registered worker
-    /// whose own registry entry aliases `task` (`same_cursor` compares the shared
-    /// cursor, so a speculative twin counts as its peer's task). Both
-    /// guards are load-bearing:
+    /// The caller's identity is unforgeable: only the worker owns its
+    /// [`ArmedTask`], which is not `Clone` and carries its registration's
+    /// identity. A [`Task`] handle would not do — a clone shares the identity and
+    /// any observer could pass another worker's — which is why this method takes
+    /// the value itself. The call is a no-op unless a registration has this
+    /// identity; the twins are then the entries sharing `armed`'s cursor
+    /// (`same_cursor`) other than that very registration. Both guards are
+    /// load-bearing:
     ///
-    /// - An unregistered caller matches no entry in `running`, which makes the
-    ///   `is_self` guard vacuous: *every* twin would be aborted, including the
-    ///   one that should survive, leaving work in `waiting` with no worker to
-    ///   claim it. A caller can legitimately reach this state after a
+    /// - An unregistered caller matches no entry in `running`. Without that guard
+    ///   *every* twin would be aborted, including the one that should survive,
+    ///   leaving work in `waiting` with no worker to claim it. A caller can
+    ///   legitimately reach this state after a
     ///   [`set_threads`](TaskQueue::set_threads) shrink deregisters it, because
     ///   the abort that follows is cooperative and the worker keeps running
     ///   until it observes the signal.
-    /// - A registered caller that passes *another* worker's `task` would abort
-    ///   and deregister that peer, whose remaining range is neither reclaimed
-    ///   nor kept. Requiring the caller to own the task it cancels turns such a
-    ///   mismatched call into a no-op instead of letting one worker destroy
-    ///   another's work.
+    /// - Matching twins by cursor alone would abort and deregister a worker whose
+    ///   remaining range is then neither reclaimed nor kept. Excluding the
+    ///   caller's own registration (by identity) turns a twin-less call into a
+    ///   no-op instead of destroying the caller's own work.
     ///
     /// Aborted twins are *deregistered* (removed from `running`) so a later
     /// [`set_threads`](TaskQueue::set_threads) liveness sweep does not mistake
-    /// them for live workers. Their remaining work is **not** reclaimed into
+    /// them for live workers. The caller's own registration stays. Their
+    /// remaining work is **not** reclaimed into
     /// `waiting`: an aborted twin shares the caller's cursor, so the caller's own
     /// still-live task already owns and advances whatever range is left.
     /// Reclaiming would only add a redundant `waiting` entry — the `take`
@@ -723,22 +649,24 @@ impl<H: Handle> TaskQueue<H> {
     /// contract forbids. A caller that aborts twins must therefore implement
     /// cooperative cancellation, or cancel only after the twins have observed the
     /// end of the cursor.
-    pub fn cancel_task(&self, task: &Task, id: &H::Id) {
+    pub fn cancel_task(&self, armed: &ArmedTask) {
         let mut guard = self.inner.lock();
-        // Both guards at once: a registered caller, whose own entry aliases the
-        // task it claims to be cancelling twins of.
-        let owns_task = guard
+        let own_task = armed.as_task();
+        // Authenticate first: only a registered identity may abort its twins.
+        // An unregistered caller (e.g. one a shrink just dropped) is a no-op,
+        // and without this check every entry sharing the cursor would be hit.
+        if !guard
             .running
             .iter()
-            .find(|(_, h)| h.is_self(id))
-            .is_some_and(|(own, _)| own.same_cursor(task));
-        if !owns_task {
+            .any(|(registered, _)| registered.same_identity(own_task))
+        {
             return;
         }
-        // Abort every twin whose task matches but is not the caller's own, and
-        // deregister it so a later liveness sweep does not count it as live.
+        // Abort every twin whose task shares the caller's cursor but is not the
+        // caller's own registration, and deregister it so a later liveness sweep
+        // does not count it as live. The caller's own entry is kept.
         guard.running.retain_mut(|(own, handle)| {
-            let is_twin = own.same_cursor(task) && !handle.is_self(id);
+            let is_twin = own.same_cursor(own_task) && !own.same_identity(own_task);
             if is_twin {
                 handle.abort();
             }
@@ -765,21 +693,15 @@ mod tests {
     struct TokioExecutor {
         tx: mpsc::UnboundedSender<(u64, u64)>,
         speculative: usize,
-        next_id: std::sync::atomic::AtomicUsize,
     }
     #[derive(Clone)]
     struct TokioHandle {
-        id: usize,
         abort: AbortHandle,
     }
 
     impl Handle for TokioHandle {
-        type Id = usize;
         fn abort(&mut self) {
             self.abort.abort();
-        }
-        fn is_self(&self, id: &Self::Id) -> bool {
-            self.id == *id
         }
     }
 
@@ -790,9 +712,6 @@ mod tests {
             mut task: ArmedTask,
             task_queue: TaskQueue<Self::Handle>,
         ) -> Self::Handle {
-            let id = self
-                .next_id
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let tx = self.tx.clone();
             let speculative = self.speculative;
             let handle = tokio::spawn(async move {
@@ -804,9 +723,7 @@ mod tests {
                     tokio::task::yield_now().await;
                     let range = task.get();
                     if range.start >= range.end {
-                        if task_queue.steal(&id, &mut task, 1, speculative)
-                            != StealOutcome::Refilled
-                        {
+                        if task_queue.steal(&mut task, 1, speculative) != StealOutcome::Refilled {
                             break;
                         }
                         continue;
@@ -822,7 +739,6 @@ mod tests {
             });
             let abort_handle = handle.abort_handle();
             TokioHandle {
-                id,
                 abort: abort_handle,
             }
         }
@@ -840,11 +756,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn test_task_queue() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let executor = TokioExecutor {
-            tx,
-            speculative: 1,
-            next_id: std::sync::atomic::AtomicUsize::new(0),
-        };
+        let executor = TokioExecutor { tx, speculative: 1 };
         let pre_data = [1..20, 41..48];
         let task_queue = TaskQueue::new(pre_data.iter().cloned());
         task_queue.set_threads(8, 1, Some(&executor)).unwrap();
@@ -902,8 +814,7 @@ mod tests {
             assert_eq!(res, i);
         }
         // Every number must be present despite the mid-run shrink: the reclaimed
-        // ranges were picked up by the survivors via a working `steal` (this is
-        // the invariant `TokioExecutor`'s broken `is_self` could never prove).
+        // ranges were picked up by the survivors via a working `steal`.
         for range in pre_data {
             for i in range {
                 assert!(seen.contains(&i), "number {i} was never computed");
@@ -913,9 +824,9 @@ mod tests {
     }
 
     /// A *correct* executor used to genuinely exercise work-stealing and
-    /// mid-run reclaim. Unlike [`TokioExecutor`], its handle carries a real
-    /// worker id so [`Handle::is_self`] resolves, and the worker loop has an
-    /// `.await` point so [`Handle::abort`] actually cancels in-flight tasks.
+    /// mid-run reclaim. Its worker loop has an `.await` point so
+    /// [`Handle::abort`] actually cancels in-flight tasks (the `id` it reports is
+    /// for the test's per-worker counts, not for the queue).
     ///
     /// This is what lets a shrink truly reclaim a busy worker's remaining range
     /// into `waiting` and have the survivors pick it up via [`steal`], instead
@@ -931,15 +842,10 @@ mod tests {
     #[derive(Clone)]
     struct StealHandle {
         abort: AbortHandle,
-        id: usize,
     }
     impl Handle for StealHandle {
-        type Id = usize;
         fn abort(&mut self) {
             self.abort.abort();
-        }
-        fn is_self(&self, id: &usize) -> bool {
-            self.id == *id
         }
     }
     impl Executor for StealExecutor {
@@ -963,12 +869,16 @@ mod tests {
                     tokio::task::yield_now().await;
                 }
                 loop {
-                    while task.start() < task.end() {
+                    loop {
+                        let range = task.get();
+                        if range.start >= range.end {
+                            break;
+                        }
                         // Yield between numbers so a busy worker stays
                         // schedulable while its peers steal from it, instead of
                         // finishing its whole range in one uninterruptible burst.
                         tokio::task::yield_now().await;
-                        let i = task.start();
+                        let i = range.start;
                         let res = i;
                         if matches!(task.safe_add_start(i, 1), Claim::Exhausted) {
                             continue;
@@ -976,7 +886,7 @@ mod tests {
                         tx.send((id, i, res)).unwrap();
                     }
                     tokio::task::yield_now().await;
-                    if q.steal(&id, &mut task, 1, speculative) != StealOutcome::Refilled {
+                    if q.steal(&mut task, 1, speculative) != StealOutcome::Refilled {
                         break;
                     }
                     *steals.lock().unwrap() += 1;
@@ -984,7 +894,6 @@ mod tests {
             });
             StealHandle {
                 abort: handle.abort_handle(),
-                id,
             }
         }
     }
@@ -992,8 +901,9 @@ mod tests {
     /// Genuinely verifies work-stealing: one worker gets a huge range while the
     /// other seven get single-number crumbs, so the crumb workers *must* `steal`
     /// from the busy peer to finish. With a working `steal` every crumb worker
-    /// ends up computing more than its initial 1-number crumb; if `steal` were a
-    /// no-op (e.g. `is_self` broken) only the single big worker does >1 number.
+    /// ends up computing more than its initial 1-number crumb; if the queue could
+    /// not authenticate a caller (identity mismatch) only the single big worker
+    /// does >1 number.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_steal_distributes_work() {
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1021,9 +931,9 @@ mod tests {
         assert_eq!(seen.len(), 1000, "not all numbers were computed");
         // The discriminating check: with working steal, crumb workers steal from
         // the big peer, so at least one of them ends up doing far more than its
-        // initial 1-number crumb. A broken `is_self` makes `steal` a no-op (no
-        // `worker_idx` is found), leaving *exactly one* worker (the big one)
-        // above 1.
+        // initial 1-number crumb. A queue that failed to authenticate the
+        // caller makes `steal` a no-op (no `worker_idx` is found), leaving
+        // *exactly one* worker (the big one) above 1.
         //
         // The threshold is therefore `>= 2`: it is the sound invariant, not a
         // statistical guess. A working steal *always* yields at least 2 workers
@@ -1073,14 +983,15 @@ mod tests {
             assert_eq!(res, i);
         }
         // All 1000 must be present: the reclaimed ranges were picked up by the
-        // survivors via steal. A broken `is_self` (steal no-op) loses them.
+        // survivors via steal. A `steal` that failed to authenticate loses them.
         assert_eq!(seen.len(), 1000, "reclaimed work was lost");
     }
 
     /// The README work-stealing example is a *running* doctest (`cargo test
     /// --doc` executes it, the docs are the README), but a doctest can only fail
     /// by panicking: it cannot assert that a steal actually happened. This mirrors
-    /// that example (one big task + crumb workers, a genuine `is_self`) and
+    /// that example (one big task + crumb workers, every worker's own
+    /// `ArmedTask` as its identity) and
     /// asserts that steals *did* happen -- not merely that the result is correct,
     /// which static pre-slicing would also satisfy.
     #[tokio::test(flavor = "multi_thread")]
@@ -1124,11 +1035,7 @@ mod tests {
     }
     struct HoldHandle;
     impl Handle for HoldHandle {
-        type Id = ();
         fn abort(&mut self) {}
-        fn is_self(&self, (): &()) -> bool {
-            false
-        }
     }
     impl Executor for HoldExecutor {
         type Handle = HoldHandle;
@@ -1145,8 +1052,8 @@ mod tests {
     /// An executor whose runtime is already gone: `execute` drops the armed
     /// value inline, exactly as tokio's `spawn` does on a shut-down runtime
     /// (the future is shut down without ever being polled). The handle it
-    /// returns therefore names a registration whose task is dead before
-    /// `set_threads` can store it.
+    /// returns therefore names a registration whose task is dead by the time
+    /// `set_threads` stores it.
     ///
     /// It shares [`HoldHandle`] with [`HoldExecutor`] on purpose: a `TaskQueue`
     /// is parameterised by its handle type, so a test that drives one queue with
@@ -1163,33 +1070,30 @@ mod tests {
         }
     }
 
-    /// A spawn the runtime dropped inline must give its range back instead of
-    /// leaving it behind a dead registration: no worker is left to trigger the
-    /// liveness sweep that would otherwise reclaim it, so the range would be
-    /// lost for the rest of the session.
+    /// A spawn the runtime dropped inline leaves a dead registration holding its
+    /// range; the next call's liveness sweep must hand that range back instead
+    /// of losing it. Nothing reclaims it immediately, because no worker is left
+    /// to run and growth no longer classifies the spawn.
     #[tokio::test(flavor = "multi_thread")]
-    async fn set_threads_reclaims_the_range_when_execute_drops_the_task() {
+    async fn set_threads_sweeps_the_range_when_execute_drops_the_task() {
         let dead = DroppingExecutor {
             calls: Arc::new(Mutex::new(0)),
         };
         let q = TaskQueue::new(std::iter::once(0..100));
         q.set_threads(4, 1, Some(&dead)).unwrap();
-        // One attempt, then growth stops: every later spawn would be dropped
-        // the same way, so the other three slots are not worth spending.
+        // One attempt: the dead registration fills `running` and `waiting` is
+        // empty, so neither growth loop has anything left to hand out.
         assert_eq!(*dead.calls.lock().unwrap(), 1);
         {
             let g = q.inner.lock();
-            assert!(
-                g.running.is_empty(),
-                "a dead registration must not hold a slot: {:?}",
-                g.running.len()
-            );
-            assert_eq!(g.waiting.len(), 1, "the range must come back");
             assert_eq!(
-                g.waiting[0].get(),
-                0..100,
-                "the whole range must come back, not an emptied cursor"
+                g.running.len(),
+                1,
+                "the dropped spawn is registered as a dead entry"
             );
+            assert!(!g.running[0].0.is_alive(), "and it is dead");
+            assert_eq!(g.running[0].0.get(), 0..100, "still holding its range");
+            assert!(g.waiting.is_empty(), "nothing was re-queued inline");
         }
         // The reclaim only moved the range: a live executor dispatches it again.
         let live = HoldExecutor {
@@ -1201,15 +1105,17 @@ mod tests {
         {
             let g = q.inner.lock();
             assert_eq!(g.running.len(), 1);
+            assert!(g.running[0].0.is_alive());
+            assert_eq!(g.running[0].0.get(), 0..100);
             assert!(g.waiting.is_empty());
         }
     }
 
-    /// The split branch must stop too. A half split off a live task has already
-    /// been removed from that task's range, so dropping it inline would punch a
-    /// hole in the download rather than merely leave it queued.
+    /// A split handed to a runtime that drops it is not lost: its half stays in
+    /// the dead registration, so the registrations still partition the original
+    /// range. The next sweep hands those halves back to `waiting` for a survivor.
     #[tokio::test(flavor = "multi_thread")]
-    async fn set_threads_stops_splitting_when_execute_drops_the_task() {
+    async fn set_threads_keeps_dropped_split_ranges_for_a_sweep() {
         let live = HoldExecutor {
             spawned: Arc::new(Mutex::new(0)),
             tasks: Arc::new(Mutex::new(Vec::new())),
@@ -1222,21 +1128,34 @@ mod tests {
             calls: Arc::new(Mutex::new(0)),
         };
         q.set_threads(4, 1, Some(&dead)).unwrap();
-        assert_eq!(
-            *dead.calls.lock().unwrap(),
-            1,
-            "growth must stop at the first dropped split"
+        assert!(
+            *dead.calls.lock().unwrap() >= 1,
+            "the split loop must hand halves to the executor"
         );
+        {
+            let g = q.inner.lock();
+            assert_eq!(g.running.len(), 4, "each split has a registration");
+            let mut ranges: Vec<_> = g.running.iter().map(|(task, _)| task.get()).collect();
+            ranges.sort_by_key(|r| r.start);
+            assert_eq!(ranges.first().unwrap().start, 0);
+            assert_eq!(ranges.last().unwrap().end, 100);
+            for w in ranges.windows(2) {
+                assert_eq!(
+                    w[0].end, w[1].start,
+                    "dropped halves must not punch a hole: {ranges:?}"
+                );
+            }
+        }
+
+        // Sweeping the dead entries hands their halves back; the one live worker
+        // keeps its own range and needs no replacement.
+        q.set_threads(1, 1, Some(&live)).unwrap();
         let g = q.inner.lock();
-        assert_eq!(g.running.len(), 1, "no dead registration may be kept");
-        assert_eq!(g.waiting.len(), 1, "the split half must come back");
-        // The live task kept its half and the dropped one is queued: together
-        // they still cover the original range, with no hole and no overlap.
-        let kept = g.running[0].0.get();
-        let queued = g.waiting[0].get();
-        assert_eq!(kept.start, 0);
-        assert_eq!(kept.end, queued.start, "the halves must stay adjacent");
-        assert_eq!(queued.end, 100);
+        assert_eq!(g.running.len(), 1);
+        let mut waiting: Vec<_> = g.waiting.iter().map(Task::get).collect();
+        drop(g);
+        waiting.sort_by_key(|r| r.start);
+        assert_eq!(waiting, [12..25, 25..50, 50..100]);
     }
 
     /// An executor whose first spawn claims a prefix of its range and *then*
@@ -1270,10 +1189,11 @@ mod tests {
         }
     }
 
-    /// A spawn that claimed part of its range and then exited is not a runtime
-    /// that drops spawns: the unclaimed range comes back and growth must go on.
-    /// Treating every dead spawn as abandoned instead stops the pool at the first
-    /// worker that panicked, leaving every later `waiting` range stranded.
+    /// A spawn that claimed part of its range and then exited does not stop
+    /// growth: the work still in `waiting` is handed out in the same call, and
+    /// the dead registration's unclaimed remainder goes back to `waiting` on the
+    /// next sweep. Before the classification was removed, the same call also
+    /// reclaimed and re-spawned that remainder; now it takes one more call.
     #[test]
     fn set_threads_keeps_growing_when_a_worker_exits_after_a_claim() {
         let ex = ClaimsThenExitsOnce {
@@ -1282,31 +1202,32 @@ mod tests {
         };
         let q = TaskQueue::new([0..100, 200..300, 400..500].into_iter());
         q.set_threads(3, 1, Some(&ex)).unwrap();
+        // The first spawn exited, but the other two waiting ranges still got
+        // workers: growth did not stop at the dead one.
+        assert_eq!(*ex.calls.lock().unwrap(), 3);
+        {
+            let guard = q.inner.lock();
+            assert_eq!(guard.running.len(), 3, "the pool reached the target");
+            assert!(guard.waiting.is_empty());
+        }
+
+        // The next call sweeps the dead entry (10..100 back to `waiting`) and
+        // spends one more spawn on it.
+        q.set_threads(3, 1, Some(&ex)).unwrap();
         assert_eq!(
             *ex.calls.lock().unwrap(),
             4,
-            "growth stopped at the first worker that exited"
+            "the reclaimed remainder must be handed out"
         );
         let guard = q.inner.lock();
-        assert_eq!(
-            guard.running.len(),
-            3,
-            "the pool must still reach the target"
-        );
-        assert!(
-            guard.waiting.is_empty(),
-            "the reclaimed remainder was not handed out"
-        );
+        assert_eq!(guard.running.len(), 3, "the pool is back at the target");
+        assert!(guard.waiting.is_empty());
         let mut ranges: Vec<_> = guard.running.iter().map(|(task, _)| task.get()).collect();
         drop(guard);
         ranges.sort_by_key(|r| r.start);
         // The exiting worker claimed 0..10 and never published it; the queue can
         // only recover what its cursor had not passed.
-        assert_eq!(
-            ranges,
-            [10..100, 200..300, 400..500],
-            "the unclaimed remainder must be reclaimed and handed out"
-        );
+        assert_eq!(ranges, [10..100, 200..300, 400..500]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1500,16 +1421,14 @@ mod tests {
         aborted: Arc<Mutex<Vec<usize>>>,
     }
     struct SyncHandle {
+        /// Which worker this handle aborts; only the test reads it, through
+        /// `SyncExecutor::aborted`. The queue never does.
         id: usize,
         aborted: Arc<Mutex<Vec<usize>>>,
     }
     impl Handle for SyncHandle {
-        type Id = usize;
         fn abort(&mut self) {
             self.aborted.lock().unwrap().push(self.id);
-        }
-        fn is_self(&self, id: &usize) -> bool {
-            self.id == *id
         }
     }
     impl Executor for SyncExecutor {
@@ -1723,10 +1642,9 @@ mod tests {
     /// as the [`StealOutcome::NoWork`] a registered worker gets on an empty queue
     /// — and nothing is consumed from `waiting`.
     ///
-    /// The task passed here still has all its work left on purpose: the
-    /// exhausted-task and registration assertions only run *after*
-    /// authentication, so an unregistered caller must not trip them in debug
-    /// builds.
+    /// The task passed here still has all its work left on purpose: every
+    /// assertion runs *after* the identity lookup, so an unregistered caller must
+    /// not disturb the queue on its way out.
     #[test]
     fn steal_rejects_an_unregistered_worker() {
         let ex = SyncExecutor::new();
@@ -1735,7 +1653,7 @@ mod tests {
         let _ = q.add(Task::new(500..510));
         let mut t = ArmedTask::new(0..10);
         assert_eq!(
-            q.steal(&999, &mut t, 1, 1),
+            q.steal(&mut t, 1, 1),
             StealOutcome::Unregistered,
             "a caller that was never registered is a programming error"
         );
@@ -1747,32 +1665,37 @@ mod tests {
         );
     }
 
-    /// A registered caller may only refill *its own* registered task. Passing a
-    /// peer's task must be rejected at run time, in every build: a debug-only
-    /// assertion would let a release build overwrite the peer's registration and
-    /// strand its range.
+    /// A worker's identity is the `ArmedTask` itself, and there is no separate
+    /// id to disagree with it: a value taken from another worker *is* that
+    /// worker asking, so `steal` refills it (here by splitting the first
+    /// worker's range) instead of rejecting some "id/task mismatch". The queue
+    /// keeps both registrations, each now holding its own half.
     #[test]
-    fn steal_rejects_a_task_registered_to_another_worker() {
+    fn steal_identifies_the_caller_by_the_armed_task_it_holds() {
         let ex = SyncExecutor::new();
         let q = TaskQueue::new([0..10, 100..200].into_iter());
         q.set_threads(2, 1, Some(&ex)).unwrap();
-        // Worker 1's task, drained so only the identity check can fire; the
-        // mismatch is purely in who the task is registered to.
+        // Worker 1's value, drained: the only thing that identifies the caller
+        // is its registration, which `steal` must therefore find.
         let mut t = ex.drained_task_of(1);
         assert_eq!(
-            q.steal(&0, &mut t, 1, 1),
-            StealOutcome::Unregistered,
-            "a caller may not refill with a peer's registration"
+            q.steal(&mut t, 1, 1),
+            StealOutcome::Refilled,
+            "the value's own registration authenticates the caller"
         );
-        assert_eq!(t.get(), 200..200, "the rejected task is untouched");
+        assert_eq!(t.get(), 5..10, "the refill is the split-off half");
         let guard = q.inner.lock();
         assert_eq!(guard.running.len(), 2, "nobody was deregistered");
         assert_eq!(
             guard.running[0].0.get(),
-            0..10,
-            "the caller's registration was not overwritten"
+            0..5,
+            "the victim keeps the lower half"
         );
-        assert_eq!(guard.waiting.len(), 0, "no work was handed out");
+        assert_eq!(
+            guard.waiting.len(),
+            0,
+            "the split was handed out, not queued"
+        );
     }
 
     /// The three outcomes are distinct: `NoWork` deregisters the registered worker
@@ -1784,21 +1707,22 @@ mod tests {
         let q = TaskQueue::new(core::iter::once(0..1));
         q.set_threads(1, 1, Some(&ex)).unwrap();
         let mut t = ex.drained_task_of(0);
-        assert_eq!(q.steal(&0, &mut t, 1, 1), StealOutcome::NoWork);
+        assert_eq!(q.steal(&mut t, 1, 1), StealOutcome::NoWork);
         assert_eq!(
             q.inner.lock().running.len(),
             0,
             "`NoWork` deregisters the worker that found nothing"
         );
 
-        // An id no handle recognises: `Unregistered`, with the queue untouched --
-        // the live worker stays registered and the waiting work stays available.
+        // A value no registration matches: `Unregistered`, with the queue
+        // untouched -- the live worker stays registered and the waiting work
+        // stays available.
         let ex = SyncExecutor::new();
         let q = TaskQueue::new(core::iter::once(0..1));
         q.set_threads(1, 1, Some(&ex)).unwrap();
         let _ = q.add(Task::new(100..200));
         let mut t = ArmedTask::new(0..0);
-        assert_eq!(q.steal(&999, &mut t, 1, 1), StealOutcome::Unregistered);
+        assert_eq!(q.steal(&mut t, 1, 1), StealOutcome::Unregistered);
         assert_eq!(
             q.inner.lock().running.len(),
             1,
@@ -1826,7 +1750,7 @@ mod tests {
         ex.kill(1);
 
         let mut t = ArmedTask::new(0..0);
-        assert_eq!(q.steal(&999, &mut t, 1, 1), StealOutcome::Unregistered);
+        assert_eq!(q.steal(&mut t, 1, 1), StealOutcome::Unregistered);
         assert_eq!(t.get(), 0..0, "the rejected caller's task is untouched");
         let guard = q.inner.lock();
         assert_eq!(guard.running.len(), 1, "the dead entry was still swept");
@@ -1841,7 +1765,7 @@ mod tests {
         q.set_threads(2, 1, Some(&ex)).unwrap();
         let _ = q.add(Task::new(500..510));
         let mut t = ex.drained_task_of(0);
-        assert_eq!(q.steal(&0, &mut t, 1, 1), StealOutcome::Refilled);
+        assert_eq!(q.steal(&mut t, 1, 1), StealOutcome::Refilled);
         assert_eq!(t.get(), 500..510);
         assert_eq!(
             ex.task_of(1).get(),
@@ -1849,7 +1773,7 @@ mod tests {
             "the fat peer keeps its range: waiting wins over split_two"
         );
         // The worker is re-registered against its brand-new task.
-        assert!(q.inner.lock().running[0].0.same_cursor(&t));
+        assert!(q.inner.lock().running[0].0.same_cursor(t.as_task()));
     }
 
     /// The waiting drain loop pops until it finds *usable* work: an exhausted task
@@ -1862,7 +1786,7 @@ mod tests {
         let _ = q.add(Task::new(7..7));
         let _ = q.add(Task::new(500..510));
         let mut t = ex.drained_task_of(0);
-        assert_eq!(q.steal(&0, &mut t, 1, 1), StealOutcome::Refilled);
+        assert_eq!(q.steal(&mut t, 1, 1), StealOutcome::Refilled);
         assert_eq!(t.get(), 500..510);
         assert_eq!(
             q.inner.lock().waiting.len(),
@@ -1884,7 +1808,7 @@ mod tests {
         let q = TaskQueue::new(core::iter::once(0..1000));
         q.set_threads(1, 1, Some(&ex)).unwrap();
         let mut t = ex.drained_task_of(0);
-        assert_eq!(q.steal(&0, &mut t, 1, 2), StealOutcome::NoWork);
+        assert_eq!(q.steal(&mut t, 1, 2), StealOutcome::NoWork);
         assert_eq!(
             t.get(),
             1000..1000,
@@ -1908,7 +1832,7 @@ mod tests {
         // Worker 1 still owns all of 100..200.
         let mut t = ex.take_value_of(1);
         let old = t.handle();
-        assert_eq!(q.steal(&1, &mut t, 1, 1), StealOutcome::Refilled);
+        assert_eq!(q.steal(&mut t, 1, 1), StealOutcome::Refilled);
         let t = ex.rebind(1, t);
         // The range it held came back through `waiting` and was handed to the
         // same worker, so none of it was dropped.
@@ -1931,7 +1855,7 @@ mod tests {
         let q = TaskQueue::new([0..2, 10..14, 100..200].into_iter());
         q.set_threads(3, 1, Some(&ex)).unwrap();
         let mut t = ex.drained_task_of(0);
-        assert_eq!(q.steal(&0, &mut t, 1, 1), StealOutcome::Refilled);
+        assert_eq!(q.steal(&mut t, 1, 1), StealOutcome::Refilled);
         // 100..200 has the most work left, so it -- not 10..14 -- is halved.
         assert_eq!(t.get(), 150..200);
         assert_eq!(ex.task_of(2).get(), 100..150);
@@ -1958,7 +1882,7 @@ mod tests {
         let q = TaskQueue::new([0..1, 100..101].into_iter());
         q.set_threads(2, 1, Some(&ex)).unwrap();
         let mut t = ex.drained_task_of(0);
-        assert_eq!(q.steal(&0, &mut t, 1, 1), StealOutcome::NoWork);
+        assert_eq!(q.steal(&mut t, 1, 1), StealOutcome::NoWork);
         assert_eq!(
             ex.task_of(1).get(),
             100..101,
@@ -1970,10 +1894,10 @@ mod tests {
         let q = TaskQueue::new([0..1, 100..101].into_iter());
         q.set_threads(2, 1, Some(&ex)).unwrap();
         let mut t = ex.drained_task_of(0);
-        assert_eq!(q.steal(&0, &mut t, 1, 2), StealOutcome::Refilled);
+        assert_eq!(q.steal(&mut t, 1, 2), StealOutcome::Refilled);
         assert_eq!(t.get(), 100..101);
         assert!(
-            t.same_cursor(&ex.task_of(1)),
+            t.as_task().same_cursor(&ex.task_of(1)),
             "speculation must alias, not copy"
         );
     }
@@ -1990,13 +1914,13 @@ mod tests {
         // All crumbs tie on `remain`, and `max_by_key` documents that ties resolve
         // to the *last* element, so worker 0 joins worker 2.
         let mut t0 = ex.drained_task_of(0);
-        assert_eq!(q.steal(&0, &mut t0, 1, 2), StealOutcome::Refilled);
+        assert_eq!(q.steal(&mut t0, 1, 2), StealOutcome::Refilled);
         let t0 = ex.rebind(0, t0);
         assert!(t0.same_cursor(&ex.task_of(2)));
         // Worker 1 tries to become the third sharer of that same crumb and is
         // refused: the live sharer count has reached the cap.
         let mut t1 = ex.drained_task_of(1);
-        assert_eq!(q.steal(&1, &mut t1, 1, 2), StealOutcome::NoWork);
+        assert_eq!(q.steal(&mut t1, 1, 2), StealOutcome::NoWork);
         let target = ex.task_of(2);
         let guard = q.inner.lock();
         let sharers = guard
@@ -2027,7 +1951,7 @@ mod tests {
         // `min_chunk_size = 10` the 10-wide range cannot be split, and the
         // speculative cap of 2 still has room for one sharer.
         let mut t3 = ex.drained_task_of(3);
-        assert_eq!(q.steal(&3, &mut t3, 10, 2), StealOutcome::Refilled);
+        assert_eq!(q.steal(&mut t3, 10, 2), StealOutcome::Refilled);
         let t3 = ex.rebind(3, t3);
         assert!(
             t3.same_cursor(&ex.task_of(0)),
@@ -2038,7 +1962,7 @@ mod tests {
         // and cannot be split, but worker 1's 100..101 has room for a sharer.
         let mut t2 = ex.drained_task_of(2);
         assert_eq!(
-            q.steal(&2, &mut t2, 10, 2),
+            q.steal(&mut t2, 10, 2),
             StealOutcome::Refilled,
             "NoWork here would retire a worker while another cursor was shareable"
         );
@@ -2065,7 +1989,7 @@ mod tests {
         let mut t = ex.drained_task_of(0);
         // No panic, no silent disable: the split branch is simply never taken
         // (`remain / 2 < min`), so the fat peer keeps its whole range.
-        assert_eq!(q.steal(&0, &mut t, u64::MAX, 1), StealOutcome::NoWork);
+        assert_eq!(q.steal(&mut t, u64::MAX, 1), StealOutcome::NoWork);
         assert_eq!(
             ex.task_of(1).get(),
             100..200,
@@ -2128,7 +2052,7 @@ mod tests {
         // 0 can only join worker 1's cursor speculatively.
         q.set_threads(2, 10, Some(&ex)).unwrap();
         let mut t0 = ex.drained_task_of(0);
-        assert_eq!(q.steal(&0, &mut t0, 10, 2), StealOutcome::Refilled);
+        assert_eq!(q.steal(&mut t0, 10, 2), StealOutcome::Refilled);
         let t0 = ex.rebind(0, t0);
         assert!(
             t0.same_cursor(&ex.task_of(1)),
@@ -2207,7 +2131,7 @@ mod tests {
         q.set_threads(2, 1, Some(&ex)).unwrap();
 
         let mut t0 = ex.drained_task_of(0);
-        assert_eq!(q.steal(&0, &mut t0, 1, 2), StealOutcome::Refilled);
+        assert_eq!(q.steal(&mut t0, 1, 2), StealOutcome::Refilled);
         let t0 = ex.rebind(0, t0);
         // Both `running` entries now share one and the same cursor.
         let guard = q.inner.lock();
@@ -2248,7 +2172,7 @@ mod tests {
         let peer = ArmedTask::new(0..10);
         let mut twin = ArmedTask::new(0..0);
         twin.share_state(peer.as_task());
-        assert!(twin.same_cursor(peer.as_task()));
+        assert!(twin.as_task().same_cursor(peer.as_task()));
         let mut guard = q.inner.lock();
         guard.running.push_back(registration(0, &twin));
         guard.running.push_back(registration(1, &peer));
@@ -2296,11 +2220,7 @@ mod tests {
         }
     }
     impl Handle for KillOnDrop {
-        type Id = usize;
         fn abort(&mut self) {}
-        fn is_self(&self, _: &usize) -> bool {
-            false
-        }
     }
     impl Drop for KillOnDrop {
         fn drop(&mut self) {
@@ -2334,7 +2254,7 @@ mod tests {
         let mut peer = ArmedTask::new(0..0);
         peer.share_state(victim.as_task());
         assert!(
-            peer.same_cursor(victim.as_task()),
+            peer.as_task().same_cursor(victim.as_task()),
             "the peer shares the cursor"
         );
         let victim_registration = victim.handle();
@@ -2416,9 +2336,10 @@ mod tests {
     /// `cancel_task` is the speculation cleanup path: when one sharer finishes the
     /// shared range it aborts the others, sparing the caller.
     ///
-    /// The caller must own the task it passes. Worker 1 becomes a genuine twin by
-    /// aliasing worker 0's cursor: its own crumb cannot be split under the large
-    /// `min_chunk_size`, so `steal` takes the speculative-share branch.
+    /// Worker 1 becomes a genuine twin by aliasing worker 0's cursor: its own
+    /// crumb cannot be split under the large `min_chunk_size`, so `steal` takes
+    /// the speculative-share branch. The caller's identity is then the
+    /// `ArmedTask` it owns, which is what spares it from the abort.
     #[test]
     fn cancel_task_aborts_twins_but_spares_the_caller() {
         let ex = SyncExecutor::new();
@@ -2427,22 +2348,28 @@ mod tests {
 
         // Worker 1 shares worker 0's cursor rather than stealing a half range.
         let mut t1 = ex.drained_task_of(1);
-        assert_eq!(q.steal(&1, &mut t1, 10, 2), StealOutcome::Refilled);
+        assert_eq!(q.steal(&mut t1, 10, 2), StealOutcome::Refilled);
         let t1 = ex.rebind(1, t1);
         assert!(
             t1.same_cursor(&ex.task_of(0)),
             "worker 1 aliases worker 0's cursor"
         );
 
-        // Worker 1 finished the shared range and cancels its twins.
-        q.cancel_task(&t1, &1);
+        // Worker 1 finished the shared range and cancels its twins. Its own
+        // value is the authentication; it is not aborted itself.
+        let v1 = ex.take_value_of(1);
+        q.cancel_task(&v1);
         assert_eq!(ex.aborted(), [0], "only the peer sharer is aborted");
         // The aborted twin is now deregistered, leaving only the
         // caller's own entry. (Previously it lingered in `running`.)
         assert_eq!(
             q.inner.lock().running.len(),
             1,
-            "aborted twin is deregistered"
+            "aborted twin is deregistered; the caller stays"
+        );
+        assert!(
+            q.inner.lock().running[0].0.same_identity(&t1),
+            "the survivor is the caller's own registration"
         );
     }
 
@@ -2461,7 +2388,7 @@ mod tests {
         // `min_chunk_size = 60` makes `remain < min_chunk_size * 2`, so
         // `split_two` refuses and the speculative-share branch runs.
         let mut t0 = ex.drained_task_of(0);
-        assert_eq!(q.steal(&0, &mut t0, 60, 2), StealOutcome::Refilled);
+        assert_eq!(q.steal(&mut t0, 60, 2), StealOutcome::Refilled);
         let t0 = ex.rebind(0, t0);
         assert!(
             t0.same_cursor(&ex.task_of(1)),
@@ -2470,7 +2397,8 @@ mod tests {
         assert_eq!(t0.remain(), 100);
 
         // Worker 0 cancels its twin while the shared range is still unfinished.
-        q.cancel_task(&t0, &0);
+        let v0 = ex.take_value_of(0);
+        q.cancel_task(&v0);
         assert_eq!(ex.aborted(), [1]);
         assert_eq!(
             q.inner.lock().running.len(),
@@ -2489,53 +2417,58 @@ mod tests {
         );
     }
 
-    /// A registered worker that passes *another* worker's task must not be able to
-    /// cancel it.
-    ///
-    /// Without the ownership guard, `retain_mut` aborts and deregisters that peer
-    /// on the caller's behalf, and the peer's remaining range is neither
-    /// reclaimed into `waiting` nor kept by anyone: it is simply lost.
+    /// An `ArmedTask` that was never registered must not abort anyone, even when
+    /// it aliases a live worker's cursor. This is the shape of a speculative twin
+    /// value that nobody registered: holding it is not proof of being that
+    /// worker, and `cancel_task` takes the value precisely because a `Task` clone
+    /// could otherwise be passed on someone else's behalf.
     #[test]
-    fn cancel_task_ignores_a_peer_task_passed_by_a_registered_caller() {
+    fn cancel_task_ignores_an_unregistered_twin() {
         let ex = SyncExecutor::new();
         let q = TaskQueue::new([0..1, 100..200].into_iter());
         q.set_threads(2, 1, Some(&ex)).unwrap();
 
         let peer = ex.task_of(1);
-        assert_eq!(peer.remain(), 100);
-        // Worker 0 does not own `peer`'s cursor, so this must be a complete no-op.
-        q.cancel_task(&peer, &0);
+        let mut twin = ArmedTask::new(0..0);
+        twin.share_state(&peer);
+        assert!(
+            twin.as_task().same_cursor(&peer),
+            "the twin aliases the peer's cursor"
+        );
+        // The twin has an identity of its own, and no registration matches it.
+        q.cancel_task(&twin);
 
         assert!(
             ex.aborted().is_empty(),
-            "a caller that does not own the task must not abort its owner"
+            "an unregistered twin must not abort its peer"
         );
         assert_eq!(q.inner.lock().running.len(), 2, "no worker deregistered");
         assert_eq!(q.inner.lock().waiting.len(), 0, "nothing was reclaimed");
-        assert_eq!(
-            ex.task_of(1).remain(),
-            100,
-            "the peer keeps its whole range"
-        );
+        assert_eq!(peer.remain(), 100, "the peer keeps its whole range");
     }
 
-    /// An unregistered caller must not abort anyone via `cancel_task`.
-    ///
-    /// Without the registration guard a caller deregistered by a shrink (but still
-    /// running cooperatively) makes `is_self` vacuous -- `false` for every entry --
-    /// and aborts *all* twins, including the worker meant to drain `waiting`.
+    /// A caller deregistered by a shrink (but still running cooperatively) is a
+    /// no-op: its registration is gone, so it cannot abort the worker meant to
+    /// drain `waiting`. Without the identity guard, every entry sharing its
+    /// cursor would be aborted.
     #[test]
-    fn cancel_task_unregistered_caller_is_a_noop() {
+    fn cancel_task_after_deregistration_is_a_noop() {
         let ex = SyncExecutor::new();
         let q = TaskQueue::new([0..1, 100..200].into_iter());
         q.set_threads(2, 1, Some(&ex)).unwrap();
-        // id 999 is not in `running`, so the call must be a no-op.
-        q.cancel_task(&ex.task_of(1), &999);
+        // Worker 0 drains and finds nothing: `NoWork` deregisters it. The huge
+        // `min_chunk_size` refuses the split and sharing is off, so this really
+        // is a worker with nothing to take.
+        let mut t0 = ex.drained_task_of(0);
+        assert_eq!(q.steal(&mut t0, u64::MAX, 1), StealOutcome::NoWork);
+        assert_eq!(q.inner.lock().running.len(), 1);
+
+        q.cancel_task(&t0);
         assert!(
             ex.aborted().is_empty(),
-            "unregistered caller must not abort anyone"
+            "a deregistered caller must not abort anyone"
         );
-        assert_eq!(q.inner.lock().running.len(), 2, "no worker deregistered");
+        assert_eq!(q.inner.lock().running.len(), 1, "no worker deregistered");
     }
 
     /// `retain` at the top of `set_threads` removes every dead entry first, so the
@@ -2577,7 +2510,7 @@ mod tests {
 
         let mut t = ex.drained_task_of(0);
         // No work anywhere: steal reports `NoWork` and deregisters worker 0.
-        assert_eq!(q.steal(&0, &mut t, 1, 1), StealOutcome::NoWork);
+        assert_eq!(q.steal(&mut t, 1, 1), StealOutcome::NoWork);
         assert_eq!(q.inner.lock().running.len(), 0, "worker deregistered");
 
         // Add fresh work to waiting.
@@ -2586,7 +2519,7 @@ mod tests {
 
         // The deregistered worker still cannot steal -- and now says so
         // explicitly instead of reporting the same `NoWork` as an empty queue.
-        assert_eq!(q.steal(&0, &mut t, 1, 1), StealOutcome::Unregistered);
+        assert_eq!(q.steal(&mut t, 1, 1), StealOutcome::Unregistered);
         assert_eq!(
             q.inner.lock().waiting.len(),
             1,
@@ -2620,7 +2553,7 @@ mod tests {
             let q = q.clone();
             let mut t = ex.drained_task_of(id);
             handles.push(thread::spawn(move || {
-                let outcome = q.steal(&id, &mut t, 1, 1);
+                let outcome = q.steal(&mut t, 1, 1);
                 (id, outcome, t.get())
             }));
         }
@@ -2671,7 +2604,7 @@ mod tests {
             // would (correctly) hand its unclaimed range to someone else. That
             // would make the "stolen ranges" below the same range twice.
             handles.push(thread::spawn(move || {
-                let outcome = q.steal(&id, &mut t, 1, 1);
+                let outcome = q.steal(&mut t, 1, 1);
                 (id, outcome, t)
             }));
         }
@@ -2728,7 +2661,8 @@ mod tests {
         let q = TaskQueue::new([0..1, 100..200].into_iter());
         q.set_threads(2, 1, Some(&ex)).unwrap();
         // Worker 0 owns its own task and shares no cursor with anyone.
-        q.cancel_task(&ex.task_of(0), &0);
+        let v0 = ex.take_value_of(0);
+        q.cancel_task(&v0);
         assert!(ex.aborted().is_empty(), "nothing to abort without a twin");
         assert_eq!(
             q.inner.lock().running.len(),
@@ -2761,7 +2695,7 @@ mod tests {
 
         // Worker 0 speculatively aliases worker 1's cursor (5..10).
         let mut t0 = ex.drained_task_of(0);
-        assert_eq!(q.steal(&0, &mut t0, 10, 2), StealOutcome::Refilled);
+        assert_eq!(q.steal(&mut t0, 10, 2), StealOutcome::Refilled);
         let t0 = ex.rebind(0, t0);
         assert!(
             t0.same_cursor(&ex.task_of(1)),
@@ -2858,7 +2792,7 @@ mod tests {
 
         // No `set_threads`: only the survivor's refill can rescue the range.
         let mut t0 = ex.drained_task_of(0);
-        assert_eq!(q.steal(&0, &mut t0, 1, 1), StealOutcome::Refilled);
+        assert_eq!(q.steal(&mut t0, 1, 1), StealOutcome::Refilled);
         assert_eq!(t0.get(), 100..200, "the dead peer's range was stranded");
         let guard = q.inner.lock();
         assert_eq!(guard.running.len(), 1, "the dead entry was reaped");
@@ -2877,7 +2811,7 @@ mod tests {
 
         let mut t0 = ex.drained_task_of(0);
         // FIFO: the reaped range comes before the added one.
-        assert_eq!(q.steal(&0, &mut t0, 1, 1), StealOutcome::Refilled);
+        assert_eq!(q.steal(&mut t0, 1, 1), StealOutcome::Refilled);
         assert_eq!(t0.get(), 100..200);
         let guard = q.inner.lock();
         assert_eq!(guard.running.len(), 1);
@@ -2962,7 +2896,7 @@ mod tests {
         let _ = q.add(Task::new(100..110));
 
         let mut t = ex.drained_task_of(0);
-        assert_eq!(q.steal(&0, &mut t, 1, 1), StealOutcome::Refilled);
+        assert_eq!(q.steal(&mut t, 1, 1), StealOutcome::Refilled);
         assert_eq!(t.get(), 100..110);
         assert!(q.inner.lock().running[0].0.is_alive());
     }

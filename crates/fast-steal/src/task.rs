@@ -11,7 +11,7 @@ extern crate alloc;
 use alloc::sync::Arc;
 use core::{
     fmt,
-    ops::{Deref, Range},
+    ops::Range,
     sync::atomic::{AtomicBool, Ordering},
 };
 use portable_atomic::AtomicU128;
@@ -46,7 +46,11 @@ pub struct Task {
 }
 
 /// The unit of work a registered worker owns: a [`Task`] plus that worker's
-/// lifetime.
+/// lifetime, and the only type that can claim from the cursor.
+///
+/// [`Task`] handles observe progress (and are what the queue registers), but
+/// [`safe_add_start`](ArmedTask::safe_add_start) lives here: an observer must not
+/// be able to advance a worker's cursor.
 ///
 /// The queue builds one for every worker it starts — on
 /// [`set_threads`](crate::TaskQueue::set_threads) growth and on
@@ -126,6 +130,67 @@ impl ArmedTask {
     pub fn handle(&self) -> Task {
         self.task.clone()
     }
+    /// Returns the current `start..end` range of the unit this worker owns.
+    ///
+    /// Same atomic snapshot as [`Task::get`]; present here so the worker need not
+    /// go through a borrowed handle at all.
+    #[must_use]
+    pub fn get(&self) -> Range<u64> {
+        self.task.get()
+    }
+    /// Atomically advances `start` to `min(start + bias, end)`, but only if that
+    /// makes forward progress; then reports the slice that was claimed.
+    ///
+    /// This is the only place claiming lives: [`Task`] deliberately has no such
+    /// method, so an observing handle cannot advance a worker's cursor.
+    ///
+    /// Returns [`Claim::Last`] when the claimed slice consumed the rest of the
+    /// range and [`Claim::Span`] when work still remains after it. Whether the
+    /// end was reached is decided inside the compare-and-swap that produced the
+    /// slice, so it describes the end *as of that claim* without a second load
+    /// that another worker could have overtaken. Later splits only shrink `end`
+    /// to a value not below `span.end`, so a `Last` claim stays the last one.
+    ///
+    /// Returns [`Claim::Exhausted`] when there is nothing to claim. `start` must
+    /// be a cursor value the caller actually observed via [`get`](ArmedTask::get);
+    /// a `start` that runs *ahead* of the task's real cursor is refused because
+    /// honouring it would skip work no worker ever executed, and a `start` that
+    /// would not move the cursor (no progress, a zero bias) is refused for the
+    /// same reason — neither is an error, the caller simply has nothing to do.
+    /// A *stale* `start` is still accepted, but the returned span then begins at
+    /// the real cursor and is shorter than `bias` — always consume the reported
+    /// span, never assume `start..start + bias`.
+    #[must_use]
+    pub fn safe_add_start(&self, start: u64, bias: u64) -> Claim {
+        let new_start = start.saturating_add(bias);
+        let mut old_state = self.task.inner.state.load(Ordering::Acquire);
+        loop {
+            let mut range = Task::unpack(old_state);
+            if start > range.start {
+                // The caller's cursor runs ahead of reality: accepting it would
+                // jump over `range.start..start`, silently discarding work.
+                break Claim::Exhausted;
+            }
+            let new_start = new_start.min(range.end);
+            if new_start <= range.start {
+                break Claim::Exhausted;
+            }
+            let span = range.start..new_start;
+            let last = new_start == range.end;
+            range.start = new_start;
+            let new_state = Task::pack(range);
+            match self.task.inner.state.compare_exchange_weak(
+                old_state,
+                new_state,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) if last => break Claim::Last(span),
+                Ok(_) => break Claim::Span(span),
+                Err(x) => old_state = x,
+            }
+        }
+    }
     /// The inner [`Task`] handle, for queue code that compares or borrows it.
     pub(crate) const fn as_task(&self) -> &Task {
         &self.task
@@ -140,15 +205,6 @@ impl ArmedTask {
     /// old cursor; the queue re-takes [`handle`](ArmedTask::handle) after it.
     pub(crate) fn share_state(&mut self, peer: &Task) {
         self.task = Task::with_alive(peer.inner.state.clone(), self.task.inner.alive.clone());
-    }
-}
-
-impl Deref for ArmedTask {
-    type Target = Task;
-    /// Cursor and identity access goes through the inner handle; owning the
-    /// worker's lifetime is this type's only addition.
-    fn deref(&self) -> &Task {
-        &self.task
     }
 }
 
@@ -173,8 +229,9 @@ struct TaskInner {
     /// Atomic state packing `start` (high 64 bits) and `end` (low 64 bits).
     ///
     /// Private to this module, as is [`TaskInner`] itself: the only way in is
-    /// through [`Task`]'s accessors ([`Task::get`], [`Task::safe_add_start`],
-    /// ...), which is what keeps the packed encoding an implementation detail.
+    /// through [`Task`]'s accessors ([`Task::get`],
+    /// [`ArmedTask::safe_add_start`]), which is what keeps the packed encoding an
+    /// implementation detail.
     state: Arc<AtomicU128>,
     /// `true` while the [`ArmedTask`] that owns this identity is alive, i.e.
     /// while a worker is registered against it; `false` for an identity that was
@@ -182,7 +239,7 @@ struct TaskInner {
     alive: Arc<AtomicBool>,
 }
 
-/// What one call to [`Task::safe_add_start`] got out of the range.
+/// What one call to [`ArmedTask::safe_add_start`] got out of the range.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Claim {
     /// Claimed this slice; work may still remain after it.
@@ -254,56 +311,6 @@ impl Task {
     #[must_use]
     pub(crate) fn start(&self) -> u64 {
         (self.inner.state.load(Ordering::Acquire) >> 64) as u64
-    }
-    /// Atomically advances `start` to `min(start + bias, end)`, but only if that
-    /// makes forward progress; then reports the slice that was claimed.
-    ///
-    /// Returns [`Claim::Last`] when the claimed slice consumed the rest of the
-    /// range and [`Claim::Span`] when work still remains after it. Whether the
-    /// end was reached is decided inside the compare-and-swap that produced the
-    /// slice, so it describes the end *as of that claim* without a second load
-    /// that another worker could have overtaken. Later splits only shrink `end`
-    /// to a value not below `span.end`, so a `Last` claim stays the last one.
-    ///
-    /// Returns [`Claim::Exhausted`] when there is nothing to claim. `start` must
-    /// be a cursor value the caller actually observed via [`get`](Task::get); a
-    /// `start` that runs *ahead* of the task's real cursor is refused because
-    /// honouring it would skip work no worker ever executed, and a `start` that
-    /// would not move the cursor (no progress, a zero bias) is refused for the
-    /// same reason — neither is an error, the caller simply has nothing to do.
-    /// A *stale* `start` is still accepted, but the returned span then begins at
-    /// the real cursor and is shorter than `bias` — always consume the reported
-    /// span, never assume `start..start + bias`.
-    #[must_use]
-    pub fn safe_add_start(&self, start: u64, bias: u64) -> Claim {
-        let new_start = start.saturating_add(bias);
-        let mut old_state = self.inner.state.load(Ordering::Acquire);
-        loop {
-            let mut range = Self::unpack(old_state);
-            if start > range.start {
-                // The caller's cursor runs ahead of reality: accepting it would
-                // jump over `range.start..start`, silently discarding work.
-                break Claim::Exhausted;
-            }
-            let new_start = new_start.min(range.end);
-            if new_start <= range.start {
-                break Claim::Exhausted;
-            }
-            let span = range.start..new_start;
-            let last = new_start == range.end;
-            range.start = new_start;
-            let new_state = Self::pack(range);
-            match self.inner.state.compare_exchange_weak(
-                old_state,
-                new_state,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) if last => break Claim::Last(span),
-                Ok(_) => break Claim::Span(span),
-                Err(x) => old_state = x,
-            }
-        }
     }
     /// Returns the current end of the work range (the low 64 bits of the atomic
     /// state).
@@ -511,7 +518,7 @@ mod tests {
 
     #[test]
     fn test_safe_add_start_no_progress() {
-        let task = Task::new(10..20);
+        let task = ArmedTask::new(10..20);
         // bias 0 -> start does not advance
         assert_eq!(task.safe_add_start(10, 0), Claim::Exhausted);
         // bias would not exceed current start
@@ -520,19 +527,18 @@ mod tests {
 
     #[test]
     fn test_safe_add_start_claims_span() {
-        let task = Task::new(10..20);
+        let task = ArmedTask::new(10..20);
         let claim = task.safe_add_start(10, 5);
         assert_eq!(claim, Claim::Span(10..15));
-        assert_eq!(task.start(), 15);
-        assert_eq!(task.remain(), 5);
+        assert_eq!(task.get(), 15..20);
     }
 
     #[test]
     fn test_safe_add_start_capped_at_end() {
-        let task = Task::new(10..12);
+        let task = ArmedTask::new(10..12);
         let claim = task.safe_add_start(10, 100);
         assert_eq!(claim, Claim::Last(10..12));
-        assert_eq!(task.remain(), 0);
+        assert_eq!(task.get(), 12..12);
     }
 
     #[test]
@@ -550,7 +556,7 @@ mod tests {
     fn armed_marks_only_the_value_that_carries_the_lifetime() {
         let armed = ArmedTask::new(1..10);
         let observer = armed.handle();
-        assert!(armed.is_alive());
+        assert!(armed.as_task().is_alive());
         assert!(observer.is_alive(), "a handle shares the identity's flag");
         drop(armed);
         assert!(
@@ -632,14 +638,18 @@ mod tests {
 
     #[test]
     fn safe_add_start_survives_contention() {
-        // Contention forces the CAS in `safe_add_start` to fail and retry.
-        let task = Arc::new(Task::new(0..2_000));
+        // Contention forces the CAS in `safe_add_start` to fail and retry. Each
+        // thread owns its own `ArmedTask` -- the only thing that may claim --
+        // while all of them share the same progress cursor through
+        // `share_state`, exactly like speculative twins.
+        let cursor = Task::new(0..2_000);
         let mut handles = Vec::new();
         for _ in 0..4 {
-            let t = task.clone();
+            let mut t = ArmedTask::new(0..0);
+            t.share_state(&cursor);
             handles.push(thread::spawn(move || {
                 loop {
-                    let s = t.start();
+                    let s = t.get().start;
                     if s >= 2_000 {
                         break;
                     }
@@ -653,8 +663,8 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
-        assert_eq!(task.get(), 2_000..2_000);
-        assert_eq!(task.remain(), 0);
+        assert_eq!(cursor.get(), 2_000..2_000);
+        assert_eq!(cursor.remain(), 0);
     }
 
     #[test]
@@ -736,24 +746,23 @@ mod tests {
     /// so it claims the whole remaining range.
     #[test]
     fn safe_add_start_saturates_on_u64_overflow() {
-        let task = Task::new(0..u64::MAX);
+        let task = ArmedTask::new(0..u64::MAX);
         let claim = task.safe_add_start(0, u64::MAX);
         assert_eq!(claim, Claim::Last(0..u64::MAX));
         assert_eq!(task.get(), u64::MAX..u64::MAX);
-        assert_eq!(task.remain(), 0);
 
         // Saturation at a non-zero cursor still clamps at `end`, never beyond.
-        let task = Task::new((u64::MAX - 5)..u64::MAX);
+        let task = ArmedTask::new((u64::MAX - 5)..u64::MAX);
         let claim = task.safe_add_start(u64::MAX - 5, u64::MAX);
         assert_eq!(claim, Claim::Last((u64::MAX - 5)..u64::MAX));
-        assert_eq!(task.remain(), 0);
+        assert_eq!(task.get(), u64::MAX..u64::MAX);
     }
 
     /// A `start` ahead of the real cursor is rejected and leaves the task
     /// untouched, so no work is silently skipped.
     #[test]
     fn safe_add_start_rejects_caller_start_ahead_of_cursor() {
-        let task = Task::new(0..100);
+        let task = ArmedTask::new(0..100);
         // Caller asks to advance 1 step "from 50", but the cursor is at 0.
         assert_eq!(task.safe_add_start(50, 1), Claim::Exhausted);
         assert_eq!(task.get(), 0..100, "a rejected call must not mutate state");
@@ -775,7 +784,7 @@ mod tests {
     /// `start..start + bias`.
     #[test]
     fn safe_add_start_span_shrinks_when_caller_start_is_stale() {
-        let task = Task::new(0..100);
+        let task = ArmedTask::new(0..100);
         assert_eq!(task.safe_add_start(0, 5), Claim::Span(0..5)); // cursor -> 5
         let claim = task.safe_add_start(3, 5); // stale 3, target 8
         assert_eq!(
@@ -783,7 +792,7 @@ mod tests {
             Claim::Span(5..8),
             "span must start at the real cursor, not the stale one"
         );
-        assert_eq!(task.start(), 8);
+        assert_eq!(task.get(), 8..100);
     }
 
     /// `is_alive` follows the worker's own lifetime, independent of how many
@@ -798,7 +807,7 @@ mod tests {
         // not flip the twin's flag.
         let victim = ArmedTask::new(0..10);
         let mut twin = ArmedTask::new(0..0);
-        twin.share_state(&victim);
+        twin.share_state(victim.as_task());
         let twin_observer = twin.handle();
         drop(victim);
         assert!(
@@ -853,7 +862,7 @@ mod tests {
     fn armed_task_new_builds_the_cursor_and_marks_the_worker_alive() {
         let armed = ArmedTask::new(3..9);
         assert_eq!(armed.get(), 3..9);
-        assert!(armed.is_alive());
+        assert!(armed.as_task().is_alive());
 
         let observer = armed.handle();
         assert!(observer.is_alive());
