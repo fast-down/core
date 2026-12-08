@@ -59,6 +59,8 @@ pub fn push_queue_slots(requested: usize) -> usize {
 /// earlier attempt reached; everything else counts against `max`, whichever way
 /// the attempt ended: a failed `pull` request, an irrecoverable stream error, or
 /// a stream that ended early after a previous attempt had written further.
+/// `max` consecutive unproductive attempts are tolerated; the next one ends the
+/// session, so `1` allows a single retry.
 ///
 /// Only [`Sequential`] keeps this bound. A concurrent worker re-requests its
 /// range without an attempt limit, exactly as the session did before the two
@@ -70,7 +72,8 @@ pub struct Attempts {
 }
 
 impl Attempts {
-    /// Start counting from zero with at most `max` unproductive restarts.
+    /// Start counting from zero and tolerate at most `max` consecutive
+    /// unproductive restarts: the `max + 1`-th one ends the session.
     ///
     /// `max` of `0` disables the bound and leaves the stall watchdog as the only
     /// terminating condition.
@@ -89,7 +92,9 @@ impl Attempts {
 
     /// Record a finished attempt and report whether the session must give up.
     ///
-    /// Cancels `token` when the bound is hit, so the caller only has to return.
+    /// The first `max` consecutive unproductive attempts are allowed to retry;
+    /// the one that takes the count past `max` gives up. Cancels `token` when
+    /// that happens, so the caller only has to return.
     pub fn note(&mut self, downloaded: u64, token: &CancellationToken) -> bool {
         if downloaded > self.furthest {
             self.furthest = downloaded;
@@ -97,7 +102,7 @@ impl Attempts {
             return false;
         }
         self.unproductive = self.unproductive.saturating_add(1);
-        if self.max != 0 && self.unproductive >= self.max {
+        if self.max != 0 && self.unproductive > self.max {
             token.cancel();
             return true;
         }
@@ -272,7 +277,8 @@ pub struct Sequential<R: Puller, WE: Send + Unpin + 'static> {
     pub token: CancellationToken,
     /// Delay before retrying a failed pull or restarting an early-ended stream.
     pub retry_gap: Duration,
-    /// Consecutive unproductive restarts left before the session gives up.
+    /// Consecutive-unproductive-restart counter; the session gives up when it
+    /// passes the configured tolerance.
     pub attempts: Attempts,
     /// Bytes delivered by the attempt in progress; reset at every claim.
     pub downloaded: u64,
@@ -325,6 +331,16 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
             match stream.try_next().await {
                 Ok(Some(chunk)) => {
                     if chunk.is_empty() {
+                        // A chunk that carries no bytes is not progress, and a
+                        // source may legally deliver an endless run of them.
+                        // Cancellation is the supervisor's `abort` of the pull
+                        // task, and that only lands at a suspension point, so
+                        // this yield is what lets it in; it also keeps a
+                        // single-threaded runtime scheduling the watchdog and
+                        // the caller. There is deliberately no token check here:
+                        // the sequential engine is stopped by abort, not by a
+                        // cancellation token it polls itself.
+                        tokio::task::yield_now().await;
                         continue;
                     }
                     let len = chunk.len() as u64;
@@ -333,7 +349,14 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
                         .tx
                         .send(Event::PullProgress(SEQUENTIAL_ID, span.clone()));
                     self.clock.beat();
-                    let _ = self.tx_push.send((span, chunk)).await;
+                    if self.tx_push.send((span, chunk)).await.is_err() {
+                        // The driver is gone (cancelled, panicked, or its
+                        // receiver dropped), so no chunk can reach the sink
+                        // any more. Keep reading the rest of the source and the
+                        // session's byte counters would keep moving in a loop
+                        // that has nowhere to deliver; stop instead.
+                        return Outcome::Done;
+                    }
                     self.downloaded += len;
                 }
                 Ok(None) => {
@@ -450,12 +473,9 @@ impl<R: Puller, WE: Send + Unpin + 'static> Shared<R, WE> {
             let current = self.task.get();
             if current.start >= current.end {
                 let current_min = self.min_chunk_size.load(Ordering::Relaxed);
-                let outcome = self.task_queue.steal(
-                    &self.id,
-                    &mut self.task,
-                    current_min,
-                    self.max_speculative,
-                );
+                let outcome =
+                    self.task_queue
+                        .steal(&mut self.task, current_min, self.max_speculative);
                 match outcome {
                     // Fresh work is registered against this worker: re-read the
                     // cursor and issue the request the claim now holds.
@@ -472,14 +492,13 @@ impl<R: Puller, WE: Send + Unpin + 'static> Shared<R, WE> {
                         let _ = self.tx.send(Event::Finished(self.id));
                         return Next::Done;
                     }
-                    // Not "no work": this worker is not, or is no longer, the
-                    // queue's registration for the task it holds. A shrink
-                    // reclaimed the range into `waiting`, where a survivor can
-                    // pick it up; an `is_self` mismatch leaves it there too, but
-                    // with nobody downloading it; a task mismatch means the
-                    // caller is confused about what it owns. Either way the
-                    // range is not this worker's to report, so it must not be
-                    // `Finished`, and the worker leaves.
+                    // Not "no work": this worker's `ArmedTask` has no
+                    // registration any more. A shrink reclaimed the range into
+                    // `waiting`, where a survivor can pick it up; a worker that
+                    // already left (a failed steal) leaves it there too, but with
+                    // nobody downloading it. Either way the range is not this
+                    // worker's to report, so it must not be `Finished`, and the
+                    // worker leaves.
                     StealOutcome::Unregistered => return Next::Done,
                 }
             }
@@ -573,7 +592,7 @@ struct StreamCtx<'a, E: 'static, WE: 'static> {
     task: &'a ArmedTask,
     /// Queue the completed range is deregistered from.
     task_queue: &'a TaskQueue<TokioHandle>,
-    /// This worker's id, used in events and in queue calls.
+    /// This worker's id, used in events.
     id: usize,
     /// Session event channel.
     tx: &'a MTx<mpmc::List<Event<E, WE>>>,
@@ -620,6 +639,14 @@ where
         match t {
             Ok(Some(mut chunk)) => {
                 if chunk.is_empty() {
+                    // Same rule as the sequential engine: an always-ready source
+                    // of empty chunks must not keep this task inside one poll.
+                    // Cancellation arrives through `worker_token` at the
+                    // `select!` above (a supervisor aborts this task, which
+                    // cancels its token); this yield is only what lets the
+                    // runtime — or a single-core one — run that canceller, the
+                    // watchdog and the other workers.
+                    tokio::task::yield_now().await;
                     continue;
                 }
                 let len = chunk.len() as u64;
@@ -627,24 +654,32 @@ where
                     Claim::Span(span) => (span, false),
                     Claim::Last(span) => (span, true),
                     Claim::Exhausted => {
-                        // Nothing is claimable. Two shapes reach this arm:
+                        // Nothing is claimable. Two conditions end the attempt
+                        // here; both mean every byte this body still holds lies
+                        // outside the worker's range.
                         //
-                        // * a speculative twin advanced the shared cursor past
-                        //   our local one (`start < end`); the bytes we just read
-                        //   are already accounted for, but a later chunk can still
-                        //   map to a span the twin has not taken, so keep reading;
-                        // * the range itself is empty (`start >= end`): a twin
-                        //   drained it to the end, or a steal split the remaining
-                        //   half away, and our catch-up cursor has reached what is
-                        //   left of `end`. `safe_add_start` only refuses a local
-                        //   start that runs *ahead* of the shared cursor, so here
-                        //   `start == range.start == end`, i.e. every byte the body
-                        //   still holds lies outside this range — the twin
-                        //   delivered it or the split owns it. Reading it would
-                        //   only download it a second time and delay the claim
-                        //   that finds fresh work, so end the attempt cleanly. The
-                        //   puller itself is not at fault, hence no rebuild.
-                        if start >= ctx.task.get().end {
+                        // * The range itself is empty (`range.start >=
+                        //   range.end`): a twin drained it to the end, or a
+                        //   steal split the rest away. `safe_add_start` refuses
+                        //   any claim against an empty range, so the local
+                        //   cursor is irrelevant — there is no span a later
+                        //   chunk could be claimed into, whatever `start` says.
+                        //   (The local cursor is often still far behind: it only
+                        //   advances per delivered chunk, and the twin can be
+                        //   several chunks ahead.)
+                        // * The local cursor has caught up with the shared end
+                        //   (`start >= range.end`): the remaining bytes belong
+                        //   to a split or were already delivered.
+                        //
+                        // Either way reading on would download bytes a second
+                        // time and delay the claim that finds fresh work, so end
+                        // the attempt cleanly. The puller itself is not at
+                        // fault, hence no rebuild. A non-empty range whose
+                        // *start* moved past our local cursor is a twin that
+                        // simply overtook us: it can still leave spans we may
+                        // claim, so that case keeps reading.
+                        let cursor = ctx.task.get();
+                        if cursor.start >= cursor.end || start >= cursor.end {
                             return StreamExit::Claim { rebuild: false };
                         }
                         start += len;
@@ -652,7 +687,7 @@ where
                     }
                 };
                 if last {
-                    ctx.task_queue.cancel_task(ctx.task, &ctx.id);
+                    ctx.task_queue.cancel_task(ctx.task);
                 }
                 #[allow(clippy::cast_possible_truncation)]
                 let slice_span = (span.start - start) as usize..(span.end - start) as usize;
@@ -719,7 +754,12 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_PUSH_QUEUE_SLOTS, push_queue_slots};
+    use super::*;
+    use futures::Stream;
+    use std::convert::Infallible;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
 
     #[test]
     fn push_queue_slots_clamps_both_ends() {
@@ -731,5 +771,183 @@ mod tests {
         // The channel's own bound (`u32::MAX` slots) is about 256 GiB of
         // preallocated slots; a typo must not reach it.
         assert_eq!(push_queue_slots(usize::MAX), MAX_PUSH_QUEUE_SLOTS);
+    }
+
+    // ---------------------------------------------------------------------
+    // Terminating the sequential pull without a session around it.
+    //
+    // `Mode::drive` is driven directly so the pull loop's own termination
+    // conditions (cancellation and a closed push queue) are observed without
+    // the supervisor's force-abort, which would hide them.
+    // ---------------------------------------------------------------------
+
+    /// What the direct puller's stream yields.
+    #[derive(Clone)]
+    enum Shape {
+        /// `chunks` chunks of two bytes.
+        Data(usize),
+        /// Empty chunks, cancelling `token` while polling chunk `cancel_after`.
+        Empty {
+            token: CancellationToken,
+            cancel_after: usize,
+            /// Bounded stand-in for an endless source: the stream ends here so a
+            /// test that drives the engine directly always terminates.
+            limit: usize,
+        },
+    }
+
+    #[derive(Clone)]
+    struct DirectPuller {
+        shape: Shape,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl Puller for DirectPuller {
+        type Error = Infallible;
+        type Prefetched = ();
+
+        fn pull(
+            &mut self,
+            _range: Option<&ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
+        ) -> impl Future<Output = crate::PullResult<impl PullStream<Self::Error>, Self::Error>> + Send
+        {
+            std::future::ready(Ok(DirectStream {
+                shape: self.shape.clone(),
+                reads: self.reads.clone(),
+            }))
+        }
+    }
+
+    struct DirectStream {
+        shape: Shape,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl Stream for DirectStream {
+        type Item = crate::PullResult<Bytes, Infallible>;
+
+        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let this = self.get_mut();
+            let n = this.reads.fetch_add(1, Ordering::SeqCst) + 1;
+            match &this.shape {
+                Shape::Data(chunks) => {
+                    if n > *chunks {
+                        Poll::Ready(None)
+                    } else {
+                        Poll::Ready(Some(Ok(Bytes::from_static(b"ab"))))
+                    }
+                }
+                Shape::Empty {
+                    token,
+                    cancel_after,
+                    limit,
+                } => {
+                    if n > *limit {
+                        return Poll::Ready(None);
+                    }
+                    if n == *cancel_after {
+                        // Cancelled from inside the stream, so the pull loop
+                        // passes the cancellation point with no external timing
+                        // involved.
+                        token.cancel();
+                    }
+                    Poll::Ready(Some(Ok(Bytes::new())))
+                }
+            }
+        }
+    }
+
+    type DirectEvents = crossfire::MAsyncRx<mpmc::List<Event<Infallible, ()>>>;
+
+    fn drive_sequential(
+        shape: Shape,
+        reads: Arc<AtomicUsize>,
+        tx_push: AsyncTx<spsc::Array<(ProgressEntry, Bytes)>>,
+        token: CancellationToken,
+    ) -> (Mode<DirectPuller, ()>, DirectEvents) {
+        let (tx, rx) = mpmc::unbounded_async::<Event<Infallible, ()>>();
+        let mode = Mode::Sequential(Sequential {
+            puller: DirectPuller { shape, reads },
+            prefetched: None,
+            tx,
+            tx_push,
+            clock: Arc::new(ProgressClock::new()),
+            token,
+            retry_gap: Duration::ZERO,
+            attempts: Attempts::new(0),
+            downloaded: 0,
+        });
+        (mode, rx)
+    }
+
+    #[tokio::test]
+    async fn an_always_ready_empty_stream_ends_at_its_own_limit() {
+        // An empty chunk is not progress, and a source may legally deliver an
+        // endless run of them. The sequential loop no longer polls a
+        // cancellation token (cancellation is the supervisor aborting the pull
+        // task, which lands at the empty-chunk branch's `yield_now`); the stream
+        // itself ends after `limit` chunks, so the loop must stop there rather
+        // than hang. That it ignores the token is deliberate: `abort` is the
+        // cancellation mechanism, and the single-engine test of that lives in
+        // `engine::single`.
+        let reads = Arc::new(AtomicUsize::new(0));
+        let token = CancellationToken::new();
+        let shape = Shape::Empty {
+            token: token.clone(),
+            cancel_after: 3,
+            limit: 200,
+        };
+        let (tx_push, _rx_push) = spsc::bounded_async_blocking::<(ProgressEntry, Bytes)>(4);
+        let (mut mode, _events) = drive_sequential(shape, reads.clone(), tx_push, token.clone());
+        tokio::time::timeout(Duration::from_secs(5), mode.drive())
+            .await
+            .expect("an empty-chunk loop must end at the stream's own bound");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            201,
+            "the loop reads every chunk up to the stream's end (the token is not polled)"
+        );
+        assert!(
+            token.is_cancelled(),
+            "the stream cancelled the token, and the loop simply did not watch it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_push_queue_stops_the_sequential_pull() {
+        // The write driver exits (cancel, panic, or a dropped receiver) and the
+        // push queue disconnects. Every later `send` fails, so reading on would
+        // pull the rest of the source into a queue nobody drains — and the
+        // session's event channel could not close while this task lives.
+        let reads = Arc::new(AtomicUsize::new(0));
+        let token = CancellationToken::new();
+        let shape = Shape::Data(1_000);
+        let (tx_push, rx_push) = spsc::bounded_async_blocking::<(ProgressEntry, Bytes)>(4);
+        // The driver is gone: close the receiving end before the pull starts.
+        drop(rx_push);
+        let (mut mode, events) = drive_sequential(shape, reads.clone(), tx_push, token.clone());
+        tokio::time::timeout(Duration::from_secs(5), mode.drive())
+            .await
+            .expect("a disconnected push queue must end the pull");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "the first failed send must stop the pull instead of draining the source"
+        );
+        assert!(
+            !token.is_cancelled(),
+            "a closed queue is a driver exit, not a cancellation"
+        );
+        let mut finished = false;
+        while let Ok(event) = events.try_recv() {
+            if matches!(event, Event::Finished(_)) {
+                finished = true;
+            }
+        }
+        assert!(
+            !finished,
+            "a driven-out session reports no `Finished`, exactly like a cancelled one"
+        );
     }
 }

@@ -14,7 +14,7 @@ use crate::engine;
 use crate::engine::write::{self, PUSH_POLL, Received};
 use crate::session::clock::ProgressClock;
 use crate::session::panic::PanicGuard;
-use crate::session::watch::spawn_stall_watch;
+use crate::session::watch::{FlushGuard, spawn_stall_watch};
 use crate::{DownloadResult, Event, ProgressEntry, Puller, Pusher, multi::TokioExecutor};
 use bytes::Bytes;
 use core::time::Duration;
@@ -68,8 +68,8 @@ pub struct DownloadOptions {
     ///
     /// [`Duration::ZERO`] disables the guard.
     pub stall_timeout: Duration,
-    /// How many consecutive restarts may fail to beat the furthest byte reached
-    /// before the session is cancelled.
+    /// How many consecutive unproductive restarts are tolerated before the
+    /// session is cancelled.
     ///
     /// A pull error that leaves the stream unusable abandons the attempt and
     /// restarts it from byte 0, because a server without range support has no
@@ -79,9 +79,10 @@ pub struct DownloadOptions {
     /// stream that simply ends early. Every delivered chunk still counts as
     /// progress for [`stall_timeout`](Self::stall_timeout), so a source that
     /// keeps sending the same prefix and failing would otherwise restart
-    /// forever. Once this many consecutive restarts do not get past the
-    /// furthest attempt, the session is cancelled and `is_aborted()` reports the
-    /// truncated download.
+    /// forever. After `max` consecutive unproductive restarts, the session
+    /// stays alive for one more attempt; when *that* one also makes no progress
+    /// the session is cancelled and `is_aborted()` reports the truncated
+    /// download. `1` therefore means "one retry", and the default allows three.
     ///
     /// `0` disables the bound: the restarts are then limited only by
     /// [`stall_timeout`](Self::stall_timeout), which a source that delivers
@@ -113,9 +114,10 @@ pub struct DownloadOptions {
 /// ended stream only ends the pull attempt and the same range is requested again.
 ///
 /// An irrecoverable pull error abandons the attempt and restarts it from byte 0
-/// (there is no cursor to resume from on a server without Range support). After
+/// (there is no cursor to resume from on a server without Range support). Once
+/// more than
 /// [`max_unproductive_attempts`](DownloadOptions::max_unproductive_attempts)
-/// consecutive restarts that do not get past the furthest attempt so far, the
+/// consecutive restarts fail to get past the furthest attempt so far, the
 /// session is cancelled instead of retrying forever; `is_aborted()` then reports
 /// the truncated download.
 ///
@@ -149,6 +151,9 @@ pub fn download_single<R: Puller, W: Pusher>(
     let (tx, event_chain) = mpmc::unbounded_async();
     let clock = Arc::new(ProgressClock::new());
     let watch_stop = CancellationToken::new();
+    // Shared with the watchdog: the final flush and a stall decision are
+    // mutually exclusive (see [`FlushGuard`]).
+    let flush_guard = Arc::new(FlushGuard::new());
     pusher.set_listener({
         let tx = tx.clone();
         let clock = clock.clone();
@@ -172,6 +177,7 @@ pub fn download_single<R: Puller, W: Pusher>(
         let watch_stop = watch_stop.clone();
         let tx = tx.clone();
         let clock = clock.clone();
+        let flush_guard = flush_guard.clone();
         move || {
             let _ = push_thread.set(std::thread::current());
             // The write driver's own panic guard. A panic here must abort the
@@ -190,6 +196,7 @@ pub fn download_single<R: Puller, W: Pusher>(
                 clock: &clock,
                 token: &token,
                 watch_stop: &watch_stop,
+                guard: &flush_guard,
                 retry_gap: options.retry_gap,
                 stall_timeout: options.stall_timeout,
             }
@@ -292,6 +299,7 @@ pub fn download_single<R: Puller, W: Pusher>(
         watch_stop,
         clock,
         options.stall_timeout,
+        flush_guard,
     );
     DownloadResult::new(event_chain, None, token, None)
 }
@@ -407,6 +415,79 @@ mod tests {
     // reaches the inner sink — an invariant the bare `MemPusher` test above
     // cannot establish (for `MemPusher` every `push` is already committed).
     // -------------------------------------------------------------------------
+
+    /// A source whose stream is always ready and always empty, forever.
+    ///
+    /// This is a legal [`PullStream`]: the trait puts no lower bound on a
+    /// chunk. `try_next` never returns `Pending`, so without an explicit yield
+    /// in the empty-chunk branch the pull task would stay inside one poll and
+    /// never observe `abort()`.
+    #[derive(Debug, Clone)]
+    struct EmptyForeverPuller;
+
+    struct EmptyForeverStream;
+
+    impl futures::Stream for EmptyForeverStream {
+        type Item = crate::PullResult<Bytes, std::convert::Infallible>;
+
+        fn poll_next(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            std::task::Poll::Ready(Some(Ok(Bytes::new())))
+        }
+    }
+
+    impl crate::Puller for EmptyForeverPuller {
+        type Error = std::convert::Infallible;
+        type Prefetched = ();
+
+        fn pull(
+            &mut self,
+            _range: Option<&crate::ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
+        ) -> impl Future<
+            Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
+        > + Send {
+            std::future::ready(Ok(EmptyForeverStream))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_sequential_abort_ends_an_always_ready_empty_stream() {
+        // Regression: the empty-chunk branch used to `continue` without any
+        // await, so the pull task never left a single poll. Cancellation is
+        // cooperative (`JoinHandle::abort` only lands at a suspension point), so
+        // `abort()` could not end the session and the event channel never
+        // closed — the caller's drain hung forever.
+        let result = download_single(
+            EmptyForeverPuller,
+            None,
+            MemPusher::with_capacity(0),
+            DownloadOptions {
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 16,
+                // Nothing beats the clock, so only the abort can end the session
+                // within the test's timeout.
+                stall_timeout: Duration::from_secs(60),
+                max_unproductive_attempts: 0,
+            },
+        );
+
+        // Give the pull task time to enter its loop; an always-ready empty
+        // stream then keeps it there.
+        sleep(Duration::from_millis(50)).await;
+        result.abort();
+        assert!(result.is_aborted());
+
+        // The session must end promptly: the pull task is the last holder of
+        // the event sender.
+        timeout(Duration::from_secs(5), async {
+            while result.event_chain().recv().await.is_ok() {}
+        })
+        .await
+        .expect("an always-ready empty stream must end on abort");
+    }
 
     /// A [`Puller`] that stalls for `delay` before yielding any data, so a test
     /// can deterministically abort *mid-flight* — after the push driver has
@@ -1106,9 +1187,10 @@ mod tests {
             "giving up on an unproductive restart is not an end-of-work exit, so no \
              `Finished` may be reported (the session is aborted instead)"
         );
-        // The first attempt makes progress; the next three do not, so the fourth
-        // one ends the session.
-        assert_eq!(attempts.load(Ordering::SeqCst), 4);
+        // The first attempt makes progress; the next four do not, and the fourth
+        // unproductive one takes the count past `max = 3`, so it ends the
+        // session (attempts 1 + 4).
+        assert_eq!(attempts.load(Ordering::SeqCst), 5);
     }
 
     /// A puller whose attempts are scripted: each call serves a prefix of one of
@@ -1307,7 +1389,10 @@ mod tests {
             "an early end that gives up is not an end-of-work exit, so no `Finished` \
              may be reported (the session is aborted instead)"
         );
-        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        // Attempt 1 is productive; attempts 2 and 3 are the two unproductive
+        // restarts `max = 2` tolerates, and attempt 4's third unproductive one
+        // ends the session.
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
     }
 
     /// The stream type a failed request can name without producing any chunks.
@@ -1366,8 +1451,8 @@ mod tests {
         assert!(result.is_aborted());
         assert_eq!(
             attempts.load(Ordering::SeqCst),
-            3,
-            "the bound must end the session at the configured number of attempts"
+            4,
+            "three unproductive restarts are tolerated, and the fourth ends the session"
         );
     }
 

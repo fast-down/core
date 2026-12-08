@@ -4,7 +4,7 @@ use crate::engine;
 use crate::engine::write::{self, PUSH_POLL, Received};
 use crate::session::clock::ProgressClock;
 use crate::session::panic::PanicGuard;
-use crate::session::watch::spawn_stall_watch;
+use crate::session::watch::{FlushGuard, spawn_stall_watch};
 use crate::{DownloadResult, Event, ProgressEntry, Puller, Pusher, WorkerId};
 use bytes::Bytes;
 use core::{
@@ -199,6 +199,9 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
     let (tx, event_chain) = mpmc::unbounded_async();
     let clock = Arc::new(ProgressClock::new());
     let watch_stop = CancellationToken::new();
+    // Shared with the watchdog: the final flush and a stall decision are
+    // mutually exclusive (see [`FlushGuard`]).
+    let flush_guard = Arc::new(FlushGuard::new());
     pusher.set_listener({
         let tx = tx.clone();
         let clock = clock.clone();
@@ -223,6 +226,7 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
         let watch_stop = watch_stop.clone();
         let tx = tx.clone();
         let clock = clock.clone();
+        let flush_guard = flush_guard.clone();
         move || {
             let _ = push_thread.set(std::thread::current());
             // The write driver's own panic guard. A panic here must abort the
@@ -241,6 +245,7 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
                 clock: &clock,
                 token: &token,
                 watch_stop: &watch_stop,
+                guard: &flush_guard,
                 retry_gap: options.retry_gap,
                 stall_timeout: options.stall_timeout,
             }
@@ -315,7 +320,14 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
     };
     let task_queue = TaskQueue::new(tasks);
     let _ = task_queue.set_threads(options.concurrent, options.min_chunk_size, Some(&executor));
-    spawn_stall_watch(&tx, token.clone(), watch_stop, clock, options.stall_timeout);
+    spawn_stall_watch(
+        &tx,
+        token.clone(),
+        watch_stop,
+        clock,
+        options.stall_timeout,
+        flush_guard,
+    );
 
     DownloadResult::new(
         event_chain,
@@ -327,19 +339,20 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
 
 /// A [`Handle`] implementation whose cancellation is a worker-local
 /// [`CancellationToken`], itself a child of the session's root token.
+///
+/// It carries no worker id: the queue identifies a worker by the `ArmedTask` it
+/// owns, and the event `WorkerId` lives on the shared worker state instead.
 #[derive(Debug, Clone)]
 pub struct TokioHandle {
-    id: usize,
     token: CancellationToken,
 }
 impl Handle for TokioHandle {
-    type Id = usize;
     /// Cancels this worker's own token; the worker observes it at its next
     /// `select!`.
     ///
     /// **This must stay cooperative: only cancel the token, never terminate the
     /// worker's future.** `fast-steal` calls `abort` on a worker that may
-    /// already have claimed a span with `Task::safe_add_start` and not yet
+    /// already have claimed a span with `ArmedTask::safe_add_start` and not yet
     /// published it — `run_stream` reaches the end of a shared range and calls
     /// `TaskQueue::cancel_task` *before* it pushes its own last span, and a
     /// shrink can abort a worker in the middle of any span. The claim→publish
@@ -350,13 +363,6 @@ impl Handle for TokioHandle {
     /// again, so the file would silently lose a hole.
     fn abort(&mut self) {
         self.token.cancel();
-    }
-    /// Compares the id this handle was returned for; see [`Handle::is_self`].
-    ///
-    /// It is the queue's only registration key, so it must stay a pure
-    /// comparison: no lock, no allocation, no queue call.
-    fn is_self(&self, id: &Self::Id) -> bool {
-        self.id == *id
     }
 }
 
@@ -418,7 +424,7 @@ where
         let tx: Option<MTx<_>> = self.tx.upgrade();
         let tx_push: Option<MAsyncTx<_>> = self.tx_push.upgrade();
         let (Some(tx), Some(tx_push)) = (tx, tx_push) else {
-            return TokioHandle { id, token };
+            return TokioHandle { token };
         };
 
         let puller = self.puller.clone();
@@ -464,7 +470,7 @@ where
             let _panic_guard = PanicGuard(panic_token);
             mode.drive().await;
         });
-        TokioHandle { id, token }
+        TokioHandle { token }
     }
 }
 
@@ -2295,16 +2301,13 @@ mod tests {
     /// [`crate::engine::run_stream`] against it directly.
     struct RetainedTaskExecutor {
         task: Mutex<Option<ArmedTask>>,
-        next_id: AtomicUsize,
     }
 
     impl Executor for RetainedTaskExecutor {
         type Handle = TokioHandle;
         fn execute(&self, task: ArmedTask, _: TaskQueue<Self::Handle>) -> Self::Handle {
             *self.task.lock() = Some(task);
-            let id = self.next_id.fetch_add(1, Ordering::SeqCst);
             TokioHandle {
-                id,
                 token: CancellationToken::new(),
             }
         }
@@ -2323,7 +2326,6 @@ mod tests {
         let queue = TaskQueue::new(std::iter::once(0..100u64));
         let executor = RetainedTaskExecutor {
             task: Mutex::new(None),
-            next_id: AtomicUsize::new(0),
         };
         let _ = queue.set_threads(1, 1, Some(&executor));
         let task = executor
@@ -2359,9 +2361,12 @@ mod tests {
             cfg_retry_gap: Duration::ZERO,
         };
 
-        // What the victim's body still holds: chunks covering 40..100. Only the
-        // four needed to catch up with the emptied range may be read; the tail
-        // that belongs to the split must stay unread.
+        // What the victim's body still holds: chunks covering 40..100. The
+        // range was emptied by the twin, so the very first chunk already proves
+        // that nothing it holds is claimable; the rest of the body — including
+        // the tail that belongs to the split — must stay unread. Reading until
+        // the local cursor caught up (the old behaviour: four chunks) would
+        // download bytes a second time.
         let read = Arc::new(AtomicUsize::new(0));
         let counter = read.clone();
         let stream =
@@ -2379,7 +2384,7 @@ mod tests {
         );
         assert_eq!(
             read.load(Ordering::SeqCst),
-            4,
+            1,
             "the victim must stop at the emptied range instead of reading the stolen tail"
         );
     }

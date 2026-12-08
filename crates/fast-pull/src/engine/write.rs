@@ -14,6 +14,7 @@
 //! written.
 
 use crate::session::clock::ProgressClock;
+use crate::session::watch::FlushGuard;
 use crate::{Event, ProgressEntry, Pusher, WorkerId};
 use bytes::Bytes;
 use crossfire::{MTx, mpmc};
@@ -58,6 +59,8 @@ where
     pub token: &'a CancellationToken,
     /// Stall watchdog stop signal, cancelled once the final flush begins.
     pub watch_stop: &'a CancellationToken,
+    /// The flush/stall decision shared with the stall watchdog.
+    pub guard: &'a FlushGuard,
     /// Delay before retrying a rejected chunk.
     pub retry_gap: Duration,
     /// Give-up window for the final flush.
@@ -133,12 +136,21 @@ where
     /// `stall_timeout` has passed since the last progress.
     ///
     /// A flush error is normally permanent (full disk, EIO), so a session that
-    /// keeps failing ends instead of looping forever. `watch_stop` ends the
-    /// stall watchdog first: every pulled chunk has been handled and only the
-    /// flush is left, which the watchdog must not cut short. Retries are spaced
-    /// by `retry_gap` but never closer than [`FLUSH_RETRY_FLOOR`], and never
-    /// longer than what is left of the stall window, so the session gives up on
-    /// time even when `retry_gap` is huge.
+    /// keeps failing ends instead of looping forever.
+    ///
+    /// Entering the flush is a **claim** on the session's end, taken through
+    /// [`FlushGuard`] before anything else: the pull side delivered every chunk
+    /// and only the sink is left, which the stall watchdog must not cut short.
+    /// The watchdog makes its own claim from the same state, so exactly one of
+    /// the two wins even when its idle check and this entry race. A watchdog
+    /// that already cancelled the session wins: this flush then returns without
+    /// touching the sink, because a cancelled download must not be finalised
+    /// and the buffered bytes are discarded anyway. After a successful claim
+    /// [`watch_stop`](Self::watch_stop) ends the watchdog as a second signal.
+    ///
+    /// Retries are spaced by `retry_gap` but never closer than
+    /// [`FLUSH_RETRY_FLOOR`], and never longer than what is left of the stall
+    /// window, so the session gives up on time even when `retry_gap` is huge.
     ///
     /// The window restarts on every beat of the progress clock: a sink that
     /// keeps failing *after* persisting a prefix is still moving, exactly like a
@@ -152,6 +164,14 @@ where
     where
         W: Pusher<Error = E2>,
     {
+        // Serialise with the watchdog's stall decision. Claiming first is what
+        // makes "the flush has begun" and "the session is stalled" mutually
+        // exclusive; a failed claim means the watchdog already cancelled the
+        // session, so the sink must not be flushed and the buffered bytes are
+        // discarded.
+        if !self.guard.begin_flush() {
+            return;
+        }
         self.watch_stop.cancel();
         let retry_gap = self.retry_gap.max(FLUSH_RETRY_FLOOR);
         let mut first_failure: Option<Instant> = None;
@@ -237,11 +257,13 @@ mod tests {
         std::thread::sleep(stall_timeout + Duration::from_millis(100));
 
         let pushes = Arc::new(AtomicUsize::new(0));
+        let guard = FlushGuard::new();
         let ctx = Ctx {
             tx: &tx,
             clock: &clock,
             token: &token,
             watch_stop: &stop,
+            guard: &guard,
             retry_gap: Duration::ZERO,
             stall_timeout,
         };
@@ -330,11 +352,13 @@ mod tests {
         // Eight attempts of ~10 ms are ~90 ms: past the window, and the ninth
         // attempt sees `remaining == 0` and succeeds.
         let remaining = Arc::new(AtomicUsize::new(8));
+        let guard = FlushGuard::new();
         let ctx = Ctx {
             tx: &tx,
             clock: &clock,
             token: &token,
             watch_stop: &stop,
+            guard: &guard,
             retry_gap: Duration::ZERO,
             stall_timeout,
         };
@@ -376,11 +400,13 @@ mod tests {
         let stop = CancellationToken::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let stall_timeout = Duration::from_millis(50);
+        let guard = FlushGuard::new();
         let ctx = Ctx {
             tx: &tx,
             clock: &clock,
             token: &token,
             watch_stop: &stop,
+            guard: &guard,
             retry_gap: Duration::ZERO,
             stall_timeout,
         };
@@ -396,5 +422,194 @@ mod tests {
             "the flush gave up after {:?}",
             started.elapsed(),
         );
+    }
+
+    /// Counts flush attempts and never fails.
+    struct CountingFlush {
+        flushes: Arc<AtomicUsize>,
+    }
+
+    impl Pusher for CountingFlush {
+        type Error = std::io::Error;
+
+        fn set_listener(&mut self, _: ProgressListener) {}
+
+        fn push(&mut self, _: &ProgressEntry, _: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            self.flushes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_flush_after_the_watchdog_won_does_not_touch_the_sink() {
+        // The watchdog claimed the session (and cancelled it) before the driver
+        // reached its flush. The buffered bytes are being discarded, so the sink
+        // must not be flushed: a partial or failing flush would only add work to
+        // an aborted session and could persist a truncated file.
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let guard = FlushGuard::new();
+        assert!(guard.stall(), "the watchdog decides first");
+        token.cancel();
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            retry_gap: Duration::ZERO,
+            stall_timeout: Duration::from_millis(50),
+        };
+        ctx.run(
+            CountingFlush {
+                flushes: flushes.clone(),
+            },
+            || Received::Closed,
+        );
+
+        assert_eq!(
+            flushes.load(Ordering::SeqCst),
+            0,
+            "a stalled session must not flush the sink"
+        );
+        assert_eq!(guard.state(), FlushGuard::STALLED);
+    }
+
+    /// Blocks inside `flush` until the test releases it.
+    struct BlockingFlush {
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+        flushes: Arc<AtomicUsize>,
+    }
+
+    impl Pusher for BlockingFlush {
+        type Error = std::io::Error;
+
+        fn set_listener(&mut self, _: ProgressListener) {}
+
+        fn push(&mut self, _: &ProgressEntry, _: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            self.flushes.fetch_add(1, Ordering::SeqCst);
+            // Tell the test the flush has begun, then hold the sink open so the
+            // watchdog has a whole stall window to (wrongly) fire in.
+            let _ = self.entered.send(());
+            let _ = self.release.recv();
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_flush_that_begins_at_the_stall_deadline_is_not_cut_short() {
+        // The pull side ended after a full idle window (a stream whose last
+        // `try_next` returns `Ok(None)` near the deadline), and the driver enters
+        // the flush right at it. The watchdog and the flush entry race for the
+        // same decision; the flush claims first here, so the session must not be
+        // aborted and the buffered bytes must reach the sink.
+        use crate::session::watch::spawn_stall_watch;
+
+        let stall_timeout = Duration::from_millis(50);
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let guard = Arc::new(FlushGuard::new());
+        let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let flushes = Arc::new(AtomicUsize::new(0));
+
+        // Move the clock past the whole stall window before the flush starts:
+        // any tick after this point would judge the session stalled.
+        std::thread::sleep(stall_timeout + Duration::from_millis(50));
+
+        let driver = {
+            let clock = clock.clone();
+            let token = token.clone();
+            let stop = stop.clone();
+            let guard = guard.clone();
+            let tx = tx.clone();
+            let flushes = flushes.clone();
+            std::thread::spawn(move || {
+                let ctx = Ctx {
+                    tx: &tx,
+                    clock: &clock,
+                    token: &token,
+                    watch_stop: &stop,
+                    guard: &guard,
+                    retry_gap: Duration::ZERO,
+                    stall_timeout,
+                };
+                ctx.run(
+                    BlockingFlush {
+                        entered: entered_tx,
+                        release: release_rx,
+                        flushes,
+                    },
+                    || Received::Closed,
+                );
+            })
+        };
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the driver must reach its final flush");
+        assert_eq!(
+            guard.state(),
+            FlushGuard::FLUSHING,
+            "the flush entry must have claimed the session"
+        );
+
+        // Only now start the real watchdog, with an idle clock.
+        spawn_stall_watch(
+            &tx,
+            token.clone(),
+            stop.clone(),
+            clock.clone(),
+            stall_timeout,
+            guard.clone(),
+        );
+        tokio::time::sleep(stall_timeout * 3).await;
+
+        assert!(
+            !token.is_cancelled(),
+            "the watchdog must not cancel a session whose flush already began"
+        );
+        // Wait a couple of ticks for a `Stalled` that must not come. Other
+        // events (`Flushing` for this attempt) are expected and ignored.
+        let stalled = tokio::time::timeout(Duration::from_millis(200), async {
+            loop {
+                match rx.recv().await {
+                    Ok(Event::Stalled(_)) => return true,
+                    Ok(_) => {}
+                    Err(_) => return false,
+                }
+            }
+        })
+        .await;
+        assert!(
+            !matches!(stalled, Ok(true)),
+            "no `Stalled` may be reported once the flush has begun"
+        );
+
+        // Release the sink and let the driver finish.
+        let _ = release_tx.send(());
+        driver.join().expect("the write driver must not panic");
+        assert_eq!(
+            flushes.load(Ordering::SeqCst),
+            1,
+            "the buffered flush must run to completion exactly once"
+        );
+        assert!(!token.is_cancelled(), "the download completed normally");
+        assert_eq!(guard.state(), FlushGuard::FLUSHING);
+        assert!(stop.is_cancelled(), "the flush still stops the watchdog");
     }
 }

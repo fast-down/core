@@ -274,11 +274,11 @@ where
     /// runtime: workers are spawned on the handle the session was created on.
     /// (Creating the session itself still requires a runtime.) If that runtime
     /// has already shut down, `spawn` drops the worker without running it — it
-    /// does not panic: the queue takes that worker's range back into its waiting
-    /// list and stops growing, so the range survives instead of being stranded
-    /// behind a registration no sweep is left to visit. Nothing can claim it
-    /// afterwards, because a session whose workers are all gone cannot be
-    /// restarted.
+    /// does not panic: the queue registers the dropped value as a dead worker,
+    /// and a later liveness sweep would return its unclaimed range to the waiting
+    /// list. In a shut-down runtime no worker is left to run that sweep (or claim
+    /// the range), and a session whose workers are all gone cannot be restarted,
+    /// so the range simply stays where it is.
     ///
     /// Growing spawns workers for ranges still waiting in the queue, or splits a
     /// range off the busiest running worker when nothing is waiting. Shrinking
