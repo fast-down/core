@@ -115,14 +115,37 @@ impl<H: Handle> TaskQueueInner<H> {
     /// Number of live registrations sharing `task`'s progress cursor.
     ///
     /// This is what the speculative cap must count. Sizing the cursor's `Arc`
-    /// refcount instead would also count dead registrations, plain identity
-    /// clones held by observers, and tasks parked in `waiting`, all of which
-    /// inflate the count without putting another worker on the cursor.
+    /// refcount instead would also count dead registrations and plain identity
+    /// clones held by observers, both of which inflate the count without putting
+    /// another worker on the cursor.
+    ///
+    /// Both lists are scanned, and liveness is what decides. A shrink does not
+    /// kill the worker it deregisters: [`Handle::abort`] is cooperative, so it
+    /// signals the worker and pushes that worker's **own registration** onto
+    /// `waiting` while the `ArmedTask` still claims from the shared cursor. Until
+    /// the aborted worker observes the signal and drops its value, that `waiting`
+    /// entry is a live sharer of its twin's cursor and a new sharer must be
+    /// counted against the same cap. A reclaimed range (`Task::new` built from a
+    /// `take`) starts dead, as does a task added by a caller, so neither counts.
+    ///
+    /// No twin is counted twice: a registration lives in exactly one list (the
+    /// shrink `drain`s it out of `running` before pushing it onto `waiting`), and
+    /// [the sweeps](TaskQueueInner::sweep_dead) rebuild reclaimed work as a fresh,
+    /// dead `Task`. The one way to alias an entry across the lists is a caller
+    /// that violates [`add`](TaskQueue::add)'s precondition by handing over a
+    /// live worker's handle, which can only make the count too high and therefore
+    /// sharing more conservative.
     fn live_sharers(&self, task: &Task) -> usize {
+        let shares = |registered: &Task| registered.is_alive() && registered.same_cursor(task);
         self.running
             .iter()
-            .filter(|(registered, _)| registered.is_alive() && registered.same_cursor(task))
+            .filter(|(registered, _)| shares(registered))
             .count()
+            + self
+                .waiting
+                .iter()
+                .filter(|registered| shares(registered))
+                .count()
     }
     /// The live registration that can take another speculative sharer and has the
     /// most work left, excluding the caller's cursor.
@@ -133,6 +156,13 @@ impl<H: Handle> TaskQueueInner<H> {
     /// `remain` is monotone, so a cursor the fattest cannot split no smaller one
     /// can — but sharing does, and ending the search in `NoWork` retires the
     /// calling worker for good.
+    ///
+    /// Only `running` entries are victims: a `waiting` registration has no worker
+    /// the queue can point the caller at (a live one is a shrink-aborted
+    /// registration, whose cursor its surviving twin already represents), and
+    /// growth drains those with `take`. They *do* count as sharers, though, via
+    /// [`live_sharers`](TaskQueueInner::live_sharers), so the cap covers the
+    /// worker that is still claiming from that cursor while it winds down.
     ///
     /// `max_speculative <= 1` admits nobody: the victim is itself a live
     /// registration on its cursor, so it already counts as one sharer.
@@ -307,8 +337,12 @@ impl<H: Handle> TaskQueue<H> {
     ///
     /// `max_speculative` caps the number of workers that share one progress cursor.
     /// It is compared against the count of *live registrations* sharing that
-    /// cursor: dead entries, observer clones and tasks parked in `waiting` do not
-    /// count, because none of them is another worker executing the cursor.
+    /// cursor, wherever they are parked: dead entries and observer clones do not
+    /// count, and neither does a reclaim-rebuilt `waiting` task, but a live
+    /// registration a shrink parked in `waiting` **does** count. Its
+    /// [`Handle::abort`] is cooperative, so that worker keeps claiming from the
+    /// shared cursor until it observes the signal, and a new sharer admitted
+    /// without it would be one worker past the cap.
     /// `<= 1` disables sharing entirely, so a peer too small to split is left
     /// alone and the caller gets [`NoWork`](StealOutcome::NoWork).
     ///
@@ -513,7 +547,12 @@ impl<H: Handle> TaskQueue<H> {
     ///   task, so neither this reclaim nor `sweep_dead` can recover it. A
     ///   speculative sharer's reclaimed `Task` aliases its
     ///   surviving twin's cursor, and the shared `take` handshake partitions that
-    ///   cursor safely instead of executing it twice. **Every path listed here
+    ///   cursor safely instead of executing it twice. That reclaimed `Task` is the
+    ///   aborted worker's **own registration**, so it stays alive — and counts
+    ///   against [`steal`](TaskQueue::steal)'s `max_speculative` as a sharer of
+    ///   the twin's cursor — until the aborted worker observes the signal and
+    ///   drops its value; the shrink itself adds no worker to a cursor, so it
+    ///   still cannot raise the sharer count. **Every path listed here
     ///   that drops a registration reclaims its work first** — this shrink, and
     ///   the liveness sweeps at the top of [`steal`](TaskQueue::steal) and
     ///   [`add`](TaskQueue::add) — so a worker that exited or panicked does not
@@ -636,6 +675,16 @@ impl<H: Handle> TaskQueue<H> {
     /// Reclaiming would only add a redundant `waiting` entry — the `take`
     /// handshake that `steal` applies to a shared cursor partitions it
     /// atomically, so a reclaimed twin would *not* execute the same bytes twice.
+    ///
+    /// A twin parked in `waiting` is deliberately not part of this sweep, and it
+    /// is not missed: the only way a *live* registration gets there is a
+    /// [`set_threads`](TaskQueue::set_threads) shrink, which has already called
+    /// [`Handle::abort`] on exactly that worker. It has no `running` entry left,
+    /// so there is nothing here to deregister, and the range it still points at is
+    /// the caller's own shared cursor — leaving the entry for the next `steal` or
+    /// growth `take` keeps it claimable instead of dropping a work source, and
+    /// aborting it twice would break the rule above that a twin's claim is left to
+    /// whoever still owns the cursor.
     ///
     /// # Caller obligations
     ///
@@ -2734,6 +2783,194 @@ mod tests {
             !handoff.same_cursor(&survivor),
             "the new worker owns a fresh cursor, not the survivor's"
         );
+    }
+
+    /// The shrink shape the speculative cap has to survive: a worker
+    /// speculatively shares a fat cursor, then a shrink to two keeps that twin and
+    /// a second, unshared cursor while aborting the fat cursor's *owner*.
+    ///
+    /// The owner's registration is parked in `waiting` and is still alive there:
+    /// [`Handle::abort`] is cooperative, so the worker keeps claiming from the
+    /// shared cursor until it observes the signal. That live parked registration
+    /// is the state the cap used to miss.
+    ///
+    /// Layout after the shrink:
+    /// - `running[0]`: worker 0, the surviving twin, on cursor A (`0..100`).
+    /// - `running[1]`: worker 1, on its own cursor B (`200..205`).
+    /// - `waiting[0]`: worker 2's live registration, also on cursor A.
+    fn shrunk_twin_with_a_live_waiting_registration() -> (SyncExecutor, TaskQueue<SyncHandle>) {
+        let ex = SyncExecutor::new();
+        // `min_chunk_size = 60` refuses to halve the fat `0..100` cursor
+        // (`100 / 2 < 60`), so the crumb worker must share it speculatively.
+        let q = TaskQueue::new([0..100, 200..205, 300..301].into_iter());
+        q.set_threads(3, 60, Some(&ex)).unwrap();
+
+        let mut t2 = ex.drained_task_of(2);
+        assert_eq!(q.steal(&mut t2, 60, 2), StealOutcome::Refilled);
+        let _ = ex.rebind(2, t2);
+        assert!(
+            ex.task_of(2).same_cursor(&ex.task_of(0)),
+            "worker 2 must share the fat cursor, not split it"
+        );
+
+        // Shrink to 2: keeps workers 0 and 1, aborts worker 2 and parks its
+        // registration in `waiting`. The abort is cooperative, so that
+        // registration stays alive until the worker's value is dropped.
+        q.set_threads(2, 60, Some(&ex)).unwrap();
+        assert_eq!(ex.aborted(), [2], "the shrink aborted exactly worker 2");
+        {
+            let guard = q.inner.lock();
+            assert_eq!(guard.running.len(), 2);
+            assert_eq!(guard.waiting.len(), 1, "worker 2's registration is parked");
+            assert!(
+                guard.waiting[0].is_alive(),
+                "a cooperative abort leaves the worker alive in `waiting`"
+            );
+            assert!(
+                guard.waiting[0].same_cursor(&guard.running[0].0),
+                "the parked registration shares the surviving twin's cursor"
+            );
+        }
+        (ex, q)
+    }
+
+    /// The speculative cap counts a live twin a `set_threads` shrink parked in
+    /// `waiting`.
+    ///
+    /// The shrink only *signals* the worker it deregisters: the `ArmedTask` keeps
+    /// claiming from the shared cursor until it observes the abort, so the
+    /// registration left in `waiting` is a live sharer of its twin's cursor.
+    /// Admitting another worker there would put `max_speculative + 1` workers on
+    /// one cursor -- exactly what the cap exists to bound.
+    #[test]
+    fn the_speculative_cap_counts_a_live_twin_parked_in_waiting() {
+        let (ex, q) = shrunk_twin_with_a_live_waiting_registration();
+        let shared = ex.task_of(0); // cursor A, the surviving twin's
+        let own = ex.task_of(1); // cursor B, unshared
+        // A caller on a third cursor: the worker asking for somewhere to go.
+        let caller = ArmedTask::new(400..1100);
+
+        let guard = q.inner.lock();
+        let parked = guard.waiting[0].clone();
+        assert!(
+            guard
+                .running
+                .iter()
+                .all(|(registered, _)| !registered.same_identity(&parked)),
+            "the shrink moved the registration out of `running`: it must not be counted twice"
+        );
+        assert_eq!(
+            guard.live_sharers(&shared),
+            2,
+            "the surviving twin and the cooperatively aborted twin both drive cursor A"
+        );
+        assert_eq!(
+            guard.live_sharers(&own),
+            1,
+            "an unshared cursor counts only its own worker"
+        );
+
+        // The cap is 2, so cursor A is full: the caller must be offered the
+        // smaller cursor that still has room, never a third place on A.
+        let chosen = guard
+            .shareable(caller.as_task(), 2)
+            .expect("cursor B still has room for a sharer");
+        assert!(
+            !chosen.same_cursor(&shared),
+            "the cap ignored the live twin parked in `waiting` and admitted a third sharer"
+        );
+        assert!(
+            chosen.same_cursor(&own),
+            "the caller is offered the cursor that still has room"
+        );
+
+        // `<= 1` still admits nobody, even onto a cursor with room.
+        assert!(guard.shareable(caller.as_task(), 1).is_none());
+        assert!(guard.shareable(caller.as_task(), 0).is_none());
+    }
+
+    /// End-to-end twinship in `waiting`: a worker on another cursor must not
+    /// become the `max_speculative + 1`th sharer of the fat cursor after a shrink
+    /// stranded a live twin there.
+    ///
+    /// `steal` drains `waiting` before it looks for a share, so the parked
+    /// registration is handed over with the shared `take` handshake instead of
+    /// being counted and left behind: the caller gets the stranded range on a
+    /// fresh cursor, the survivor's cursor is emptied, and no cursor ends up with
+    /// more than `max_speculative` live registrations.
+    #[test]
+    fn steal_keeps_the_cap_after_a_shrink_stranded_a_live_twin() {
+        let (ex, q) = shrunk_twin_with_a_live_waiting_registration();
+        let survivor = ex.task_of(0);
+
+        let mut t1 = ex.drained_task_of(1);
+        assert_eq!(q.steal(&mut t1, 60, 2), StealOutcome::Refilled);
+        let t1 = ex.rebind(1, t1);
+        assert_eq!(
+            t1.get(),
+            0..100,
+            "the drained twin's shared cursor is handed over whole"
+        );
+        assert!(
+            !t1.same_cursor(&survivor),
+            "the stealer took the range over on a fresh cursor; sharing it would be one past the cap"
+        );
+
+        let guard = q.inner.lock();
+        assert_eq!(
+            survivor.get(),
+            0..0,
+            "the survivor's shared cursor was emptied"
+        );
+        assert!(
+            guard.waiting.is_empty(),
+            "the parked twin was drained, not left to be counted again"
+        );
+        for target in guard
+            .running
+            .iter()
+            .map(|(registered, _)| registered)
+            .chain(guard.waiting.iter())
+        {
+            let sharers = guard.live_sharers(target);
+            assert!(
+                sharers <= 2,
+                "cursor {target:?} has {sharers} live sharers, cap is 2"
+            );
+        }
+    }
+
+    /// `cancel_task` looks for twins in `running`; a twin a shrink parked in
+    /// `waiting` was already aborted by that shrink and must be left alone here.
+    ///
+    /// It is not a miss: there is no `running` entry left to deregister, and
+    /// aborting it again would drop the parked registration whose range is still
+    /// claimable through the shared cursor. The caller must also not be mistaken
+    /// for it -- only one abort may happen, and it is the shrink's.
+    #[test]
+    fn cancel_task_leaves_a_shrunk_twins_parked_registration_alone() {
+        let (ex, q) = shrunk_twin_with_a_live_waiting_registration();
+        // The surviving twin is the caller: it shares the parked twin's cursor.
+        let v0 = ex.take_value_of(0);
+        q.cancel_task(&v0);
+        assert_eq!(
+            ex.aborted(),
+            [2],
+            "only the shrink's abort may be issued; no second abort of the parked twin"
+        );
+        let guard = q.inner.lock();
+        assert_eq!(
+            guard.running.len(),
+            2,
+            "the caller and its peer stay registered"
+        );
+        assert_eq!(guard.waiting.len(), 1, "the parked twin stays claimable");
+        assert!(
+            guard.waiting[0].is_alive(),
+            "the parked twin is still winding down"
+        );
+        drop(guard);
+        let _ = ex.rebind(0, v0);
     }
 
     /// A shrink reclaims only the range the cursor has not passed: a span the
