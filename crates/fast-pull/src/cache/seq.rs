@@ -11,10 +11,12 @@ use super::util::{insert_chunk, rebuffer_tail};
 /// Buffers chunks in a `BTreeMap` keyed by offset. Eviction starts once the buffered
 /// size reaches `high_watermark` and hands chunks to the inner pusher in ascending
 /// offset order — across gaps if need be, so memory stays bounded while a gap is
-/// still unfilled — until the size falls back to `low_watermark`. Within that
-/// single eviction pass it then keeps going for as long as the next chunk
-/// continues the one just written, so a contiguous run is not cut in half by that
-/// pass. The continuation position is local to a pass, though: a later pass starts
+/// still unfilled — until the buffered size is at or below `low_watermark`, and
+/// then keeps going through the contiguous run it is already writing. A run is
+/// never cut, so the pass can take the buffer below `low_watermark`; a sequential
+/// download buffers one contiguous run, so hitting the high watermark empties the
+/// cache. The continuation position is local to a pass, though: a later pass
+/// starts
 /// over from the lowest buffered offset, so a run that survives across passes can
 /// still be split at a pass boundary. `flush` drains the whole buffer.
 ///
@@ -39,7 +41,9 @@ impl<P: Pusher> CacheSeqPusher<P> {
     /// Wrap `inner` with the given `high_watermark` / `low_watermark` (in bytes).
     ///
     /// Eviction to the inner pusher triggers once the buffered size reaches
-    /// `high_watermark`, and stops once it falls back to `low_watermark`.
+    /// `high_watermark`. It drains chunks until the size is at or below
+    /// `low_watermark`, finishing the contiguous run it is writing, so the cache
+    /// can end up below that mark (a sequential download is emptied).
     ///
     /// `low_watermark` must not exceed `high_watermark`. A larger one makes
     /// `high_watermark` irrelevant: `evict_until` returns while the buffered size

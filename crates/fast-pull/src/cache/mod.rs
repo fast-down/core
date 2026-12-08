@@ -9,6 +9,11 @@
 //! reorders runs into sequential order. [`BufWriterPusher`](crate::BufWriterPusher)
 //! instead mimics `std::io::BufWriter` with a fixed-size contiguous buffer.
 //!
+//! Eviction is run-based: whole contiguous runs are written, never split to hit
+//! the low watermark exactly, so the buffered size can end up below it — a
+//! sequential download, whose buffer is a single run, is emptied once it reaches
+//! the high watermark.
+//!
 //! A chunk that overlaps cached entries at other offsets (a re-pushed range)
 //! replaces the overlapped bytes: the entries are clipped or dropped before the
 //! insert, so the cache never holds two copies of the same offsets. Without

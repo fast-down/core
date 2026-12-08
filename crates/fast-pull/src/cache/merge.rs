@@ -10,10 +10,15 @@ use super::util::{insert_chunk, rebuffer_tail, runs_longest_first};
 ///
 /// Not used by the built-in file pipeline, which uses [`crate::CacheSeqPusher`].
 ///
-/// Out-of-order chunks are stored in a `BTreeMap`. When a contiguous run reaches
-/// the high watermark, all chunks in that run are coalesced into one contiguous
-/// [`BytesMut`] before being pushed. This minimizes write calls to the inner pusher
-/// at the cost of an extra memory copy.
+/// Out-of-order chunks are stored in a `BTreeMap`. When the buffered size reaches
+/// the high watermark, contiguous runs are coalesced into one contiguous
+/// [`BytesMut`] each and pushed, longest run first. This minimizes write calls to
+/// the inner pusher at the cost of an extra memory copy.
+///
+/// Eviction works in whole contiguous runs, never splitting one to hit the target
+/// exactly, so it can take the buffered size below `low_watermark`. A sequential
+/// download is one such run: reaching the watermark flushes (and therefore
+/// empties) the cache.
 ///
 /// While the buffered size is at or above the high watermark, a failed eviction
 /// is retried before the next chunk is accepted: that chunk is handed back to
@@ -41,7 +46,10 @@ impl<P: Pusher> CacheMergePusher<P> {
     /// Wrap `inner` with the given `high_watermark` / `low_watermark` (in bytes).
     ///
     /// Eviction to the inner pusher triggers once the buffered size reaches
-    /// `high_watermark`, and stops once it falls back to `low_watermark`.
+    /// `high_watermark`. It pushes whole contiguous runs (longest first) until
+    /// the buffered size is at or below `low_watermark`; since a run is not split
+    /// to hit that target, the result can be below `low_watermark` — a sequential
+    /// download, whose whole cache is one run, empties it.
     ///
     /// `low_watermark` must not exceed `high_watermark`. A larger `low_watermark`
     /// makes `high_watermark` irrelevant, because eviction does nothing until the
