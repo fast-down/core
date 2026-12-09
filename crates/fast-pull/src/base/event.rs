@@ -101,11 +101,16 @@ pub enum Event<PullError, PushError> {
     /// Judge completeness by draining the event chain first and then reading
     /// [`is_aborted`](crate::DownloadResult::is_aborted) — never by this event.
     Finished(WorkerId),
-    /// No progress was made for the session's stall timeout, so the session was
-    /// cancelled. Carries the configured timeout.
+    /// No progress was made for the session's stall timeout, so the engine
+    /// cancelled the session. Carries the configured timeout.
     ///
     /// Emitted once, right before the session-wide cancellation token is
-    /// triggered; every worker and the write driver then wind down on their
-    /// next poll.
+    /// triggered; every worker and the write driver then wind down on their next
+    /// poll. Two sources produce it, for two different meanings of "no
+    /// progress": the stall watchdog, when no chunk was accepted and no push
+    /// completed for the whole window, and the final flush, when every chunk had
+    /// been pulled but the sink persisted nothing for the window (a full disk, a
+    /// dead device). A caller's [`abort`](crate::DownloadResult::abort) never
+    /// emits it, even when it lands inside a blocking `Pusher::flush`.
     Stalled(core::time::Duration),
 }

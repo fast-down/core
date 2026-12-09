@@ -21,6 +21,19 @@ pub type ProgressListener = Box<dyn FnMut(ProgressEntry) + Send + 'static>;
 /// Abstraction over a data sink that receives pushed byte chunks.
 ///
 /// The pusher writes data to its destination and can optionally flush.
+///
+/// # It must not block indefinitely
+///
+/// [`push`](Pusher::push) and [`flush`](Pusher::flush) run synchronously on the
+/// session's single write thread and cannot be interrupted: [`abort`] stops the
+/// workers and the retry wait, but not a call already inside the sink. A sink
+/// that never returns keeps the event channel open — the driver owns one of its
+/// senders — so draining the result hangs, and neither `stall_timeout` nor
+/// `abort` has any effect. Every call must therefore return in bounded time. On
+/// a wedged network filesystem that may be impossible; no engine can preempt it,
+/// so only the sink's own timeout can.
+///
+/// [`abort`]: crate::DownloadResult::abort
 pub trait Pusher: Send + 'static {
     /// Error produced while pushing.
     type Error: std::error::Error + Send + Sync + Unpin + 'static;

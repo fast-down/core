@@ -36,6 +36,11 @@ pub type PullResult<T, E> = Result<T, (E, Option<Duration>)>;
 /// forever. (`Clone` cannot report a failure; an implementation whose rebuild can
 /// fail must fall back to something usable, accepting exactly that retry
 /// behaviour.)
+///
+/// `clone` runs on the worker-spawning path, and `fast-pull` spawns through
+/// `fast-steal`, so the clone happens **while the work queue's lock is held**. It
+/// must therefore be cheap and non-blocking, must not call back into the download
+/// session or its queue, and must not panic.
 pub trait Puller: Send + Sync + Clone + 'static {
     /// Error produced while pulling.
     type Error: PullerError;
