@@ -648,21 +648,39 @@ mod tests {
             let mut t = ArmedTask::new(0..0);
             t.share_state(&cursor);
             handles.push(thread::spawn(move || {
+                let mut spans = Vec::new();
                 loop {
                     let s = t.get().start;
                     if s >= 2_000 {
                         break;
                     }
-                    if matches!(t.safe_add_start(s, 1), Claim::Exhausted) {
-                        // Lost the race or the range is done; loop and retry
-                        // (exercises the exhausted path).
+                    match t.safe_add_start(s, 1) {
+                        Claim::Span(span) | Claim::Last(span) => spans.push(span),
+                        // Lost the race; read the cursor again and retry.
+                        Claim::Exhausted => {}
                     }
                 }
+                spans
             }));
         }
-        for h in handles {
-            h.join().unwrap();
+        let mut spans: Vec<_> = handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect();
+        spans.sort_unstable_by_key(|span| span.start);
+        // Reaching 2000 proves nothing on its own: an implementation that skips a
+        // unit or claims one twice still ends there. The returned spans must tile
+        // `0..2000` with no gap and no overlap.
+        let mut next = 0;
+        for span in spans {
+            assert_eq!(span.start, next, "a span was skipped or claimed twice");
+            assert!(
+                span.end > span.start,
+                "an empty span was reported as claimed"
+            );
+            next = span.end;
         }
+        assert_eq!(next, 2_000, "the claims must cover the whole range");
         assert_eq!(cursor.get(), 2_000..2_000);
         assert_eq!(cursor.remain(), 0);
     }

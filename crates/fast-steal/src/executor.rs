@@ -29,6 +29,10 @@ pub trait Executor {
     ///   throughout. An executor that needs a runtime must capture its handle in
     ///   advance: calling `tokio::spawn` and relying on the ambient runtime
     ///   panics when there is none, which the bullet on panics forbids.
+    /// - **Do not block.** The queue's lock is held and every other worker waits
+    ///   on it: under the `spin` backend a blocking spawn spins the pool (and on
+    ///   a single core can deadlock it), and under `std` it stalls the queue.
+    ///   Hand the future to the runtime and return the handle.
     /// - **The returned handle carries no identity.** A worker is identified
     ///   solely by the [`ArmedTask`] it was handed: [`TaskQueue::steal`] and
     ///   [`TaskQueue::cancel_task`] locate the caller's registration by the
@@ -108,6 +112,20 @@ pub trait Handle {
     /// this runs, so a blocking implementation starves every other worker (and on
     /// a single core without preemption deadlocks the pool). The default `std`
     /// backend parks waiters instead, but blocking here still stalls the queue.
+    ///
+    /// # Dropping the handle
+    ///
+    /// The queue owns each handle and drops it while holding its lock: when a
+    /// liveness sweep removes a dead registration, when
+    /// [`steal`](crate::TaskQueue::steal) retires a worker with
+    /// [`NoWork`](crate::StealOutcome::NoWork), when
+    /// [`cancel_task`](crate::TaskQueue::cancel_task) deregisters a twin, and when
+    /// [`set_threads`](crate::TaskQueue::set_threads) shrinks the pool (each
+    /// surplus handle is dropped right after `abort`). `Drop` is therefore under
+    /// the same rules as [`abort`](Self::abort): cheap, non-blocking, never
+    /// panicking, and never calling back into the queue. A blocking drop spins the
+    /// pool under `spin`; an unwind from it loses the ranges the queue operation is
+    /// still holding.
     fn abort(&mut self);
 }
 

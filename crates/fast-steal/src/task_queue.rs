@@ -152,10 +152,9 @@ impl<H: Handle> TaskQueueInner<H> {
     ///
     /// [`fattest`](TaskQueueInner::fattest) answers *where the most work is*, but
     /// the speculative cap is per cursor: the fattest one can already be full
-    /// while a smaller one still has room. Splitting needs no such fallback —
-    /// `remain` is monotone, so a cursor the fattest cannot split no smaller one
-    /// can — but sharing does, and ending the search in `NoWork` retires the
-    /// calling worker for good.
+    /// while a smaller one still has room. Splitting also tries every cursor,
+    /// because a snapshot's fattest can shrink before its split lands. Ending
+    /// either search in `NoWork` retires the calling worker for good.
     ///
     /// Only `running` entries are victims: a `waiting` registration has no worker
     /// the queue can point the caller at (a live one is a shrink-aborted
@@ -239,6 +238,20 @@ impl<H: Handle> TaskQueueInner<H> {
                     dead.push(i);
                 }
             }
+            // `waiting` can hold a live registration too: a shrink parks the
+            // aborted worker's own handle there while that worker may still be
+            // claiming from its shared cursor (abort is cooperative). Such a
+            // cursor still has an owner, exactly as `live_sharers` counts it;
+            // reclaiming its remainder would race the parked worker's next claim
+            // (which comes back empty) and send the work through `waiting` for no
+            // gain. Dead entries (reclaimed ranges, plain adds) stay out:
+            // liveness is what decides.
+            live_cursors.extend(
+                self.waiting
+                    .iter()
+                    .filter(|task| task.is_alive())
+                    .map(Task::cursor_key),
+            );
             // The scan above saw a dead entry, and the alive flag only ever goes
             // from true to false. Each round therefore removes at least one entry
             // and the loop ends within `running.len()` rounds.
@@ -257,11 +270,58 @@ impl<H: Handle> TaskQueueInner<H> {
             }
         }
     }
+    /// Spawns workers until `threads` is reached: first from `waiting`, then by
+    /// splitting the fattest running range.
+    ///
+    /// Shared by the growth branch of [`set_threads`](TaskQueue::set_threads) and
+    /// by its post-shrink top-up. Every spawn is registered unconditionally; a
+    /// runtime that drops the value inline leaves a dead registration whose range
+    /// a later sweep reclaims.
+    fn grow<E: Executor<Handle = H>>(
+        &mut self,
+        threads: usize,
+        min_chunk_size: u64,
+        executor: &E,
+        queue: &TaskQueue<H>,
+    ) {
+        // Same filter and cursor handshake as `steal`'s waiting drain: claim
+        // each range with `take`, skipping exhausted tasks instead of spending a
+        // spawn slot on them. Taking the range also dedupes registrations that
+        // alias one cursor -- the first empties it, the rest come back empty.
+        while self.running.len() < threads
+            && let Some(task) = self.waiting.pop_front()
+        {
+            let Some(range) = task.take() else {
+                continue;
+            };
+            // The worker's lifetime travels with the value moved into `execute`;
+            // the queue registers a plain handle of the same identity, which
+            // reads the same alive flag without owning it.
+            let armed = ArmedTask::new(range);
+            let registered = armed.handle();
+            let handle = executor.execute(armed, queue.clone());
+            self.running.push_back((registered, handle));
+        }
+        while self.running.len() < threads
+            && let Some(steal_task) = self.fattest(None)
+            && let Some(range) = steal_task.split_two(min_chunk_size)
+        {
+            let armed = ArmedTask::new(range);
+            let registered = armed.handle();
+            let handle = executor.execute(armed, queue.clone());
+            self.running.push_back((registered, handle));
+        }
+    }
 }
 
 impl<H: Handle> TaskQueue<H> {
     /// Creates a queue from an iterator of `start..end` ranges, each wrapped in its
     /// own [`Task`].
+    ///
+    /// Ranges are independent units: two that overlap are executed twice, each
+    /// through its own cursor, and nothing detects the overlap. The "no unit runs
+    /// twice" guarantee applies within one cursor; a caller that builds ranges
+    /// from progress bookkeeping must keep them disjoint.
     ///
     /// # Panics
     /// Panics if any range is inverted (`start > end`), via [`Task::new`].
@@ -307,6 +367,11 @@ impl<H: Handle> TaskQueue<H> {
     /// remainder for another worker, emptying it underneath its live owner,
     /// whose next [`safe_add_start`](ArmedTask::safe_add_start) then reports
     /// [`Claim::Exhausted`](crate::Claim::Exhausted).
+    ///
+    /// The range must also be disjoint from every pending and running range: two
+    /// cursors over the same bytes are two units and both execute. Deduplication
+    /// only covers aliases of one cursor (the `take` handshake), not overlapping
+    /// ranges.
     #[must_use]
     pub fn add(&self, task: Task) -> bool {
         let mut guard = self.inner.lock();
@@ -446,13 +511,43 @@ impl<H: Handle> TaskQueue<H> {
             *task = ArmedTask::new(range);
             found = true;
         }
-        // No split: the fattest cursor is too small to halve under
-        // `min_chunk_size`, so no smaller cursor can be halved either. Sharing has
-        // no such monotonicity -- the speculative cap is per cursor, and the
-        // fattest one can be full while another still has room -- so every
-        // shareable cursor is tried before the caller is deregistered. `NoWork`
-        // retires the worker for good, so refusing one here would shrink the pool
-        // permanently while work was still available.
+        if !found {
+            // Fallback when the fattest cursor refuses to split. `fattest` reads
+            // `remain` from a snapshot, but the owner of that cursor may claim
+            // between that read and `split_two`, shrinking the remainder below
+            // `min_chunk_size`. Stopping at that one refusal would retire the
+            // caller with `NoWork` — permanently — while a smaller cursor still
+            // splits. Trying every cursor keeps the common case above free of
+            // allocation; this path only runs when that one split failed.
+            // Read `remain` once per candidate: it is shared and other workers
+            // claim from it concurrently, so sorting on a live value would feed
+            // the sort an inconsistent ordering (it panics on that). The snapshot
+            // is only a hint about which cursor to try first anyway.
+            let mut candidates: Vec<_> = guard
+                .running
+                .iter()
+                .map(|(registered, _)| registered)
+                .filter(|registered| {
+                    registered.is_alive() && !registered.same_cursor(task.as_task())
+                })
+                .map(|registered| (registered.remain(), registered))
+                .collect();
+            candidates.sort_unstable_by_key(|(remain, _)| core::cmp::Reverse(*remain));
+            for (_, candidate) in candidates {
+                if let Some(range) = candidate.split_two(min_chunk_size) {
+                    *task = ArmedTask::new(range);
+                    found = true;
+                    break;
+                }
+            }
+        }
+        // No cursor produced a split: every live remainder is below
+        // `2 * min_chunk_size` at its current value, so sharing is the only way
+        // left. The speculative cap is per cursor, and one cursor can already be
+        // full while another still has room, so every shareable cursor is tried
+        // before the caller is deregistered. `NoWork` retires the worker for
+        // good, so refusing one here would shrink the pool permanently while work
+        // was still available.
         if !found && let Some(steal_task) = guard.shareable(task.as_task(), max_speculative) {
             task.share_state(&steal_task);
             found = true;
@@ -594,36 +689,7 @@ impl<H: Handle> TaskQueue<H> {
         let len = guard.running.len();
         if len < threads {
             let executor = executor?;
-            // Same filter and cursor handshake as `steal`'s waiting drain: claim
-            // each range with `take`, skipping exhausted tasks instead
-            // of spending a spawn slot on them. Taking the range also dedupes
-            // registrations that alias one cursor -- the first empties it, the
-            // rest come back empty.
-            while guard.running.len() < threads
-                && let Some(task) = guard.waiting.pop_front()
-            {
-                let Some(range) = task.take() else {
-                    continue;
-                };
-                // The worker's lifetime travels with the value moved into
-                // `execute`; the queue registers a plain handle of the same
-                // identity, which reads the same alive flag without owning it.
-                // A runtime that drops the value inline leaves a dead
-                // registration here; the next sweep reclaims its range.
-                let armed = ArmedTask::new(range);
-                let registered = armed.handle();
-                let handle = executor.execute(armed, self.clone());
-                guard.running.push_back((registered, handle));
-            }
-            while guard.running.len() < threads
-                && let Some(steal_task) = guard.fattest(None)
-                && let Some(range) = steal_task.split_two(min_chunk_size)
-            {
-                let armed = ArmedTask::new(range);
-                let registered = armed.handle();
-                let handle = executor.execute(armed, self.clone());
-                guard.running.push_back((registered, handle));
-            }
+            guard.grow(threads, min_chunk_size, executor, self);
         } else if len > threads {
             let mut temp = Vec::with_capacity(len - threads);
             let iter = guard.running.drain(threads..);
@@ -639,6 +705,20 @@ impl<H: Handle> TaskQueue<H> {
                 handle.abort();
             }
             guard.waiting.extend(temp);
+            // A worker the shrink kept can exit between the sweep above and this
+            // drain (nothing waits for it), leaving a dead registration in the
+            // prefix. `running.len()` would then equal `threads` while fewer
+            // workers are alive, and the reclaimed work sits in `waiting` with
+            // possibly no survivor left to trigger the sweep that would reclaim
+            // the rest. Sweep once more and top the pool back up to the target;
+            // the growth is bounded by `threads`, so a runtime that drops spawns
+            // inline cannot make this loop forever.
+            guard.sweep_dead();
+            if guard.running.len() < threads
+                && let Some(executor) = executor
+            {
+                guard.grow(threads, min_chunk_size, executor, self);
+            }
         }
         Some(())
     }
@@ -685,6 +765,15 @@ impl<H: Handle> TaskQueue<H> {
     /// growth `take` keeps it claimable instead of dropping a work source, and
     /// aborting it twice would break the rule above that a twin's claim is left to
     /// whoever still owns the cursor.
+    ///
+    /// Deregistering a twin removes it from the queue's live-sharer count while
+    /// its cooperative abort may not have landed yet, so a `steal` in that window
+    /// can put one more sharer on the cursor than `max_speculative`. Keeping the
+    /// entry is not the alternative: `steal` would then hand a cancelled worker
+    /// fresh work. The supported caller cancels only once its own claim has
+    /// reached the shared end (which is what `fast-pull` does after
+    /// `Claim::Last`), so the cursor has nothing left to share and the window
+    /// costs nothing.
     ///
     /// # Caller obligations
     ///
@@ -3136,5 +3225,177 @@ mod tests {
         assert_eq!(q.steal(&mut t, 1, 1), StealOutcome::Refilled);
         assert_eq!(t.get(), 100..110);
         assert!(q.inner.lock().running[0].0.is_alive());
+    }
+
+    /// A handle for tests that inspect the queue directly: aborting is a no-op
+    /// and the type carries no state.
+    struct KeepHandle;
+    impl Handle for KeepHandle {
+        fn abort(&mut self) {}
+    }
+
+    /// The identity lookup is the only authentication `steal` has. A value the
+    /// queue never handed out that happens to *share* a registered cursor (a
+    /// `same_cursor` match) must not be mistaken for that worker: the lookup
+    /// would then take the real worker's range and register the forger under the
+    /// real worker's slot.
+    #[test]
+    fn steal_refuses_a_value_that_only_shares_the_cursor() {
+        let ex = SyncExecutor::new();
+        let q = TaskQueue::new(core::iter::once(0..100));
+        q.set_threads(1, 1, Some(&ex)).unwrap();
+        // Keeps the real worker alive while the test plays the forger.
+        let registered = ex.take_value_of(0);
+
+        let mut forger = ArmedTask::new(0..0);
+        forger.share_state(&registered.handle());
+
+        assert_eq!(
+            q.steal(&mut forger, 1, 1),
+            StealOutcome::Unregistered,
+            "only the registered identity may steal"
+        );
+        assert_eq!(
+            registered.get(),
+            0..100,
+            "the forger's cursor must not take the real worker's range"
+        );
+        let guard = q.inner.lock();
+        assert_eq!(guard.running.len(), 1, "the real registration is untouched");
+        assert!(guard.waiting.is_empty(), "no range was moved to waiting");
+    }
+
+    /// A shrink parks the aborted worker's own registration in `waiting` while
+    /// that worker may still be claiming from a shared cursor. Sweeping a dead
+    /// twin of that cursor must leave the range with the parked twin instead of
+    /// reclaiming it: the parked worker's next claim would come back empty while
+    /// its work detoured through `waiting`.
+    #[test]
+    fn a_parked_live_twin_keeps_its_cursor_owned_across_a_sweep() {
+        let q: TaskQueue<KeepHandle> = TaskQueue::new(core::iter::empty());
+        let parked = ArmedTask::new(0..100);
+        let mut dead_twin = ArmedTask::new(0..0);
+        dead_twin.share_state(&parked.handle());
+        {
+            let mut guard = q.inner.lock();
+            guard.running.push_back((dead_twin.handle(), KeepHandle));
+            guard.waiting.push_back(parked.handle());
+        }
+        drop(dead_twin);
+
+        let mut guard = q.inner.lock();
+        guard.sweep_dead();
+        assert!(guard.running.is_empty(), "the dead twin was removed");
+        assert_eq!(
+            guard.waiting.len(),
+            1,
+            "the parked registration must not come with a reclaimed copy"
+        );
+        assert_eq!(
+            parked.get(),
+            0..100,
+            "the parked twin still owns the whole cursor"
+        );
+    }
+
+    /// The same parked registration stops counting once its worker exits: the
+    /// speculative cap must not be held by a `Task` whose `ArmedTask` is gone.
+    #[test]
+    fn a_dead_parked_registration_does_not_count_as_a_sharer() {
+        let q: TaskQueue<KeepHandle> = TaskQueue::new(core::iter::empty());
+        let owner = ArmedTask::new(0..100);
+        let mut parked = ArmedTask::new(0..0);
+        parked.share_state(&owner.handle());
+        {
+            let mut guard = q.inner.lock();
+            guard.running.push_back((owner.handle(), KeepHandle));
+            guard.waiting.push_back(parked.handle());
+            assert_eq!(
+                guard.live_sharers(&owner.handle()),
+                2,
+                "a live parked twin shares the cursor"
+            );
+        }
+        drop(parked);
+
+        assert_eq!(
+            q.inner.lock().live_sharers(&owner.handle()),
+            1,
+            "a parked registration whose worker exited must not occupy a slot"
+        );
+    }
+
+    /// Two registrations that share one cursor and die together must return that
+    /// range once, not twice: the first `take` empties the cursor and the second
+    /// comes back `None`.
+    #[test]
+    fn two_dead_arms_of_one_cursor_return_one_range() {
+        let q: TaskQueue<KeepHandle> = TaskQueue::new(core::iter::empty());
+        let a = ArmedTask::new(0..100);
+        let mut b = ArmedTask::new(0..0);
+        b.share_state(&a.handle());
+        {
+            let mut guard = q.inner.lock();
+            guard.running.push_back((a.handle(), KeepHandle));
+            guard.running.push_back((b.handle(), KeepHandle));
+        }
+        drop(a);
+        drop(b);
+
+        let mut guard = q.inner.lock();
+        guard.sweep_dead();
+        assert!(guard.running.is_empty());
+        assert_eq!(
+            guard.waiting.len(),
+            1,
+            "the shared cursor must be queued once"
+        );
+        assert_eq!(guard.waiting[0].get(), 0..100);
+    }
+
+    /// A shrink takes its `len` snapshot before draining, and nothing waits for
+    /// the workers it keeps. If one of them exits in between, its registration
+    /// stays in `running` as a dead entry while `running.len()` still equals the
+    /// target. The call must sweep that entry and top the pool back up; otherwise
+    /// it returns a short pool with reclaimable work sitting in `waiting`, and
+    /// with no survivor left there is nothing to run the sweep that fixes it.
+    #[test]
+    fn a_shrink_that_loses_a_preserved_worker_tops_the_pool_back_up() {
+        #[derive(Clone)]
+        struct Slots(Arc<Mutex<Vec<Option<ArmedTask>>>>);
+        struct KillingHandle(Slots, usize);
+        impl Handle for KillingHandle {
+            fn abort(&mut self) {
+                // Called once per surplus worker. Simulate the first (kept)
+                // worker exiting at the same moment: its value is dropped, so the
+                // registration the shrink keeps is already dead.
+                self.0.0.lock().unwrap()[0].take();
+            }
+        }
+        struct KillingExecutor(Slots);
+        impl Executor for KillingExecutor {
+            type Handle = KillingHandle;
+            fn execute(&self, task: ArmedTask, _: TaskQueue<Self::Handle>) -> Self::Handle {
+                let mut slots = self.0.0.lock().unwrap();
+                let id = slots.len();
+                slots.push(Some(task));
+                KillingHandle(self.0.clone(), id)
+            }
+        }
+
+        let slots = Arc::new(Mutex::new(Vec::new()));
+        let ex = KillingExecutor(Slots(slots));
+        let q = TaskQueue::new([0..10, 20..30, 40..50].into_iter());
+        q.set_threads(3, 1, Some(&ex)).unwrap();
+        assert_eq!(q.inner.lock().running.len(), 3);
+
+        q.set_threads(2, 1, Some(&ex)).unwrap();
+
+        let guard = q.inner.lock();
+        assert_eq!(guard.running.len(), 2);
+        assert!(
+            guard.running.iter().all(|(task, _)| task.is_alive()),
+            "the shrink kept a dead registration instead of topping the pool up"
+        );
     }
 }
