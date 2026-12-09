@@ -431,8 +431,9 @@ pub struct Shared<R: Puller, WE: Send + Unpin + 'static> {
     /// wedged client and source IP behind.
     pub puller: R,
     /// The prefetched response, taken by the worker whose task starts at byte 0.
-    /// Every worker shares it; once taken no other pull can consume it, and if
-    /// no task starts at 0 it is released when the session ends.
+    /// Every worker shares it; once taken no other pull can consume it. If no
+    /// task starts at 0 the session drops it before spawning anyone, and a value
+    /// kept for a task is released when the write driver exits.
     pub prefetched: Arc<Mutex<Option<R::Prefetched>>>,
     /// The armed task this worker fills.
     pub task: ArmedTask,

@@ -30,6 +30,9 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
     ///
     /// Every range must satisfy `start <= end`; an inverted range (`start >
     /// end`) panics while the session is being built (see [`download_multi`]).
+    /// The ranges must also be disjoint: overlapping ones are fetched and written
+    /// twice (two workers may hold the same offsets), so a caller that builds
+    /// them from inconsistent bookkeeping wastes a whole transfer.
     pub download_chunks: I,
     /// Target number of concurrent workers.
     ///
@@ -132,14 +135,33 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
     pub max_speculative: usize,
 }
 
+/// Releases the session's prefetched response when the write driver ends, on the
+/// panic path too.
+///
+/// The value is taken out of the slot under the lock and dropped after that lock
+/// is released: a user `Drop` (closing a connection) can be slow, and the slot's
+/// mutex is shared with workers still taking the value. This drop also sits on
+/// the path that closes the event channel, so it must not hold anything.
+struct ReleasePrefetched<T>(Arc<Mutex<Option<T>>>);
+
+impl<T> Drop for ReleasePrefetched<T> {
+    fn drop(&mut self) {
+        // The temporary guard is released at the end of this statement; `_value`
+        // then drops when this function returns, outside the lock.
+        let _value = self.0.lock().take();
+    }
+}
+
 /// Start a multi-threaded concurrent download with work-stealing.
 ///
 /// `prefetched` is a response opened ahead of time. Only a task whose range
 /// starts at byte 0 and covers at least one byte can consume it; every other
-/// task issues its own request. An unused value is released when the session's
-/// write driver exits — after every worker has dropped its sender on a normal
-/// run, or as soon as a cancelled session's driver returns — instead of pinning
-/// its body and connection until the caller drops the last
+/// task issues its own request. An unused value is released as soon as the
+/// engine can tell no task will consume it — at construction when the list has no
+/// `0..` range, otherwise when the session's write driver exits, after every
+/// worker has dropped its sender on a normal run, as soon as a cancelled
+/// session's driver returns, or while a panicking driver unwinds — instead of
+/// pinning its body and connection until the caller drops the last
 /// [`DownloadResult`](crate::DownloadResult) handle.
 ///
 /// # Completion
@@ -249,6 +271,12 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
         let prefetched = prefetched.clone();
         move || {
             let _ = push_thread.set(std::thread::current());
+            // Release an unused prefetched response even if this driver panics:
+            // the normal return does it by dropping this guard at the end. It is
+            // declared before the panic guard so an unwind sends the abort signal
+            // first. An already-consumed value left the slot, so the take is a
+            // no-op then.
+            let _prefetch = ReleasePrefetched(prefetched);
             // The write driver's own panic guard. A panic here must abort the
             // session *before* this closure's captured `tx` drops: once the
             // final flush runs every worker is gone, so that `tx` is one of the
@@ -277,11 +305,9 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
             // The driver only leaves after every worker dropped its `tx_push`
             // sender (a normal end) or at the cancellation point of an aborted
             // session. Either way no pull can consume the prefetched response
-            // any more, so release it here instead of keeping it alive inside
-            // the executor until the caller drops the last `DownloadResult`
-            // handle. An already-consumed value has left the slot, so the
-            // `take` is a no-op then.
-            drop(prefetched.lock().take());
+            // any more; `ReleasePrefetched` above released it, on the panic path
+            // too, instead of keeping it alive inside the executor until the
+            // caller drops the last `DownloadResult` handle.
         }
     });
 
@@ -2305,6 +2331,51 @@ mod tests {
         );
         // Deliberately still alive: the release must not wait for this handle.
         drop(result);
+    }
+
+    /// The guard the write driver installs must release an unconsumed prefetch
+    /// while it unwinds, and must drop the value *after* the slot's lock is
+    /// released: a slow user `Drop` may not hold the mutex a worker takes the
+    /// response under, nor delay the event channel closing.
+    #[test]
+    fn the_prefetch_guard_releases_on_unwind_and_outside_the_lock() {
+        struct Probe {
+            slot: Arc<Mutex<Option<Self>>>,
+            dropped: Arc<AtomicBool>,
+            unlocked_on_drop: Arc<AtomicBool>,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.unlocked_on_drop
+                    .store(self.slot.try_lock().is_some(), Ordering::SeqCst);
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let slot: Arc<Mutex<Option<Probe>>> = Arc::new(Mutex::new(None));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let unlocked_on_drop = Arc::new(AtomicBool::new(false));
+        *slot.lock() = Some(Probe {
+            slot: slot.clone(),
+            dropped: dropped.clone(),
+            unlocked_on_drop: unlocked_on_drop.clone(),
+        });
+        let guard = ReleasePrefetched(slot.clone());
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = guard;
+            panic!("write driver panic");
+        }));
+
+        assert!(unwound.is_err(), "the test must unwind through the guard");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "an unconsumed prefetch must be released while the driver unwinds"
+        );
+        assert!(
+            unlocked_on_drop.load(Ordering::SeqCst),
+            "the value must be dropped after the slot's lock is released"
+        );
+        assert!(slot.lock().is_none(), "the slot must be empty afterwards");
     }
 
     // A panic in the final flush must abort the session before the event channel

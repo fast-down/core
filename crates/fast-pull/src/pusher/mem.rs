@@ -48,8 +48,12 @@ impl MemPusher {
 }
 impl std::fmt::Debug for MemPusher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never print the buffer: it holds the downloaded payload. `try_lock`
+        // keeps a debug print from blocking (or deadlocking) while a writer
+        // holds the slot; a locked slot simply reports no length.
+        let len = self.receive.try_lock().map(|buffer| buffer.len());
         f.debug_struct("MemPusher")
-            .field("receive", &self.receive)
+            .field("len", &len)
             .finish_non_exhaustive()
     }
 }
@@ -213,10 +217,20 @@ mod tests {
     }
 
     #[test]
-    fn debug_impl() {
-        // the `Debug` impl for `MemPusher`.
-        let p = MemPusher::new();
-        let _ = format!("{p:?}");
+    fn debug_impl_reports_the_length_not_the_payload() {
+        // The buffer holds downloaded bytes, so `Debug` must not dump it (a log
+        // line would contain the file), but the length is still useful.
+        let mut p = MemPusher::new();
+        p.push(&(0..4), Bytes::copy_from_slice(b"data")).unwrap();
+        let shown = format!("{p:?}");
+        assert!(
+            shown.contains("len: Some(4)"),
+            "the length must be reported, got: {shown}"
+        );
+        assert!(
+            !shown.contains("100, 97, 116, 97") && !shown.contains("data"),
+            "the buffer contents must not be printed, got: {shown}"
+        );
     }
 
     #[test]

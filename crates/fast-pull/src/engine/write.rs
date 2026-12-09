@@ -150,7 +150,9 @@ where
     ///
     /// Retries are spaced by `retry_gap` but never closer than
     /// [`FLUSH_RETRY_FLOOR`], and never longer than what is left of the stall
-    /// window, so the session gives up on time even when `retry_gap` is huge.
+    /// window — except that each wait also has the floor as its minimum, so the
+    /// last one can overshoot the deadline by less than that floor. The session
+    /// still gives up on time when `retry_gap` is huge.
     ///
     /// The window restarts on every beat of the progress clock: a sink that
     /// keeps failing *after* persisting a prefix is still moving, exactly like a
@@ -200,6 +202,16 @@ where
             if !self.stall_timeout.is_zero() {
                 let elapsed = since.elapsed();
                 if elapsed >= self.stall_timeout {
+                    // A caller may abort while this attempt is inside
+                    // `pusher.flush()`, where no cancellation point exists. The
+                    // window has run out too, but the end was the caller's
+                    // decision: reporting `Stalled` here would claim the engine
+                    // gave up on its own, exactly the distinction the event is
+                    // for. The check at the top of the loop cannot see that
+                    // abort because it happened after that check.
+                    if self.token.is_cancelled() {
+                        return;
+                    }
                     // Same report the watchdog makes, and for the same reason:
                     // the session was cancelled by its own stall window, not by
                     // the caller. The watchdog is already stopped by now, so
@@ -446,6 +458,89 @@ mod tests {
         assert!(
             matches!(events.last(), Some(Event::Stalled(t)) if *t == stall_timeout),
             "the flush give-up must end with Stalled({stall_timeout:?}), got: {events:?}",
+        );
+    }
+
+    /// Fails the first flush at once, then, inside the second attempt (where no
+    /// cancellation point runs), cancels the session exactly like a caller's
+    /// `abort` landing on a blocking `flush`.
+    struct CancelDuringSecondFlush {
+        token: CancellationToken,
+        attempts: Arc<AtomicUsize>,
+    }
+
+    impl Pusher for CancelDuringSecondFlush {
+        type Error = std::io::Error;
+
+        fn set_listener(&mut self, _: ProgressListener) {}
+
+        fn push(&mut self, _: &ProgressEntry, _: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+            if attempt == 0 {
+                return Err(std::io::Error::other("first failure"));
+            }
+            // The stall window runs out during this call, and so does the
+            // caller's patience: the abort is only visible after it returns.
+            std::thread::sleep(Duration::from_millis(60));
+            self.token.cancel();
+            Err(std::io::Error::other("aborted by the caller"))
+        }
+    }
+
+    #[test]
+    fn a_caller_abort_inside_a_flushing_sink_is_not_reported_as_stalled() {
+        // The flush window expires while `pusher.flush()` is blocked on the
+        // caller's side: the caller aborts, and only then does the call return.
+        // Reporting `Stalled` would attribute the end to the engine's window and
+        // erase the distinction `abort()` exists to provide.
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let stall_timeout = Duration::from_millis(50);
+        let guard = FlushGuard::new();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            retry_gap: Duration::ZERO,
+            stall_timeout,
+        };
+        ctx.run(
+            CancelDuringSecondFlush {
+                token: token.clone(),
+                attempts: attempts.clone(),
+            },
+            || Received::Closed,
+        );
+
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "the abort must land on the attempt that was already running"
+        );
+        assert!(
+            token.is_cancelled(),
+            "the caller's abort still ended the session"
+        );
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert!(
+            events.iter().any(|e| matches!(e, Event::FlushError(_))),
+            "the failed attempts must still be reported"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Stalled(_))),
+            "a caller abort must not be reported as an engine stall, got: {events:?}"
         );
     }
 

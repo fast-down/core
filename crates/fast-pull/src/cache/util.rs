@@ -118,10 +118,11 @@ pub fn rebuffer_tail(
         return;
     }
     let written = total_len.saturating_sub(rem.len());
-    *cache_size += rem.len();
-    if let Some(old) = cache.insert(start + written as u64, rem) {
-        *cache_size -= old.len();
-    }
+    // The tail is just another chunk at the shifted offset: routing it through
+    // `insert_chunk` clips any cached entry it lands on instead of leaving two
+    // entries over the same offsets (which an eviction order would then decide
+    // between, and which `cache_size` would count twice).
+    insert_chunk(cache, cache_size, start + written as u64, rem);
 }
 
 #[cfg(test)]
@@ -225,15 +226,38 @@ mod tests {
     }
 
     #[test]
-    fn insert_chunk_keeps_adjacent_entries_apart() {
-        // `end == start` of the next entry is not an overlap: the two chunks
-        // must stay separate entries.
+    fn rebuffer_tail_cannot_leave_two_entries_over_one_offset() {
+        // A pusher that returns a remainder longer than the chunk it was given is
+        // already outside the trait contract (the engine reads that as zero
+        // progress and retries), but the cache must not answer by storing
+        // overlapping entries: eviction would then pick one by accident and
+        // `cache_size` would count both. Routing the tail through `insert_chunk`
+        // clips whatever it lands on.
         let mut cache = BTreeMap::new();
         let mut cache_size = 0;
         insert_chunk(&mut cache, &mut cache_size, 0, bb("abcd"));
         insert_chunk(&mut cache, &mut cache_size, 4, bb("efgh"));
-        assert_eq!(cache.keys().copied().collect::<Vec<_>>(), vec![0, 4]);
-        assert_eq!(cache_size, 8);
+        rebuffer_tail(&mut cache, &mut cache_size, 0, 4, bb("zzzzzz"));
+
+        assert_eq!(
+            cache.keys().copied().collect::<Vec<_>>(),
+            vec![0, 6],
+            "the over-long tail must not sit on top of the adjacent entry"
+        );
+        assert_eq!(cache[&0].len(), 6);
+        assert!(cache[&0].iter().all(|&b| b == b'z'));
+        assert_eq!(cache[&6].len(), 2);
+        assert!(cache[&6].iter().all(|&b| b == b'g' || b == b'h'));
+        assert_accounted(&cache, cache_size);
+    }
+
+    #[test]
+    fn rebuffer_tail_is_a_noop_for_an_empty_remainder() {
+        let mut cache = BTreeMap::new();
+        let mut cache_size = 0;
+        insert_chunk(&mut cache, &mut cache_size, 0, bb("abcd"));
+        rebuffer_tail(&mut cache, &mut cache_size, 0, 4, Bytes::new());
+        assert_eq!(cache_size, 4);
         assert_accounted(&cache, cache_size);
     }
 }
