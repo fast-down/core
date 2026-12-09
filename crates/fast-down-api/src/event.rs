@@ -166,10 +166,11 @@ pub enum Event {
     /// would be unsound) report it here so the caller can decide what to do.
     ///
     /// Also emitted at the very end of a run that was about to rename its
-    /// finished `.part`: if the file is found shorter than the recorded progress
-    /// (or cannot be measured), the rename is refused and the run fails, so a
-    /// `.part` truncated while the session was open cannot be published as a
-    /// complete download. The payload is [`StateError::Truncated`] or
+    /// finished `.part`: if the file no longer has the length the recorded
+    /// progress implies (shorter, longer, or it cannot be measured), the rename is
+    /// refused and the run fails, so a `.part` corrupted while the session was
+    /// open cannot be published as a complete download. The payload is
+    /// [`StateError::Truncated`], [`StateError::PartGrew`] or
     /// [`StateError::PartUnreadable`] in that case.
     ResumeError(StateError),
     /// Another run already owns the same `.fd`/`.part` pair, in this process or
@@ -203,11 +204,20 @@ pub enum Event {
     PullError(WorkerId, TaskError),
     /// Worker `id`'s fetch exceeded its time budget and was aborted.
     PullTimeout(WorkerId),
-    /// No chunk arrived for [`crate::Config::stall_timeout`], so the run was
-    /// cancelled instead of retrying forever. Carries the configured timeout.
+    /// No progress was made for [`crate::Config::stall_timeout`], so the engine
+    /// cancelled the run instead of retrying forever. Carries the configured
+    /// timeout.
     ///
-    /// The accepted bytes stay in the `.part`, so a later resume continues from
-    /// them.
+    /// Two phases can raise it, with different meanings for "no progress": the
+    /// pull side stopped delivering (no accepted chunk and no completed push for
+    /// the window), or every chunk had already arrived and the final flush
+    /// persisted nothing for the window (a full disk, a dead device). A caller's
+    /// [`abort`](crate::RunHandle::abort) never produces it, even when it
+    /// lands inside a blocking flush.
+    ///
+    /// Bytes the sink already accepted stay in the `.part`, so a later resume
+    /// continues from the recorded progress; bytes that were only buffered and
+    /// never flushed are fetched again.
     Stalled(Duration),
     /// Worker `id` pulled some bytes into memory.
     ///

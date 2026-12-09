@@ -70,12 +70,17 @@ const fn decide(policy: StartPolicy, outcome: &ResumeOutcome) -> Fate {
                 Recovery::Fresh => Fate::Fresh,
                 Recovery::Fail => Fate::Fail,
             },
-            // The `.part` itself could not be measured, so whether the recorded
-            // progress is still there is unknown. No policy can turn that into a
-            // fresh download: replacing the pair would overwrite a `.fd` whose
-            // progress is probably fine, and the failure is usually transient.
-            // Refuse and keep the state, for a later retry to resume from.
-            StateError::PartUnreadable { .. } => Fate::Fail,
+            // Neither can be turned into a fresh download by a policy.
+            //
+            // `PartUnreadable`: the `.part` could not be measured, so whether the
+            // recorded progress is still there is unknown. Replacing the pair
+            // would overwrite a `.fd` whose progress is probably fine, and the
+            // failure is usually transient — refuse and keep the state for a
+            // later retry to resume from.
+            //
+            // `PartGrew`: only finalisation raises it; the run is already complete,
+            // so there is nothing to resume.
+            StateError::PartUnreadable { .. } | StateError::PartGrew { .. } => Fate::Fail,
             // The probe never answered, so the state may still be resumable. The
             // default keeps it and refuses; `Fresh` replaces it with a whole-file
             // download.
@@ -1018,11 +1023,12 @@ async fn drive_session(
 ///
 /// Before the rename the `.part` is measured once more against
 /// [`Record::recorded_end`]. The sink wrote through its own handle, which this
-/// layer cannot reach, so a `.part` truncated or replaced while the session was
-/// open would otherwise be renamed (or a zero-filled replacement renamed) as if
-/// the download were complete. A short file is reported as the same
-/// [`StateError::Truncated`] a resume probe would raise and is never renamed.
-/// The check is length-only: `MmapFilePusher` keeps no descriptor unless
+/// layer cannot reach, so a `.part` truncated, grown or replaced while the
+/// session was open would otherwise be renamed (or a zero-filled replacement
+/// renamed) as if the download were complete. A shorter file is reported as the
+/// same [`StateError::Truncated`] a resume probe would raise; a longer one, which
+/// holds bytes no chunk accounts for, as [`StateError::PartGrew`]. Neither is
+/// renamed. The check is length-only: `MmapFilePusher` keeps no descriptor unless
 /// `sync_all` was requested, so the inode cannot be compared here, and a
 /// same-length corruption (an mmap write that could not allocate) is invisible.
 async fn finalize(
@@ -1035,9 +1041,16 @@ async fn finalize(
 ) -> TerminationReason {
     let recorded_end = record.recorded_end();
     match fs::metadata(tmp_path).await {
-        Ok(meta) if meta.len() >= recorded_end => {}
-        Ok(meta) => {
+        Ok(meta) if meta.len() == recorded_end => {}
+        Ok(meta) if meta.len() < recorded_end => {
             let _ = tx.send(Event::ResumeError(StateError::Truncated {
+                actual_size: meta.len(),
+                recorded_size: recorded_end,
+            }));
+            return TerminationReason::Failed;
+        }
+        Ok(meta) => {
+            let _ = tx.send(Event::ResumeError(StateError::PartGrew {
                 actual_size: meta.len(),
                 recorded_size: recorded_end,
             }));
@@ -1517,6 +1530,57 @@ mod tests {
             truncated,
             Some((16, 64)),
             "the refusal must carry the same Truncated verdict a resume probe reports"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A `.part` that grew while the session was open must not be renamed
+    /// either: the extra bytes are not part of the recorded download.
+    #[tokio::test]
+    async fn finalize_refuses_to_rename_a_grown_part() {
+        let dir =
+            std::env::temp_dir().join(format!("fd_runner_finalize_grown_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let final_path = dir.join("out.bin");
+        let tmp_path = dir.join("out.bin.part");
+        let fd_path = dir.join("out.bin.fd");
+        tokio::fs::write(&tmp_path, vec![0u8; 80]).await.unwrap();
+
+        let mut record = Record::new(download_url(), PartialConfig::default());
+        record.size = 64;
+        record.set_progress(vec![0..64]);
+
+        let config = Config {
+            overwrite: true,
+            ..Config::default()
+        };
+        let (tx, rx) = create_channel();
+        let reason = finalize(&config, &record, &final_path, &tmp_path, &fd_path, &tx).await;
+        drop(tx);
+
+        assert_eq!(
+            reason,
+            TerminationReason::Failed,
+            "a grown .part must not be reported as a completed download"
+        );
+        assert!(!final_path.exists(), "the grown .part must not be renamed");
+
+        let mut grew = None;
+        while let Ok(event) = rx.recv().await {
+            if let Event::ResumeError(StateError::PartGrew {
+                actual_size,
+                recorded_size,
+            }) = event
+            {
+                grew = Some((actual_size, recorded_size));
+            }
+        }
+        assert_eq!(
+            grew,
+            Some((80, 64)),
+            "the refusal must name the extra bytes instead of claiming truncation"
         );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;

@@ -50,6 +50,26 @@ pub enum StateError {
         /// Size implied by the recorded progress.
         recorded_size: u64,
     },
+    /// The `.part` file is longer than the recorded progress when the run is
+    /// about to be published.
+    ///
+    /// Only finalisation raises it: a completed run's recorded ranges cover the
+    /// whole file, so the file's length must equal the highest recorded offset.
+    /// A longer file holds bytes no chunk accounted for (something wrote to the
+    /// `.part` while the session was open); renaming it would publish the
+    /// trailing garbage as part of the download. A resume probe never reports
+    /// this: in a partial run a pre-sized `.part` is legitimately longer than
+    /// the recorded progress.
+    #[error(
+        "the .part is longer than the recorded progress: holds {actual_size} bytes, \
+         state records {recorded_size}"
+    )]
+    PartGrew {
+        /// Actual `.part` size on disk.
+        actual_size: u64,
+        /// Size implied by the recorded progress.
+        recorded_size: u64,
+    },
     /// The `.part` could not be measured, so its recorded progress cannot be
     /// verified.
     ///
