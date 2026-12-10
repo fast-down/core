@@ -63,8 +63,20 @@ impl<P: Pusher> BufWriterPusher<P> {
     /// A zero capacity is accepted but degenerate: every write is at least as
     /// large as the capacity, so it bypasses the buffer and goes straight to the
     /// inner pusher. `CacheFilePusher::new` rejects it for the file pipeline.
+    ///
+    /// # Panics
+    /// Panics if `capacity` exceeds `isize::MAX`. `BytesMut::with_capacity`
+    /// cannot represent a larger allocation and would panic (or abort) inside
+    /// the allocator; the explicit check reports the bad value instead. Use
+    /// `CacheFilePusher::new` when the capacity comes from configuration and
+    /// should fail as an error rather than a panic.
     #[must_use]
     pub fn new(inner: P, capacity: usize) -> Self {
+        assert!(
+            isize::try_from(capacity).is_ok(),
+            "buffer capacity {capacity} exceeds the largest supported value {}",
+            isize::MAX,
+        );
         Self {
             inner,
             buf: BytesMut::with_capacity(capacity),
@@ -468,6 +480,15 @@ mod tests {
         let l = log.lock().unwrap();
         assert_eq!(l.len(), 1);
         assert_eq!(l[0], (0, 4, b"abcd".to_vec()));
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds the largest supported value")]
+    fn new_rejects_a_capacity_larger_than_isize_max() {
+        // `BytesMut::with_capacity` would panic inside the allocator (with a
+        // generic message) on some targets and abort on others; the constructor
+        // checks first so the bad value is named and the panic is deterministic.
+        let _ = BufWriterPusher::new(RecordingPusher::default(), usize::MAX);
     }
 
     #[test]

@@ -121,6 +121,27 @@ impl Pusher for FailingSink {
     }
 }
 
+/// Sink that accepts nothing and hands back a remainder **longer** than the
+/// chunk it was given, and not a suffix of it.
+///
+/// That is outside the [`Pusher`] contract — the engine reads it as zero
+/// progress and retries — but a cache decorator around it must not let the bogus
+/// tail overwrite the bytes cached after the chunk: it may only re-buffer as much
+/// as the chunk it retried accounts for.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OverlongRemainderSink;
+
+impl Pusher for OverlongRemainderSink {
+    type Error = std::io::Error;
+
+    fn push(&mut self, _: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
+        let mut longer = Vec::with_capacity(bytes.len() + 4);
+        longer.extend_from_slice(b"!!!!");
+        longer.extend_from_slice(&bytes);
+        Err((std::io::Error::other("overlong"), Bytes::from(longer)))
+    }
+}
+
 /// Inner sink that persists only the first 2 bytes of its first chunk, then
 /// fails with the unwritten tail, to exercise partial-write re-buffering.
 #[derive(Clone)]
@@ -252,5 +273,22 @@ impl Pusher for FlushPanickingSink {
     fn flush(&mut self) -> Result<(), Self::Error> {
         self.flushed.store(true, Ordering::SeqCst);
         panic!("flush panic");
+    }
+}
+
+/// A sink whose first `push` panics, while the pull side is still alive.
+///
+/// Unlike [`FlushPanickingSink`] this panics before every worker has exited, so
+/// a prefetched response that no task consumed yet is still in the engine's
+/// slot when the driver unwinds. Tests use it to pin that the write driver
+/// releases such a value on the panic path.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PushPanickingSink;
+
+impl Pusher for PushPanickingSink {
+    type Error = std::io::Error;
+
+    fn push(&mut self, _: &ProgressEntry, _: Bytes) -> Result<(), (Self::Error, Bytes)> {
+        panic!("push panic");
     }
 }

@@ -107,6 +107,12 @@ pub(super) fn insert_chunk(
 
 /// Re-buffer the tail an inner `push` refused, at the offset just past the
 /// bytes it did write. `total_len` is the length of the chunk that was pushed.
+///
+/// A `rem` longer than `total_len` is outside the trait contract (the engine
+/// reads it as zero progress), but it must not corrupt the cache: `written` is
+/// zero then, and inserting the whole thing at `start` would cover whatever is
+/// cached after this chunk. The tail is clipped to the bytes this chunk can
+/// still account for, so the over-long part is discarded.
 pub fn rebuffer_tail(
     cache: &mut BTreeMap<u64, Bytes>,
     cache_size: &mut usize,
@@ -118,6 +124,14 @@ pub fn rebuffer_tail(
         return;
     }
     let written = total_len.saturating_sub(rem.len());
+    // `total_len - written` is `min(total_len, rem.len())`. Slicing by `Bytes`
+    // keeps the remainder zero-copy, and keeping it <= the chunk's own length
+    // is what stops it from reaching into the next cached chunk.
+    let rem = if rem.len() > total_len {
+        rem.slice(..total_len)
+    } else {
+        rem
+    };
     // The tail is just another chunk at the shifted offset: routing it through
     // `insert_chunk` clips any cached entry it lands on instead of leaving two
     // entries over the same offsets (which an eviction order would then decide
@@ -227,12 +241,12 @@ mod tests {
 
     #[test]
     fn rebuffer_tail_cannot_leave_two_entries_over_one_offset() {
-        // A pusher that returns a remainder longer than the chunk it was given is
-        // already outside the trait contract (the engine reads that as zero
+        // A pusher that returns a remainder longer than the chunk it was pushed
+        // with is outside the trait contract (the engine reads that as zero
         // progress and retries), but the cache must not answer by storing
         // overlapping entries: eviction would then pick one by accident and
-        // `cache_size` would count both. Routing the tail through `insert_chunk`
-        // clips whatever it lands on.
+        // `cache_size` would count both. The over-long part is discarded, so the
+        // tail can only cover the chunk it came from.
         let mut cache = BTreeMap::new();
         let mut cache_size = 0;
         insert_chunk(&mut cache, &mut cache_size, 0, bb("abcd"));
@@ -241,14 +255,37 @@ mod tests {
 
         assert_eq!(
             cache.keys().copied().collect::<Vec<_>>(),
-            vec![0, 6],
-            "the over-long tail must not sit on top of the adjacent entry"
+            vec![0, 4],
+            "the over-long tail must not reach into the adjacent entry"
         );
-        assert_eq!(cache[&0].len(), 6);
+        assert_eq!(cache[&0].len(), 4);
         assert!(cache[&0].iter().all(|&b| b == b'z'));
-        assert_eq!(cache[&6].len(), 2);
-        assert!(cache[&6].iter().all(|&b| b == b'g' || b == b'h'));
+        assert_eq!(&cache[&4][..], b"efgh", "the next chunk must stay intact");
         assert_accounted(&cache, cache_size);
+        assert_eq!(cache_size, 8);
+    }
+
+    #[test]
+    fn rebuffer_tail_clips_a_non_suffix_remainder_to_the_chunk_it_retries() {
+        // The bogus remainder need not start with the chunk's bytes; only its
+        // length matters. A tail longer than the chunk is clipped at `total_len`,
+        // so a rebuffer at a non-zero start cannot create a run that swallows the
+        // gap or a later entry either.
+        let mut cache = BTreeMap::new();
+        let mut cache_size = 0;
+        insert_chunk(&mut cache, &mut cache_size, 10, bb("wxyz"));
+        insert_chunk(&mut cache, &mut cache_size, 20, bb("QRST"));
+        rebuffer_tail(&mut cache, &mut cache_size, 10, 4, bb("0123456789"));
+
+        assert_eq!(
+            cache.keys().copied().collect::<Vec<_>>(),
+            vec![10, 20],
+            "the clipped tail must stay inside [10, 14)"
+        );
+        assert_eq!(&cache[&10][..], b"0123");
+        assert_eq!(&cache[&20][..], b"QRST");
+        assert_accounted(&cache, cache_size);
+        assert_eq!(cache_size, 8);
     }
 
     #[test]

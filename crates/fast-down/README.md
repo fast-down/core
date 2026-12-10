@@ -152,6 +152,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 push_queue_cap: 1024,
                 min_chunk_size: 1 << 20,
                 max_speculative: 3,
+                max_unproductive_pushes: 3,
             },
         )
     } else {
@@ -164,6 +165,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         )
     };
@@ -210,7 +212,9 @@ fn main() {}
 
 A sequential, single-threaded download uses
 `fast_down::single::download_single` and `fast_down::single::DownloadOptions`
-(which has `retry_gap`, `push_queue_cap`, `stall_timeout`, and
-`max_unproductive_attempts`). The example above switches to it whenever the
+(which has `retry_gap`, `push_queue_cap`, `stall_timeout`,
+`max_unproductive_attempts` for source restarts, and
+`max_unproductive_pushes` for rejected pushes). The example above switches to it
+whenever the
 resource's size or range support is unknown, because the multi-stream entry
 point needs the chunk list it can only build from both.

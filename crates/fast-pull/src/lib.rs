@@ -18,7 +18,7 @@ pub use base::invert::{InvertIter, invert};
 pub use base::merge::Merge;
 pub use base::progress::{ProgressEntry, Total};
 pub use base::puller::{PullResult, PullStream, Puller, PullerError};
-pub use base::pusher::{AnyError, BoxPusher, ProgressListener, Pusher};
+pub use base::pusher::{AnyError, BoxPusher, ProgressListener, PushError, Pusher};
 
 pub use cache::buf_writer::BufWriterPusher;
 pub use cache::direct::CacheDirectPusher;

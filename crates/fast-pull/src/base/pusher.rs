@@ -18,6 +18,74 @@ use bytes::Bytes;
 /// parameter does not trip `clippy::type_complexity`.
 pub type ProgressListener = Box<dyn FnMut(ProgressEntry) + Send + 'static>;
 
+/// Extension trait for push/flush errors, telling a permanent failure from a
+/// possibly transient one.
+///
+/// [`PullerError`](crate::PullerError) is the source-side counterpart. Their
+/// defaults deliberately differ: a puller that guesses "transient" only wastes
+/// one attempt, while a pusher that guesses "permanent" cancels the whole
+/// download. This trait therefore defaults to `false` (retry, and let
+/// `max_unproductive_pushes`/`stall_timeout` decide), and `PullerError` defaults
+/// to `true` (abandon the attempt).
+pub trait PushError: std::error::Error + Send + Sync + Unpin + 'static {
+    /// Whether repeating the same `push` or `flush` must fail the same way.
+    ///
+    /// The engine calls this for every push and flush error. Returning `true`
+    /// means "the same call would fail with the same error again" — an offset or
+    /// length the sink can never accept, an allocation of that size that can
+    /// never be satisfied, a handle that is already dead. The engine then
+    /// reports the error once, cancels the session, skips the final flush and
+    /// leaves the download aborted; it does not retry and does not spend the
+    /// [`max_unproductive_pushes`](crate::multi::DownloadOptions::max_unproductive_pushes)
+    /// budget on it. Returning `false` (the default) means the error may be
+    /// transient, so the usual
+    /// [`retry_gap`](crate::multi::DownloadOptions::retry_gap) retry and the
+    /// zero-progress bound still apply.
+    ///
+    /// Implementations must classify by the error's *type*, not by the sink's
+    /// state: the trait is on the error, so the same value answers the same way
+    /// wherever it surfaces.
+    fn is_irrecoverable(&self) -> bool {
+        false
+    }
+}
+
+impl PushError for std::io::Error {
+    fn is_irrecoverable(&self) -> bool {
+        // * `InvalidInput` — an offset/length contract violation (a range the
+        //   file cannot address, a payload whose length disagrees with it): the
+        //   same call necessarily fails again.
+        // * `Unsupported` — this sink/target cannot perform this write at all.
+        // * `OutOfMemory` — an allocation of the same size will fail again while
+        //   nothing else changes.
+        // Deliberately *not* permanent: `StorageFull` and `PermissionDenied`
+        // (external state may change), `TimedOut`/`Interrupted` (transient by
+        // definition), and everything else. Those stay with the zero-progress
+        // bound and `stall_timeout`.
+        matches!(
+            self.kind(),
+            std::io::ErrorKind::InvalidInput
+                | std::io::ErrorKind::Unsupported
+                | std::io::ErrorKind::OutOfMemory
+        )
+    }
+}
+
+#[allow(clippy::uninhabited_references)]
+impl PushError for std::convert::Infallible {
+    fn is_irrecoverable(&self) -> bool {
+        match *self {}
+    }
+}
+
+impl PushError for Box<dyn AnyError> {
+    fn is_irrecoverable(&self) -> bool {
+        // The erased value kept its original classification through its own
+        // `PushError` impl; dyn dispatch reaches it.
+        (**self).is_irrecoverable()
+    }
+}
+
 /// Abstraction over a data sink that receives pushed byte chunks.
 ///
 /// The pusher writes data to its destination and can optionally flush.
@@ -36,7 +104,7 @@ pub type ProgressListener = Box<dyn FnMut(ProgressEntry) + Send + 'static>;
 /// [`abort`]: crate::DownloadResult::abort
 pub trait Pusher: Send + 'static {
     /// Error produced while pushing.
-    type Error: std::error::Error + Send + Sync + Unpin + 'static;
+    type Error: PushError;
     /// Write `content` covering the given `range` to the destination.
     ///
     /// Returning `Ok(())` means the sink took responsibility for `content`; a
@@ -86,19 +154,28 @@ pub trait Pusher: Send + 'static {
     /// # What the engine does with a failure
     ///
     /// Every error is reported as [`Event::PushError`](crate::Event::PushError)
-    /// and then retried after
-    /// [`retry_gap`](crate::multi::DownloadOptions::retry_gap), however many
-    /// times it recurs: this trait has no "permanent failure" signal, so a sink
-    /// that rejects the whole chunk every time is ended only by
-    /// [`stall_timeout`](crate::multi::DownloadOptions::stall_timeout), and with
-    /// a zero gap and a zero timeout not at all. A sink that keeps persisting a
-    /// prefix and then failing does not hit that bound: the written prefix counts
-    /// as progress (and a leaf sink reports it through the listener), so it is
-    /// treated as a slow sink rather than a dead one. The reported range is the
-    /// one handed to the sink for that attempt — already shifted past the bytes
-    /// an earlier attempt wrote — so a chunk can produce several `Pushing` /
-    /// `PushError` events, and with a cache decorator the range that actually
-    /// failed may lie elsewhere.
+    /// and then handled according to
+    /// [`PushError::is_irrecoverable`](PushError::is_irrecoverable): an error
+    /// classified as permanent ends the session at once — no retry, no flush,
+    /// the buffered bytes are discarded and the download is reported as aborted.
+    /// Any other error is retried after
+    /// [`retry_gap`](crate::multi::DownloadOptions::retry_gap), and the engine
+    /// separately bounds a run of zero-progress attempts: a sink that rejects
+    /// chunks in a row without persisting any byte is given up on after the
+    /// session's configured bound —
+    /// [`max_unproductive_pushes`](crate::single::DownloadOptions::max_unproductive_pushes)
+    /// for the sequential engine,
+    /// [`max_unproductive_pushes`](crate::multi::DownloadOptions::max_unproductive_pushes)
+    /// for the concurrent one (three in both by default). Giving up cancels the
+    /// session and skips the flush, so the download is reported as aborted rather
+    /// than retried forever. A sink that keeps persisting a prefix and then
+    /// failing does not hit that bound: the written prefix counts as progress
+    /// (and a leaf sink reports it through the listener), so it is treated as a
+    /// slow sink rather than a dead one. The reported range is the one handed to
+    /// the sink for that attempt — already shifted past the bytes an earlier
+    /// attempt wrote — so a chunk can produce several `Pushing` / `PushError`
+    /// events, and with a cache decorator the range that actually failed may lie
+    /// elsewhere.
     ///
     /// Requirement 3 is the sharp edge: an empty remainder is *reported as an
     /// error* first and then counted as written, so that range's `PushProgress`
@@ -118,7 +195,12 @@ pub trait Pusher: Send + 'static {
     /// The engine retries a failed flush after its
     /// [`retry_gap`](crate::multi::DownloadOptions::retry_gap), never closer than
     /// 1 ms, until it succeeds, the session is cancelled, or the stall window
-    /// (measured from the last progress) expires. `Err` carries no remainder, so
+    /// (measured from the last progress) expires. A flush error for which
+    /// [`PushError::is_irrecoverable`](PushError::is_irrecoverable) returns
+    /// `true` is not retried at all: the session is cancelled with the error
+    /// reported once, so a dead handle cannot loop forever when the stall window
+    /// is disabled.
+    /// `Err` carries no remainder, so
     /// everything not written must stay buffered for the next call, and a later
     /// `Ok` must mean that everything left the pusher; a partial flush that
     /// forgot its tail would lose it silently. Returning `Ok` when nothing is
@@ -140,9 +222,13 @@ pub trait Pusher: Send + 'static {
     fn set_listener(&mut self, cb: ProgressListener) {}
 }
 
-/// Marker trait for type-erased error types.
-pub trait AnyError: std::error::Error + Send + Sync + Unpin + 'static {}
-impl<T: std::error::Error + Send + Sync + Unpin + 'static> AnyError for T {}
+/// Trait for type-erased error types.
+///
+/// Carries [`PushError`] along, so boxing a pusher keeps the permanent-failure
+/// classification: [`Box<dyn AnyError>`] forwards
+/// [`is_irrecoverable`](PushError::is_irrecoverable) to the stored value.
+pub trait AnyError: std::error::Error + Send + Sync + Unpin + 'static + PushError {}
+impl<T: PushError> AnyError for T {}
 
 impl std::error::Error for Box<dyn AnyError> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
@@ -225,6 +311,35 @@ mod tests {
     }
 
     #[test]
+    fn io_error_is_classified_by_kind() {
+        // The single classification shared by every sink that uses `io::Error`.
+        let permanent = [
+            std::io::ErrorKind::InvalidInput,
+            std::io::ErrorKind::Unsupported,
+            std::io::ErrorKind::OutOfMemory,
+        ];
+        for kind in permanent {
+            assert!(
+                std::io::Error::new(kind, "permanent").is_irrecoverable(),
+                "{kind:?} must be classified as irrecoverable"
+            );
+        }
+        let transient = [
+            std::io::ErrorKind::StorageFull,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::Interrupted,
+            std::io::ErrorKind::Other,
+        ];
+        for kind in transient {
+            assert!(
+                !std::io::Error::new(kind, "transient").is_irrecoverable(),
+                "{kind:?} must stay recoverable"
+            );
+        }
+    }
+
+    #[test]
     fn default_set_listener_is_noop() {
         // Exercises the default `Pusher::set_listener` body and the
         // default-`flush` `DummyPusher::push` path.
@@ -265,6 +380,7 @@ mod tests {
                 Some(&self.0)
             }
         }
+        impl PushError for Outer {}
         let boxed: Box<dyn AnyError> = BoxPusher::upcast(Outer(Inner));
         let source = boxed.source().expect("the cause must survive erasure");
         assert_eq!(source.to_string(), "inner");

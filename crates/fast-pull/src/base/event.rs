@@ -18,7 +18,7 @@ pub type WorkerId = usize;
 /// dropped silently. Behavioural consumers such as `engine/stats.rs` match with
 /// `_ =>` and have to be extended by hand.
 #[derive(Debug)]
-pub enum Event<PullError, PushError> {
+pub enum Event<RE, WE> {
     /// A worker started fetching its assigned range (carries its id).
     ///
     /// Sent once per attempt: a retry, a steal, or a re-request after a stream
@@ -26,7 +26,7 @@ pub enum Event<PullError, PushError> {
     /// tell which span was requested.
     Pulling(WorkerId),
     /// A worker failed to fetch its range.
-    PullError(WorkerId, PullError),
+    PullError(WorkerId, RE),
     /// A worker's fetch exceeded its time budget and was aborted.
     PullTimeout(WorkerId),
     /// A worker pulled a range into memory (not yet written).
@@ -52,7 +52,7 @@ pub enum Event<PullError, PushError> {
     ///
     /// Emitted by the write driver, with the same ordering caveat as
     /// [`Pushing`](Self::Pushing).
-    PushError(WorkerId, ProgressEntry, PushError),
+    PushError(WorkerId, ProgressEntry, WE),
     /// A range was successfully written to the sink.
     ///
     /// A buffering decorator reports the range it flush-wrote, which may be
@@ -75,7 +75,7 @@ pub enum Event<PullError, PushError> {
     ///
     /// Sent for every failed attempt, so a flush that keeps failing reports one
     /// event per retry.
-    FlushError(PushError),
+    FlushError(WE),
     /// A worker left its pull loop and exited.
     ///
     /// Sent when a worker runs out of work: the sequential engine's stream

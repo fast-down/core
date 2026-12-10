@@ -11,10 +11,14 @@ use tokio::io::SeekFrom;
 /// File pusher using a raw `std::fs::File` with random-access writes and **no**
 /// userspace write buffer.
 ///
-/// Every [`push`](Pusher::push) seeks to `range.start` and writes directly to the
-/// OS. It is intended to be wrapped by a buffering decorator such as
-/// [`crate::BufWriterPusher`] when syscall batching is desired, or used directly
-/// when writes are already large/sequential.
+/// Each [`push`](Pusher::push) writes directly to the OS. It seeks only when the
+/// chunk does not continue at the file cursor the previous write left (the
+/// cursor is tracked in `p`); a contiguous write goes straight to `write`
+/// without a syscall for the seek. The OS file cursor is re-synchronised after
+/// every partial write, so a chunk that resumes exactly where the last one
+/// stopped is the common fast path. It is intended to be wrapped by a buffering
+/// decorator such as [`crate::BufWriterPusher`] when syscall batching is
+/// desired, or used directly when writes are already large/sequential.
 ///
 /// The `sync_all` flag controls whether `fsync` is called on
 /// [`flush`](Pusher::flush). A bare `std::fs::File` has no userspace buffer, so

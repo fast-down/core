@@ -91,6 +91,7 @@ async fn main() {
             push_queue_cap: 16,
             stall_timeout: std::time::Duration::from_secs(60),
             max_unproductive_attempts: 3,
+            max_unproductive_pushes: 3,
         },
     );
     while result.recv().await.is_ok() {}

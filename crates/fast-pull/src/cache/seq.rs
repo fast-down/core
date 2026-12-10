@@ -134,7 +134,8 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::utils::testkit::{
-        FailingSink, PartialSink, RecordingSink, TricklingSink, bb, check_overlapping_repush,
+        FailingSink, OverlongRemainderSink, PartialSink, RecordingSink, TricklingSink, bb,
+        check_overlapping_repush,
     };
     use std::sync::atomic::Ordering;
 
@@ -251,6 +252,44 @@ mod tests {
         assert_eq!(pushes[0].0, 0..10); // original chunk handed to inner
         assert_eq!(pushes[1].0, 2..10); // tail re-buffered at correct offset
         assert_eq!(&pushes[1].1[..], b"AAAAAAAA");
+    }
+
+    #[test]
+    fn overlong_remainder_is_clipped_instead_of_overwriting_the_neighbour() {
+        // A sink that returns a remainder longer than the chunk it was pushed
+        // with is outside the contract, but the decorator must not answer by
+        // letting the bogus tail cover the next cached chunk: `flush` evicts
+        // [0..10), the sink hands back 14 bytes, and the cache may only keep the
+        // 10 bytes that chunk accounts for. [10..20) has to survive untouched.
+        let mut p = CacheSeqPusher::new(OverlongRemainderSink, 1024, 0);
+        p.push(&(0..10), bb(&"A".repeat(10))).unwrap();
+        p.push(&(10..20), bb(&"B".repeat(10))).unwrap();
+        assert_eq!(
+            p.cache_size, 20,
+            "both chunks are buffered before the flush"
+        );
+        assert!(p.flush().is_err(), "the sink never accepts a chunk");
+
+        assert_eq!(
+            p.cache.keys().copied().collect::<Vec<_>>(),
+            vec![0, 10],
+            "an over-long tail must not create an entry that reaches past 10"
+        );
+        assert_eq!(
+            p.cache[&0].len(),
+            10,
+            "the tail must be clipped to the retried chunk's length"
+        );
+        assert_eq!(
+            &p.cache[&10][..],
+            &[b'B'; 10][..],
+            "the neighbouring chunk must not be overwritten by the bogus tail"
+        );
+        assert_eq!(
+            p.cache.values().map(Bytes::len).sum::<usize>(),
+            p.cache_size,
+            "cache_size must equal the cached bytes"
+        );
     }
 
     #[test]

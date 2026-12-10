@@ -117,16 +117,16 @@ impl Default for FlushGuard {
 /// The stall decision is serialised with the final flush through `guard`: a
 /// writer that already entered the flush wins, and the watchdog then leaves the
 /// session alone instead of cancelling it mid-flush.
-pub fn spawn_stall_watch<PullError, PushError>(
-    tx: &crossfire::MTx<mpmc::List<Event<PullError, PushError>>>,
+pub fn spawn_stall_watch<RE, WE>(
+    tx: &crossfire::MTx<mpmc::List<Event<RE, WE>>>,
     abort: CancellationToken,
     stop: CancellationToken,
     clock: Arc<ProgressClock>,
     timeout: Duration,
     guard: Arc<FlushGuard>,
 ) where
-    PullError: Send + Unpin + 'static,
-    PushError: Send + Unpin + 'static,
+    RE: Send + Unpin + 'static,
+    WE: Send + Unpin + 'static,
 {
     if timeout.is_zero() {
         return;

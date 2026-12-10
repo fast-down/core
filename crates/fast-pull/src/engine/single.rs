@@ -33,10 +33,14 @@ pub struct DownloadOptions {
     /// [`Duration::ZERO`] disables the backoff: a failed pull or push is retried
     /// immediately, as fast as the loop can spin. Combined with a zero
     /// [`stall_timeout`](Self::stall_timeout), which turns the watchdog off, a
-    /// sink or puller that fails permanently leaves the session with no
-    /// terminating condition, and the unbounded event channel grows at memory
-    /// speed for as long as the caller does not drain it. The final flush retries
-    /// are floored at a millisecond, so a zero gap cannot spin there.
+    /// puller that fails permanently leaves the session with no terminating
+    /// condition, and the unbounded event channel grows at memory speed for as
+    /// long as the caller does not drain it. A sink that rejects chunk after
+    /// chunk without accepting a byte is bounded by
+    /// [`max_unproductive_pushes`](Self::max_unproductive_pushes) instead;
+    /// setting that to `0` too leaves a permanently failing sink unbounded as
+    /// well. The final flush retries are floored at a millisecond, so a zero gap
+    /// cannot spin there.
     pub retry_gap: Duration,
     /// Capacity of the bounded pull→push queue, counted in **slots**, not bytes.
     ///
@@ -61,6 +65,11 @@ pub struct DownloadOptions {
     /// `stall_timeout` has to exceed the time to first byte (DNS, connect, TLS),
     /// or the first request is killed before it can deliver anything.
     ///
+    /// The window is only observed between attempts: a `push` or `flush` that is
+    /// already executing is never interrupted by it (there is no cancellation
+    /// point inside the sink), so the call runs to completion and only its result
+    /// is judged.
+    ///
     /// Retrying a final flush is bounded by the same window, but measured from
     /// the last progress rather than from the first failure: every beat restarts
     /// it, so a flush whose sink reports the bytes it persists is never cut off;
@@ -83,12 +92,38 @@ pub struct DownloadOptions {
     /// forever. After `max` consecutive unproductive restarts, the session
     /// stays alive for one more attempt; when *that* one also makes no progress
     /// the session is cancelled and `is_aborted()` reports the truncated
-    /// download. `1` therefore means "one retry", and the default allows three.
+    /// download. `1` therefore means "one retry", and the `fast-down-api`
+    /// crate's `Config::max_unproductive_attempts` default allows three. (This
+    /// type has no `Default`, so the value has no default of its own.)
     ///
-    /// `0` disables the bound: the restarts are then limited only by
+    /// `0` disables this bound: the restarts are then limited only by
     /// [`stall_timeout`](Self::stall_timeout), which a source that delivers
     /// anything keeps at bay.
+    ///
+    /// This counter only covers pull restarts. A rejected push has its own
+    /// bound, [`max_unproductive_pushes`](Self::max_unproductive_pushes).
     pub max_unproductive_attempts: u32,
+    /// Consecutive pushes that accept no byte before the session is cancelled.
+    ///
+    /// The write driver tolerates this many consecutive zero-progress pushes and
+    /// gives up on the next: the token is cancelled, the sink is left unflushed,
+    /// the buffered bytes are discarded and [`is_aborted`] reports the truncated
+    /// download. A push that persists a prefix (or succeeds) counts as progress
+    /// and resets the count. This is the same "tolerate N, end on the next" rule
+    /// as [`max_unproductive_attempts`](Self::max_unproductive_attempts), applied
+    /// to pushes instead of pull restarts.
+    ///
+    /// The `fast-down-api` crate's `Config::max_unproductive_pushes` defaults to
+    /// three, the value this engine used before the options were split. (This
+    /// type has no `Default`, so the value has no default of its own.)
+    ///
+    /// `0` disables this bound only: the sequential restarts are still bounded
+    /// by [`max_unproductive_attempts`](Self::max_unproductive_attempts), and a
+    /// permanently failing sink is then limited only by
+    /// [`stall_timeout`](Self::stall_timeout) or a caller's abort.
+    ///
+    /// [`is_aborted`]: crate::DownloadResult::is_aborted
+    pub max_unproductive_pushes: u32,
 }
 
 /// Start a single-threaded sequential download.
@@ -104,6 +139,15 @@ pub struct DownloadOptions {
 /// The end of the pull stream — `Ok(None)` from `try_next` — normally ends the
 /// download: the pull task stops claiming and the push driver flushes whatever
 /// it was given, so an empty source is a completed download.
+///
+/// A [`PullStream`](crate::PullStream) carries no total length, so when the
+/// source does not declare one there is nothing to compare an end against: the
+/// end of the stream *is* the completion signal, and a body truncated by the
+/// server is indistinguishable from a genuinely short file. Completeness is the
+/// caller's check — an HTTP layer verifies `Content-Length`/`Range` against the
+/// bytes received. This crate cannot detect the difference, and it never
+/// reports a stream as incomplete just because it stopped.
+///
 /// The one exception is a stream that ends *before* the furthest byte an earlier
 /// attempt reached: the sink then still holds stale bytes past the end, which the
 /// new attempt did not overwrite. Reporting success would rename a corrupt file,
@@ -120,7 +164,11 @@ pub struct DownloadOptions {
 /// [`max_unproductive_attempts`](DownloadOptions::max_unproductive_attempts)
 /// consecutive restarts fail to get past the furthest attempt so far, the
 /// session is cancelled instead of retrying forever; `is_aborted()` then reports
-/// the truncated download.
+/// the truncated download. The sink's zero-progress bound is separate: after
+/// more than
+/// [`max_unproductive_pushes`](DownloadOptions::max_unproductive_pushes)
+/// consecutive pushes that accept no byte the session is cancelled too, and the
+/// flush is skipped, so even the bytes a decorator holds are discarded.
 ///
 /// The session is finished once the push driver has drained `rx_push` and
 /// flushed; the `event_chain` sender lives inside that driver, so it is dropped
@@ -200,6 +248,7 @@ pub fn download_single<R: Puller, W: Pusher>(
                 guard: &flush_guard,
                 retry_gap: options.retry_gap,
                 stall_timeout: options.stall_timeout,
+                max_unproductive_pushes: options.max_unproductive_pushes,
             }
             .run(pusher, || match rx_push.recv_timeout(PUSH_POLL) {
                 Ok((spin, data)) => Received::Item((ID, spin, data)),
@@ -310,7 +359,7 @@ mod tests {
     #![allow(clippy::cast_possible_truncation)]
     use super::*;
     use crate::BufWriterPusher;
-    use crate::utils::testkit::FlushPanickingSink;
+    use crate::utils::testkit::{FailingSink, FlushPanickingSink};
     use crate::{
         MemPusher, Merge, ProgressEntry,
         mock::{MockPuller, build_mock_data},
@@ -344,6 +393,7 @@ mod tests {
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
 
@@ -380,6 +430,7 @@ mod tests {
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
 
@@ -472,6 +523,7 @@ mod tests {
                 // within the test's timeout.
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 0,
+                max_unproductive_pushes: 3,
             },
         );
 
@@ -549,6 +601,7 @@ mod tests {
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
 
@@ -611,6 +664,7 @@ mod tests {
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
 
@@ -888,10 +942,167 @@ mod tests {
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
         while result.event_chain().recv().await.is_ok() {}
         assert_eq!(&**receive.lock(), mock_data);
+    }
+
+    #[tokio::test]
+    async fn test_single_a_dead_sink_ends_the_session() {
+        // A sink that rejects every chunk must not be retried forever. With a
+        // zero retry gap and the stall watchdog off, the unproductive-push bound
+        // is the only thing that can end the session; it must end it as an
+        // aborted download, with a bounded number of events and no flush.
+        let mock_data = build_mock_data(1024);
+        let puller = MockPuller::new(&mock_data);
+        let result = download_single(
+            puller,
+            None,
+            FailingSink,
+            DownloadOptions {
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 16,
+                stall_timeout: Duration::ZERO,
+                max_unproductive_attempts: 3,
+                max_unproductive_pushes: 2,
+            },
+        );
+        let mut push_errors = 0usize;
+        let mut finished = false;
+        timeout(Duration::from_secs(5), async {
+            while let Ok(event) = result.event_chain().recv().await {
+                match event {
+                    Event::PushError(..) => push_errors += 1,
+                    Event::Finished(_) => finished = true,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("a sink that accepts nothing must not keep the session alive");
+        assert_eq!(
+            push_errors, 3,
+            "`2` tolerates two zero-progress pushes and gives up on the third"
+        );
+        assert!(
+            result.is_aborted(),
+            "giving up on the sink must end as an aborted download"
+        );
+        assert!(
+            !finished,
+            "the pull side must not report a clean finish for a truncated download"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_single_push_bound_one_ends_on_the_second_rejection() {
+        // The push bound is independent of the source-restart counter: `1`
+        // tolerates one zero-progress push and ends on the second, whatever
+        // `max_unproductive_attempts` says.
+        let mock_data = build_mock_data(1024);
+        let puller = MockPuller::new(&mock_data);
+        let result = download_single(
+            puller,
+            None,
+            FailingSink,
+            DownloadOptions {
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 16,
+                stall_timeout: Duration::ZERO,
+                max_unproductive_attempts: 3,
+                max_unproductive_pushes: 1,
+            },
+        );
+        let mut push_errors = 0usize;
+        timeout(Duration::from_secs(5), async {
+            while let Ok(event) = result.event_chain().recv().await {
+                if matches!(event, Event::PushError(..)) {
+                    push_errors += 1;
+                }
+            }
+        })
+        .await
+        .expect("`1` must end the session after the second rejection");
+        assert_eq!(push_errors, 2);
+        assert!(result.is_aborted());
+    }
+
+    #[tokio::test]
+    async fn test_single_push_bound_zero_does_not_stop_a_dead_sink() {
+        // `0` disables only the sink bound. A retry gap lets the test observe
+        // more pushes than the default bound would allow, then abort.
+        let mock_data = build_mock_data(1024);
+        let puller = MockPuller::new(&mock_data);
+        let result = download_single(
+            puller,
+            None,
+            FailingSink,
+            DownloadOptions {
+                retry_gap: Duration::from_millis(1),
+                push_queue_cap: 16,
+                stall_timeout: Duration::ZERO,
+                max_unproductive_attempts: 3,
+                max_unproductive_pushes: 0,
+            },
+        );
+        let mut push_errors = 0usize;
+        let mut aborted_by_test = false;
+        timeout(Duration::from_secs(5), async {
+            while let Ok(event) = result.event_chain().recv().await {
+                if matches!(event, Event::PushError(..)) {
+                    push_errors += 1;
+                    if push_errors >= 5 && !aborted_by_test {
+                        aborted_by_test = true;
+                        result.abort();
+                    }
+                }
+            }
+        })
+        .await
+        .expect("with the push bound off only the test's abort ends the session");
+        assert!(
+            aborted_by_test && push_errors >= 5,
+            "`0` must not impose the default bound, saw {push_errors} pushes"
+        );
+        assert!(result.is_aborted());
+    }
+
+    #[tokio::test]
+    async fn test_single_source_bound_does_not_limit_pushes() {
+        // Regression for the split: `max_unproductive_attempts` must no longer
+        // stop a dead sink. With no source bound and a push bound of one, the
+        // session still ends after exactly two `PushError`s.
+        let mock_data = build_mock_data(1024);
+        let puller = MockPuller::new(&mock_data);
+        let result = download_single(
+            puller,
+            None,
+            FailingSink,
+            DownloadOptions {
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 16,
+                stall_timeout: Duration::ZERO,
+                max_unproductive_attempts: 0,
+                max_unproductive_pushes: 1,
+            },
+        );
+        let mut push_errors = 0usize;
+        timeout(Duration::from_secs(5), async {
+            while let Ok(event) = result.event_chain().recv().await {
+                if matches!(event, Event::PushError(..)) {
+                    push_errors += 1;
+                }
+            }
+        })
+        .await
+        .expect("the push bound must still end the session");
+        assert_eq!(
+            push_errors, 2,
+            "the source counter must not be used for pushes"
+        );
+        assert!(result.is_aborted());
     }
 
     #[tokio::test]
@@ -913,6 +1124,7 @@ mod tests {
                 push_queue_cap: 64,
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
         let mut push_errors = 0;
@@ -952,6 +1164,7 @@ mod tests {
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
         while result.event_chain().recv().await.is_ok() {}
@@ -977,6 +1190,7 @@ mod tests {
                 push_queue_cap: 0,
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -1008,6 +1222,7 @@ mod tests {
                 // not end the session before enough retries are observed.
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
         let started = std::time::Instant::now();
@@ -1067,6 +1282,7 @@ mod tests {
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_secs(1),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
         let mut flush_errors = 0;
@@ -1103,6 +1319,7 @@ mod tests {
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_millis(100),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -1137,6 +1354,7 @@ mod tests {
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
         while result.event_chain().recv().await.is_ok() {}
@@ -1167,6 +1385,7 @@ mod tests {
                 // Long enough that only the retry guard can end the session.
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
         let mut finished = false;
@@ -1283,6 +1502,7 @@ mod tests {
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
         let mut finished = false;
@@ -1329,6 +1549,7 @@ mod tests {
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 1000,
+                max_unproductive_pushes: 3,
             },
         );
         let started = Instant::now();
@@ -1372,6 +1593,7 @@ mod tests {
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 2,
+                max_unproductive_pushes: 3,
             },
         );
         let mut finished = false;
@@ -1442,6 +1664,7 @@ mod tests {
                 push_queue_cap: 16,
                 stall_timeout: Duration::ZERO,
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
         timeout(Duration::from_secs(5), async {
@@ -1492,6 +1715,7 @@ mod tests {
                 push_queue_cap: 16,
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
         // Let the first pull fail and enter the 30 s gap.
@@ -1589,6 +1813,7 @@ mod tests {
                 push_queue_cap: 16,
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
         let hook = {
@@ -1636,6 +1861,7 @@ mod tests {
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 0,
+                max_unproductive_pushes: 3,
             },
         );
         let probe = attempts.clone();
@@ -1679,6 +1905,7 @@ mod tests {
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
         while result.event_chain().recv().await.is_ok() {}
@@ -1706,6 +1933,7 @@ mod tests {
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
         while result.event_chain().recv().await.is_ok() {}
@@ -1782,6 +2010,7 @@ mod tests {
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
         // Drain events so `event_chain` does not pin the task open; the timeout
@@ -1846,6 +2075,7 @@ mod tests {
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
         while result.event_chain().recv().await.is_ok() {}
@@ -1906,6 +2136,7 @@ mod tests {
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_millis(100),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
         let mut stalled = false;
@@ -1997,6 +2228,7 @@ mod tests {
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_millis(500),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
         let mut stalled = false;
@@ -2029,6 +2261,7 @@ mod tests {
                 push_queue_cap: 16,
                 stall_timeout: Duration::ZERO,
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
         timeout(Duration::from_secs(5), async {
@@ -2105,6 +2338,7 @@ mod tests {
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_millis(50),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
         while result.event_chain().recv().await.is_ok() {}
@@ -2176,6 +2410,7 @@ mod tests {
                 // Only the panic detection can end this session.
                 stall_timeout: Duration::ZERO,
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
         let mut pulled = false;
@@ -2228,6 +2463,7 @@ mod tests {
                 push_queue_cap: 1024,
                 stall_timeout: Duration::ZERO,
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
 

@@ -655,32 +655,34 @@ where
                     Claim::Span(span) => (span, false),
                     Claim::Last(span) => (span, true),
                     Claim::Exhausted => {
-                        // Nothing is claimable. Two conditions end the attempt
-                        // here; both mean every byte this body still holds lies
-                        // outside the worker's range.
+                        // Nothing is claimable. In the states this loop can
+                        // reach, `safe_add_start` refuses for one of two
+                        // reasons, and they mean opposite things:
                         //
-                        // * The range itself is empty (`range.start >=
-                        //   range.end`): a twin drained it to the end, or a
-                        //   steal split the rest away. `safe_add_start` refuses
-                        //   any claim against an empty range, so the local
-                        //   cursor is irrelevant — there is no span a later
-                        //   chunk could be claimed into, whatever `start` says.
-                        //   (The local cursor is often still far behind: it only
-                        //   advances per delivered chunk, and the twin can be
-                        //   several chunks ahead.)
-                        // * The local cursor has caught up with the shared end
-                        //   (`start >= range.end`): the remaining bytes belong
-                        //   to a split or were already delivered.
+                        // * The range itself is empty (`cursor.start >=
+                        //   cursor.end`): a twin drained it to the end, or a
+                        //   steal split the rest away. `safe_add_start` cannot
+                        //   return a span for an empty range, so the attempt ends
+                        //   here — whatever the local cursor says. It is often
+                        //   still far behind: it only advances per delivered
+                        //   chunk, and a twin can be several chunks ahead.
+                        // * The local cursor has not caught up with the shared
+                        //   one (`start + len <= cursor.start`): a twin simply
+                        //   overtook us. This is *not* an end — once the cursor
+                        //   reaches the shared start, a later chunk can still
+                        //   claim the remaining span — so the bytes this chunk
+                        //   covers are skipped and reading continues.
                         //
-                        // Either way reading on would download bytes a second
-                        // time and delay the claim that finds fresh work, so end
-                        // the attempt cleanly. The puller itself is not at
-                        // fault, hence no rebuild. A non-empty range whose
-                        // *start* moved past our local cursor is a twin that
-                        // simply overtook us: it can still leave spans we may
-                        // claim, so that case keeps reading.
+                        // A caller cursor *ahead* of the shared one is refused
+                        // too, but `start` only ever holds a cursor this worker
+                        // observed (a claim never moves it past the shared end,
+                        // and a split lowers that end only to a midpoint above
+                        // the shared cursor), so it cannot happen here. That is
+                        // why there is no `start >= cursor.end` arm: with a
+                        // non-empty range the only reachable `Exhausted` is the
+                        // overtaken-cursor case, which must keep reading.
                         let cursor = ctx.task.get();
-                        if cursor.start >= cursor.end || start >= cursor.end {
+                        if cursor.start >= cursor.end {
                             return StreamExit::Claim { rebuild: false };
                         }
                         start += len;

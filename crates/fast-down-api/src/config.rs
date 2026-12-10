@@ -260,14 +260,40 @@ pub struct Config {
     /// makes no progress the run is cancelled and the download is reported as
     /// incomplete. `1` therefore means a single retry.
     ///
-    /// Only the single-stream path is bounded. A ranged (`fast_download`)
-    /// download runs several workers and has no equivalent counter, so an
-    /// unproductive source there is stopped by [`Config::stall_timeout`] alone.
+    /// Only the single-stream path uses this counter for pull restarts. A ranged
+    /// (`fast_download`) download has its own sink-side bound,
+    /// [`Config::max_unproductive_pushes`]; its workers still have no per-range
+    /// attempt limit, so an unproductive *source* there is stopped by
+    /// [`Config::stall_timeout`] alone.
     ///
     /// `0` disables the bound, leaving [`Config::stall_timeout`] as the only
     /// limit.
     #[config(default = 3)]
     pub max_unproductive_attempts: u32,
+
+    /// How many consecutive zero-progress writes a download tolerates before it
+    /// is abandoned. Recommended: `3`
+    ///
+    /// Both engines use this for the sink side. It counts pushes the sink
+    /// rejected without persisting a single byte; a push that writes a prefix
+    /// counts as progress and resets the count. After this many consecutive
+    /// failures the run makes one more attempt; when that one also persists
+    /// nothing it is cancelled, the final flush is skipped and the download is
+    /// reported as incomplete.
+    ///
+    /// A sink can also mark an error as permanent through
+    /// [`PushError::is_irrecoverable`](fast_down::PushError::is_irrecoverable); such
+    /// an error ends the run immediately without spending this budget.
+    ///
+    /// [`Config::max_unproductive_attempts`] is a different counter: it bounds
+    /// only the sequential path's **source restarts**, not rejected pushes.
+    ///
+    /// `0` disables the bound, leaving [`Config::stall_timeout`] (or a caller's
+    /// cancellation) as the only limit for a sink that never accepts anything.
+    /// The default of three matches the value both paths hard-coded before the
+    /// option existed, so the behaviour is unchanged.
+    #[config(default = 3)]
+    pub max_unproductive_pushes: u32,
 
     /// Connect timeout. Recommended: `10s`
     ///
@@ -558,6 +584,7 @@ mod range_list {
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
+    use inherit_config::ConfigLayer;
 
     #[test]
     fn merge_progress_none_to_some() {
@@ -799,6 +826,7 @@ mod tests {
         assert_eq!(config.pull_timeout, Duration::from_secs(5));
         assert_eq!(config.stall_timeout, Duration::from_secs(60));
         assert_eq!(config.max_unproductive_attempts, 3);
+        assert_eq!(config.max_unproductive_pushes, 3);
         assert_eq!(config.connect_timeout, Duration::from_secs(10));
         assert_eq!(config.progress_emit_gap, Duration::from_millis(500));
         assert_eq!(config.retry_times, 10);
@@ -815,5 +843,23 @@ mod tests {
         assert!(!config.cookie_store);
         assert!(!config.overwrite);
         assert_eq!(config.write_method, WriteMethod::Mmap);
+    }
+
+    #[test]
+    fn max_unproductive_pushes_defaults_when_absent_from_toml() {
+        // The field carries the same default as every other optional key, so a
+        // `.fd` or config written before the option existed still loads.
+        let partial: PartialConfig = toml::from_str("").unwrap();
+        assert_eq!(partial.max_unproductive_pushes, None);
+        assert_eq!(partial.build().max_unproductive_pushes, 3);
+    }
+
+    #[test]
+    fn max_unproductive_pushes_accepts_an_explicit_zero_from_toml() {
+        // `0` is the documented "no bound" value, so it must survive parsing
+        // instead of being treated as unset.
+        let partial: PartialConfig = toml::from_str("max_unproductive_pushes = 0\n").unwrap();
+        assert_eq!(partial.max_unproductive_pushes, Some(0));
+        assert_eq!(partial.build().max_unproductive_pushes, 0);
     }
 }

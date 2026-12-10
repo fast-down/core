@@ -56,10 +56,17 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
     /// [`Duration::ZERO`] disables the backoff: a failed pull or push is retried
     /// immediately, as fast as the loop can spin. Combined with a zero
     /// [`stall_timeout`](Self::stall_timeout), which turns the watchdog off, a
-    /// sink or puller that fails permanently leaves the session with no
-    /// terminating condition, and the unbounded event channel grows at memory
-    /// speed for as long as the caller does not drain it. The final flush retries
-    /// are floored at a millisecond, so a zero gap cannot spin there.
+    /// puller that fails permanently leaves the session with no terminating
+    /// condition, and the unbounded event channel grows at memory speed for as
+    /// long as the caller does not drain it. A sink that rejects chunk after
+    /// chunk without accepting a byte is bounded separately by
+    /// [`max_unproductive_pushes`](Self::max_unproductive_pushes): the write
+    /// driver tolerates that many consecutive zero-progress pushes (three by
+    /// default) and gives up on the next, cancels the session and skips the
+    /// flush. Setting it to `0` removes that bound and leaves only
+    /// [`stall_timeout`](Self::stall_timeout) or a caller's abort. The final
+    /// flush retries are floored at a millisecond, so a zero gap cannot spin
+    /// there.
     pub retry_gap: Duration,
     /// Maximum time for one pull attempt to produce its stream, and for each
     /// subsequent wait for the next chunk.
@@ -110,13 +117,22 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
     /// or the first request of every range is killed before it can deliver
     /// anything.
     ///
+    /// The window is only observed between attempts: a `push` or `flush` that is
+    /// already executing is never interrupted by it (there is no cancellation
+    /// point inside the sink), so the call runs to completion and only its result
+    /// is judged.
+    ///
     /// Retrying a final flush is bounded by the same window, but measured from
     /// the last progress rather than from the first failure: every beat restarts
     /// it, so a flush whose sink reports the bytes it persists is never cut off;
     /// only a flush that reports nothing is abandoned after `stall_timeout`,
     /// reporting [`Event::Stalled`] exactly like the watchdog does.
     ///
-    /// [`Duration::ZERO`] disables the guard.
+    /// [`Duration::ZERO`] disables the guard. A sink that keeps rejecting whole
+    /// chunks still ends the session: the write driver tolerates
+    /// [`max_unproductive_pushes`](Self::max_unproductive_pushes) consecutive
+    /// pushes that accept no byte (three by default) and gives up on the next,
+    /// independently of this window.
     pub stall_timeout: Duration,
     /// Minimum size (bytes) of a range handed to a worker when stealing.
     ///
@@ -133,6 +149,29 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
     /// that cannot split a range (its remainder is too small for
     /// [`min_chunk_size`](Self::min_chunk_size)) finds nothing to steal there.
     pub max_speculative: usize,
+    /// Consecutive pushes that accept no byte before the session is cancelled.
+    ///
+    /// The write driver tolerates this many consecutive zero-progress pushes and
+    /// gives up on the next: the token is cancelled, the sink is left unflushed,
+    /// the buffered bytes are discarded and [`is_aborted`] reports the truncated
+    /// download. This is the same "tolerate N, end on the next" rule as
+    /// [`max_unproductive_attempts`](crate::single::DownloadOptions::max_unproductive_attempts),
+    /// applied to pushes instead of pull attempts. A push that persists a prefix
+    /// counts as progress and resets the count.
+    ///
+    /// `fast-down-api`'s `Config` defaults this to three, the value this engine
+    /// hard-coded before the option existed, so the default behaviour is
+    /// unchanged. (This type has no `Default`, so the value has no default of
+    /// its own.)
+    ///
+    /// `0` disables the bound: only
+    /// [`stall_timeout`](Self::stall_timeout) or a caller's abort can end a
+    /// session whose sink rejects everything. The two are independent —
+    /// `stall_timeout` measures time since the last progress, while this counts
+    /// consecutive rejected pushes regardless of elapsed time.
+    ///
+    /// [`is_aborted`]: crate::DownloadResult::is_aborted
+    pub max_unproductive_pushes: u32,
 }
 
 /// Releases the session's prefetched response when the write driver ends, on the
@@ -140,8 +179,12 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
 ///
 /// The value is taken out of the slot under the lock and dropped after that lock
 /// is released: a user `Drop` (closing a connection) can be slow, and the slot's
-/// mutex is shared with workers still taking the value. This drop also sits on
-/// the path that closes the event channel, so it must not hold anything.
+/// mutex is shared with workers still taking the value. The driver declares this
+/// guard before its own event sender, so on the paths where that sender is the
+/// last strong one (a normal end, and a flush panic — both only run after every
+/// worker has exited) the channel closes first and a blocking `Drop` cannot hold
+/// up a caller's drain. When other senders are still alive the release happens at
+/// the same point, but the channel stays open until they exit.
 struct ReleasePrefetched<T>(Arc<Mutex<Option<T>>>);
 
 impl<T> Drop for ReleasePrefetched<T> {
@@ -163,6 +206,24 @@ impl<T> Drop for ReleasePrefetched<T> {
 /// session's driver returns, or while a panicking driver unwinds — instead of
 /// pinning its body and connection until the caller drops the last
 /// [`DownloadResult`](crate::DownloadResult) handle.
+///
+/// On a normal end and on a flush panic (the two paths the driver reaches only
+/// after every worker has exited) the driver drops its event sender *before* the
+/// value, so the channel is already closed — and a caller's drain has been woken
+/// — when the value's `Drop` runs. A blocking `Drop` therefore delays only the
+/// blocking driver thread, not the drain. When the driver exits with workers
+/// still alive (an abort or a push panic), their senders keep the channel open
+/// past the release, so the drain ends when the last worker exits rather than
+/// when the value is dropped.
+///
+/// A sink that rejects more than
+/// [`max_unproductive_pushes`](DownloadOptions::max_unproductive_pushes)
+/// consecutive chunks without accepting a byte ends the driver the same way: the
+/// session is cancelled, no flush runs, and the download is reported as
+/// incomplete. The `fast-down-api` default of three is what bounds a sink that
+/// never recovers when [`retry_gap`](DownloadOptions::retry_gap) and
+/// [`stall_timeout`](DownloadOptions::stall_timeout) are both zero; setting the
+/// option to `0` removes this bound.
 ///
 /// # Completion
 ///
@@ -272,30 +333,38 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
         move || {
             let _ = push_thread.set(std::thread::current());
             // Release an unused prefetched response even if this driver panics:
-            // the normal return does it by dropping this guard at the end. It is
-            // declared before the panic guard so an unwind sends the abort signal
-            // first. An already-consumed value left the slot, so the take is a
-            // no-op then.
+            // the normal return does it by dropping this guard at the end. An
+            // already-consumed value left the slot, so the take is a no-op then.
             let _prefetch = ReleasePrefetched(prefetched);
+            // Move the captured sender into a body local declared *after* the
+            // guard above. Locals drop in reverse declaration order, so on both
+            // the normal path and during an unwind this sender — the last strong
+            // one once every worker is gone — is dropped before `_prefetch`,
+            // which closes the event channel first. A user `Drop` that blocks
+            // (closing a connection, say) then holds up only this blocking
+            // thread, not the caller's drain waiting for the close.
+            let driver_tx = tx;
             // The write driver's own panic guard. A panic here must abort the
-            // session *before* this closure's captured `tx` drops: once the
-            // final flush runs every worker is gone, so that `tx` is one of the
-            // last two strong senders and the event channel closes during this
-            // unwind. The supervisor only sees the `JoinHandle` error after the
-            // blocking task completes, which is strictly later, so without this
-            // guard `is_aborted()` still reads `false` when the caller's drain
-            // observes the close. Body locals drop before the closure's
-            // captures, so the cancel lands first. On a normal return the guard
-            // is a no-op, because `Drop` only cancels while panicking.
+            // session *before* `driver_tx` drops: once the final flush runs every
+            // worker is gone and `run` has already dropped the sink (and the
+            // event-sender clone its listener held), so that sender is the last
+            // strong one and the event channel closes during this unwind. The
+            // supervisor only sees the `JoinHandle` error after the blocking task
+            // completes, which is strictly later, so without this guard
+            // `is_aborted()` still reads `false` when the caller's drain observes
+            // the close. Declared after `driver_tx` so it is dropped first during
+            // the unwind; on a normal return it is a no-op, because `Drop` only
+            // cancels while panicking.
             let _panic_guard = PanicGuard(token.clone());
             write::Ctx {
-                tx: &tx,
+                tx: &driver_tx,
                 clock: &clock,
                 token: &token,
                 watch_stop: &watch_stop,
                 guard: &flush_guard,
                 retry_gap: options.retry_gap,
                 stall_timeout: options.stall_timeout,
+                max_unproductive_pushes: options.max_unproductive_pushes,
             }
             .run(pusher, || match rx_push.recv_timeout(PUSH_POLL) {
                 Ok((id, spin, data)) => Received::Item((id, spin, data)),
@@ -307,7 +376,9 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
             // session. Either way no pull can consume the prefetched response
             // any more; `ReleasePrefetched` above released it, on the panic path
             // too, instead of keeping it alive inside the executor until the
-            // caller drops the last `DownloadResult` handle.
+            // caller drops the last `DownloadResult` handle. Because
+            // `driver_tx` drops first, that release happens after the event
+            // channel has already closed.
         }
     });
 
@@ -519,7 +590,7 @@ mod tests {
     use vec::Vec;
 
     use super::*;
-    use crate::utils::testkit::FlushPanickingSink;
+    use crate::utils::testkit::{FailingSink, FlushPanickingSink, PushPanickingSink};
     use crate::{BufWriterPusher, CacheSeqPusher, PullResult};
     use crate::{
         MemPusher, Merge, ProgressEntry,
@@ -555,6 +626,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 3,
+                max_unproductive_pushes: 3,
             },
         );
 
@@ -610,6 +682,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 3,
+                max_unproductive_pushes: 3,
             },
         );
 
@@ -659,6 +732,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 1,
+                max_unproductive_pushes: 3,
             },
         );
 
@@ -771,6 +845,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 3,
+                max_unproductive_pushes: 3,
             },
         );
 
@@ -1108,10 +1183,202 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 3,
+                max_unproductive_pushes: 3,
             },
         );
         drain(&result).await;
         assert_eq!(&**receive.lock(), mock_data);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_multi_a_dead_sink_ends_the_session() {
+        // A sink that rejects every chunk is ended by the write driver's
+        // configured zero-progress bound. With a zero retry gap and the stall
+        // watchdog off it is the only terminating condition, and the session
+        // must end aborted after a bounded number of `PushError`s, without a
+        // flush.
+        let mock_data = build_mock_data(1024);
+        let puller = MockPuller::new(&mock_data);
+        let result = download_multi(
+            puller,
+            None,
+            FailingSink,
+            DownloadOptions {
+                concurrent: 2,
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 16,
+                download_chunks: std::iter::once(0..mock_data.len() as u64),
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout: Duration::ZERO,
+                min_chunk_size: 1,
+                max_speculative: 1,
+                max_unproductive_pushes: 3,
+            },
+        );
+        let mut push_errors = 0usize;
+        timeout(Duration::from_secs(5), async {
+            while let Ok(event) = result.event_chain().recv().await {
+                if matches!(event, Event::PushError(..)) {
+                    push_errors += 1;
+                }
+            }
+        })
+        .await
+        .expect("a sink that accepts nothing must not keep the session alive");
+        assert_eq!(
+            push_errors, 4,
+            "the default bound tolerates three zero-progress pushes and gives up on the fourth"
+        );
+        assert!(
+            result.is_aborted(),
+            "giving up on the sink must end as an aborted download"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_max_unproductive_pushes_of_one_ends_on_the_second_rejection() {
+        // `N` tolerates N zero-progress pushes and ends on the N+1-th: `1` must
+        // therefore produce exactly two `PushError`s and no `Finished`.
+        let mock_data = build_mock_data(1024);
+        let puller = MockPuller::new(&mock_data);
+        let result = download_multi(
+            puller,
+            None,
+            FailingSink,
+            DownloadOptions {
+                concurrent: 2,
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 16,
+                download_chunks: std::iter::once(0..mock_data.len() as u64),
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout: Duration::ZERO,
+                min_chunk_size: 1,
+                max_speculative: 1,
+                max_unproductive_pushes: 1,
+            },
+        );
+        let mut push_errors = 0usize;
+        let mut finished = false;
+        timeout(Duration::from_secs(5), async {
+            while let Ok(event) = result.event_chain().recv().await {
+                match event {
+                    Event::PushError(..) => push_errors += 1,
+                    Event::Finished(_) => finished = true,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("`1` must end the session after the second rejection");
+        assert_eq!(
+            push_errors, 2,
+            "`1` tolerates one zero-progress push and gives up on the second"
+        );
+        assert!(!finished, "the pull side must not report a clean finish");
+        assert!(result.is_aborted(), "the aborted session is observable");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_max_unproductive_pushes_of_zero_does_not_end_a_dead_sink() {
+        // `0` disables the bound. With a non-zero retry gap the test aborts the
+        // session after observing more pushes than the default bound would
+        // allow, so a regression that treated `0` as three could never reach it.
+        let mock_data = build_mock_data(1024);
+        let puller = MockPuller::new(&mock_data);
+        let result = download_multi(
+            puller,
+            None,
+            FailingSink,
+            DownloadOptions {
+                concurrent: 2,
+                retry_gap: Duration::from_millis(1),
+                push_queue_cap: 16,
+                download_chunks: std::iter::once(0..mock_data.len() as u64),
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout: Duration::ZERO,
+                min_chunk_size: 1,
+                max_speculative: 1,
+                max_unproductive_pushes: 0,
+            },
+        );
+        let mut push_errors = 0usize;
+        let mut aborted_by_test = false;
+        timeout(Duration::from_secs(5), async {
+            while let Ok(event) = result.event_chain().recv().await {
+                if matches!(event, Event::PushError(..)) {
+                    push_errors += 1;
+                    if push_errors >= 5 && !aborted_by_test {
+                        aborted_by_test = true;
+                        result.abort();
+                    }
+                }
+            }
+        })
+        .await
+        .expect("with the bound off only the test's abort ends the session");
+        assert!(
+            aborted_by_test && push_errors >= 5,
+            "`0` must not impose the default bound, saw {push_errors} pushes"
+        );
+        assert!(result.is_aborted(), "the test's abort ended the session");
+    }
+
+    /// Rejects every push with an `InvalidInput` that it declares permanent.
+    struct PermanentFailSink;
+
+    impl crate::Pusher for PermanentFailSink {
+        type Error = std::io::Error;
+
+        fn push(&mut self, _: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            Err((
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "range the sink can never accept",
+                ),
+                bytes,
+            ))
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            panic!("a permanent push error must end the session without a flush");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_permanent_error_ends_multi_despite_a_large_bound() {
+        // The zero-progress bound is a fallback for unclassified errors; a sink
+        // that says the error is permanent must end the session on the first
+        // failure even when `max_unproductive_pushes` is large.
+        let mock_data = build_mock_data(1024);
+        let puller = MockPuller::new(&mock_data);
+        let result = download_multi(
+            puller,
+            None,
+            PermanentFailSink,
+            DownloadOptions {
+                concurrent: 2,
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 16,
+                download_chunks: std::iter::once(0..mock_data.len() as u64),
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout: Duration::ZERO,
+                min_chunk_size: 1,
+                max_speculative: 1,
+                max_unproductive_pushes: 1_000,
+            },
+        );
+        let mut push_errors = 0usize;
+        timeout(Duration::from_secs(5), async {
+            while let Ok(event) = result.event_chain().recv().await {
+                if matches!(event, Event::PushError(..)) {
+                    push_errors += 1;
+                }
+            }
+        })
+        .await
+        .expect("a permanent error must end the session promptly");
+        assert_eq!(push_errors, 1, "the permanent error must not be retried");
+        assert!(result.is_aborted());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1139,6 +1406,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 1,
+                max_unproductive_pushes: 3,
             },
         );
         let mut push_errors = 0;
@@ -1184,6 +1452,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 3,
+                max_unproductive_pushes: 3,
             },
         );
         drain(&result).await;
@@ -1215,6 +1484,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 3,
+                max_unproductive_pushes: 3,
             },
         );
         drain(&result).await;
@@ -1245,6 +1515,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 3,
+                max_unproductive_pushes: 3,
             },
         );
         drain(&result).await;
@@ -1273,6 +1544,7 @@ mod tests {
                 stall_timeout: Duration::from_millis(100),
                 min_chunk_size: 1,
                 max_speculative: 1,
+                max_unproductive_pushes: 3,
             },
         );
         let mut pulls = 0usize;
@@ -1330,6 +1602,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 3,
+                max_unproductive_pushes: 3,
             },
         );
         drain(&result).await;
@@ -1363,6 +1636,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 3,
+                max_unproductive_pushes: 3,
             },
         );
         drain(&result).await;
@@ -1539,6 +1813,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 1,
+                max_unproductive_pushes: 3,
             },
         );
         timeout(Duration::from_secs(10), drain(&result))
@@ -1618,6 +1893,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 1,
+                max_unproductive_pushes: 3,
             },
         );
         drain(&result).await;
@@ -1662,6 +1938,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 1,
+                max_unproductive_pushes: 3,
             },
         );
         drain(&result).await;
@@ -1700,6 +1977,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 3,
+                max_unproductive_pushes: 3,
             },
         );
         drain(&result).await;
@@ -1734,6 +2012,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1024,
                 max_speculative: 1,
+                max_unproductive_pushes: 3,
             },
         );
         let mut timeouts = 0;
@@ -1810,6 +2089,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 3,
+                max_unproductive_pushes: 3,
             },
         );
         timeout(Duration::from_secs(10), drain(&result))
@@ -1912,6 +2192,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 1,
+                max_unproductive_pushes: 3,
             },
         );
 
@@ -2017,6 +2298,7 @@ mod tests {
                 stall_timeout: Duration::from_millis(100),
                 min_chunk_size: 1,
                 max_speculative: 1,
+                max_unproductive_pushes: 3,
             },
         );
         let mut stalled = false;
@@ -2088,6 +2370,7 @@ mod tests {
                 stall_timeout: Duration::ZERO,
                 min_chunk_size: 1,
                 max_speculative: 1,
+                max_unproductive_pushes: 3,
             },
         );
         timeout(Duration::from_secs(5), async {
@@ -2146,6 +2429,7 @@ mod tests {
                 stall_timeout: Duration::ZERO,
                 min_chunk_size: 1,
                 max_speculative: 1,
+                max_unproductive_pushes: 3,
             },
         );
         timeout(Duration::from_secs(5), async {
@@ -2221,6 +2505,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 1,
+                max_unproductive_pushes: 3,
             },
         );
         if check_early {
@@ -2313,6 +2598,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 1,
+                max_unproductive_pushes: 3,
             },
         );
         result.abort();
@@ -2405,6 +2691,7 @@ mod tests {
                 stall_timeout: Duration::ZERO,
                 min_chunk_size: 1,
                 max_speculative: 1,
+                max_unproductive_pushes: 3,
             },
         );
 
@@ -2532,5 +2819,310 @@ mod tests {
             1,
             "the victim must stop at the emptied range instead of reading the stolen tail"
         );
+    }
+
+    /// A twin can be ahead of the local cursor: the shared cursor then starts
+    /// past the bytes the body is about to deliver. That is not an end — once
+    /// the local cursor catches up, later chunks can still claim the remaining
+    /// spans — so the attempt must keep reading. Ending at the first
+    /// `Exhausted` would abandon a body that still holds claimable bytes and
+    /// force a second request for them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_twin_ahead_of_the_local_cursor_keeps_the_attempt_reading() {
+        use fast_steal::Claim;
+        use std::convert::Infallible;
+
+        let queue = TaskQueue::new(std::iter::once(0..100u64));
+        let executor = RetainedTaskExecutor {
+            task: Mutex::new(None),
+        };
+        let _ = queue.set_threads(1, 1, Some(&executor));
+        let task = executor
+            .task
+            .lock()
+            .take()
+            .expect("the queue must hand the worker its task");
+
+        // A twin claimed `0..50` through the shared cursor before this worker
+        // delivered anything, so the shared range is `50..100` while the local
+        // cursor is still 0.
+        assert_eq!(task.safe_add_start(0, 50), Claim::Span(0..50));
+        assert_eq!(task.get(), 50..100);
+
+        let (tx, events) = mpmc::unbounded_async::<Event<Infallible, Infallible>>();
+        let (tx_push, _rx_push) =
+            mpsc::bounded_async_blocking::<(WorkerId, ProgressEntry, Bytes)>(8);
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let ctx = crate::engine::StreamCtx {
+            task: &task,
+            task_queue: &queue,
+            id: 0,
+            tx: &tx,
+            tx_push: &tx_push,
+            clock: &clock,
+            worker_token: &token,
+            pull_timeout: Duration::ZERO,
+            cfg_retry_gap: Duration::ZERO,
+        };
+
+        // The body covers 0..100 in ten 10-byte chunks. Its first five chunks
+        // (0..50) were claimed by the twin; only from chunk six on can this
+        // worker claim anything, and it must read that far instead of returning
+        // at the first sign that it is behind.
+        let read = Arc::new(AtomicUsize::new(0));
+        let counter = read.clone();
+        let stream =
+            stream::iter((0..10).map(|_| {
+                Ok::<_, (Infallible, Option<Duration>)>(Bytes::from_static(b"0123456789"))
+            }))
+            .inspect(move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            });
+
+        let exit = crate::engine::run_stream(stream, 0, &ctx).await;
+        assert!(
+            matches!(exit, crate::engine::StreamExit::Claim { rebuild: false }),
+            "being behind a twin is a clean end once the span is delivered"
+        );
+        assert_eq!(
+            read.load(Ordering::SeqCst),
+            10,
+            "the attempt must read through the overtaken prefix, not stop at the first `Exhausted`"
+        );
+
+        // The delivered spans start at the shared cursor; the skipped prefix was
+        // never announced as progress.
+        let mut spans = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let Event::PullProgress(0, span) = event {
+                spans.push(span);
+            }
+        }
+        assert_eq!(
+            spans,
+            vec![50..60, 60..70, 70..80, 80..90, 90..100],
+            "only the bytes past the twin's claim may be delivered"
+        );
+    }
+
+    /// Records every range a pull is asked for and serves it in one chunk.
+    #[derive(Clone)]
+    struct RangeRecordingPuller {
+        data: Arc<[u8]>,
+        ranges: Arc<Mutex<Vec<ProgressEntry>>>,
+    }
+
+    impl Puller for RangeRecordingPuller {
+        type Error = std::convert::Infallible;
+        type Prefetched = ();
+
+        fn pull(
+            &mut self,
+            range: Option<&ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
+        ) -> impl Future<Output = PullResult<impl crate::PullStream<Self::Error>, Self::Error>>
+        {
+            if let Some(range) = range {
+                self.ranges.lock().push(range.clone());
+            }
+            let owned: Vec<u8> = match range {
+                Some(range) => self.data[range.start as usize..range.end as usize].to_vec(),
+                None => self.data.to_vec(),
+            };
+            std::future::ready(Ok(stream::iter(std::iter::once(Ok(Bytes::from(owned))))))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn overlapping_download_chunks_are_downloaded_twice() {
+        // `download_chunks` is documented as taking disjoint ranges: overlapping
+        // ones are fetched and written twice, once per cursor. Pin that instead
+        // of letting a future dedup silently change the contract: the overlap
+        // (50..100) must appear in the bytes pulled, and both ranges must be
+        // requested.
+        let data = build_mock_data(150);
+        let ranges = Arc::new(Mutex::new(Vec::new()));
+        let puller = RangeRecordingPuller {
+            data: Arc::from(data.as_slice()),
+            ranges: ranges.clone(),
+        };
+        let sink = MemPusher::with_capacity(data.len());
+        let receive = sink.receive.clone();
+        let result = download_multi(
+            puller,
+            None,
+            sink,
+            DownloadOptions {
+                concurrent: 1,
+                retry_gap: Duration::from_millis(1),
+                push_queue_cap: 16,
+                download_chunks: [0..100u64, 50..150u64].into_iter(),
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout: Duration::from_secs(60),
+                min_chunk_size: 1,
+                max_speculative: 1,
+                max_unproductive_pushes: 3,
+            },
+        );
+        timeout(Duration::from_secs(5), drain(&result))
+            .await
+            .expect("the session must end");
+
+        let ranges = ranges.lock();
+        assert!(
+            ranges.contains(&(0..100)),
+            "the first range must be requested: {ranges:?}"
+        );
+        assert!(
+            ranges.contains(&(50..150)),
+            "the second range must be requested: {ranges:?}"
+        );
+        let fetched: u64 = ranges.iter().map(|r| r.end - r.start).sum();
+        assert_eq!(
+            fetched, 200,
+            "the 50-byte overlap must be downloaded twice (150 unique bytes): {ranges:?}"
+        );
+        drop(ranges);
+        assert_eq!(
+            &**receive.lock(),
+            data,
+            "the overlapping writes must still leave the newest bytes in place"
+        );
+    }
+
+    /// End-to-end: a flush panic must not leak the prefetched response, and the
+    /// session must be aborted when the event channel closes.
+    ///
+    /// The 0-start task consumes the value through `pull`, which drops it; a
+    /// task list no range can consume leaves the value to the engine, which
+    /// releases it from its own slot. A flush only happens after every worker
+    /// has exited, so a value left in the slot here was released before the
+    /// flush; the driver's unwinding release with a value still in its slot is
+    /// pinned by [`push_panic_releases_an_unconsumed_prefetched_response`].
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::single_range_in_vec_init)]
+    async fn flush_panic_releases_the_prefetched_response() {
+        /// Run one flush-panicking session and return `(received, dropped,
+        /// aborted_at_close)`.
+        async fn run(chunks: &[ProgressEntry], len: usize) -> (bool, bool, bool) {
+            let data = build_mock_data(len);
+            let received = Arc::new(AtomicBool::new(false));
+            let dropped = Arc::new(AtomicBool::new(false));
+            let sink = FlushPanickingSink::default();
+            let flushed = sink.flushed.clone();
+            let puller = PrefetchProbe {
+                inner: MockPuller::new(&data),
+                received: received.clone(),
+            };
+            let result = download_multi(
+                puller,
+                Some(ProbePrefetch(dropped.clone())),
+                sink,
+                DownloadOptions {
+                    concurrent: 2,
+                    retry_gap: Duration::ZERO,
+                    push_queue_cap: 64,
+                    download_chunks: chunks.iter().cloned(),
+                    pull_timeout: Duration::from_secs(5),
+                    stall_timeout: Duration::ZERO,
+                    min_chunk_size: 1,
+                    max_speculative: 1,
+                    max_unproductive_pushes: 3,
+                },
+            );
+            let aborted_at_close = timeout(Duration::from_secs(5), async {
+                while result.event_chain().recv().await.is_ok() {}
+                result.is_aborted()
+            })
+            .await
+            .expect("a panicking flush must not keep the session alive");
+            assert!(
+                flushed.load(Ordering::SeqCst),
+                "the sink never reached its flush"
+            );
+            let released = dropped.load(Ordering::SeqCst);
+            let received = received.load(Ordering::SeqCst);
+            // The handle is deliberately still alive here: the release must not
+            // wait for the last `DownloadResult` clone.
+            drop(result);
+            (received, released, aborted_at_close)
+        }
+
+        // A 0-start task consumes the value first; the flush panic must still
+        // leave the session aborted and the value released.
+        let (received, released, aborted) = run(&[0..256u64], 256).await;
+        assert!(
+            received,
+            "the 0-start task must receive the prefetched response"
+        );
+        assert!(
+            released,
+            "the consumed prefetched response must be released"
+        );
+        assert!(aborted, "a flush panic must abort the session");
+
+        // No task starts at 0, so nothing can consume the response: the engine
+        // holds it in its slot and must release it even though the flush panics.
+        let (received, released, aborted) = run(&[100..200u64], 256).await;
+        assert!(!received, "no 0-start task may receive the response");
+        assert!(
+            released,
+            "an unconsumed prefetched response must be released at session end"
+        );
+        assert!(aborted, "a flush panic must abort the session");
+    }
+
+    /// A driver panic *before* every worker has exited must still release the
+    /// prefetched response. The first task starts at 100, so the 0-start task —
+    /// and the value it would consume — is still waiting when the first push
+    /// panics; only the driver's own guard can release it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn push_panic_releases_an_unconsumed_prefetched_response() {
+        let data = build_mock_data(256);
+        let received = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let puller = PrefetchProbe {
+            inner: MockPuller::new(&data),
+            received: received.clone(),
+        };
+        let result = download_multi(
+            puller,
+            Some(ProbePrefetch(dropped.clone())),
+            PushPanickingSink,
+            DownloadOptions {
+                concurrent: 1,
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 4,
+                download_chunks: [100..200u64, 0..150u64].into_iter(),
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout: Duration::ZERO,
+                min_chunk_size: 1,
+                max_speculative: 1,
+                max_unproductive_pushes: 3,
+            },
+        );
+        let aborted_at_close = timeout(Duration::from_secs(5), async {
+            while result.event_chain().recv().await.is_ok() {}
+            result.is_aborted()
+        })
+        .await
+        .expect("a panicking push must not keep the session alive");
+
+        assert!(
+            !received.load(Ordering::SeqCst),
+            "the 0-start task must not have run before the panic"
+        );
+        assert!(aborted_at_close, "the panic must abort the session");
+        // The worker may observe the abort and close the channel a moment before
+        // the blocking thread finishes unwinding, so give the guard a few
+        // milliseconds to run.
+        timeout(Duration::from_secs(2), async {
+            while !dropped.load(Ordering::SeqCst) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the driver must release the unconsumed prefetch while it unwinds");
     }
 }

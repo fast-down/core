@@ -35,6 +35,7 @@ fn options(len: u64) -> DownloadOptions<std::iter::Once<std::ops::Range<u64>>> {
         stall_timeout: Duration::from_secs(60),
         min_chunk_size: 1,
         max_speculative: 2,
+        max_unproductive_pushes: 3,
     }
 }
 

@@ -59,12 +59,17 @@ impl MmapFilePusher {
         // `set_len` has already flushed any pending async write state.
         let file = file.into_std().await;
         // The file is moved into the blocking closure and comes back out with
-        // the mapping. The mapping keeps its own reference to the object, but
-        // holding the `File` here as well is what lets `flush` call `sync_all`
-        // on the very file that was mapped.
+        // the mapping. The mapping does not own the descriptor (on Unix it is a
+        // plain view of the file's pages), so the `File` is returned alongside
+        // it: `flush` can then call `sync_all` on the very file that was mapped,
+        // and the descriptor stays open until this function decides whether to
+        // keep it.
         let (mmap, file) = tokio::task::spawn_blocking(move || {
             // SAFETY: the file is owned by this closure and stays open for the
-            // call; the returned mapping holds its own reference to the object.
+            // whole call; the mapping is created while that descriptor is alive.
+            // The mapping itself does not keep the file object referenced (on
+            // Unix it does not), which is why the descriptor is returned and
+            // kept for as long as the caller asks for `sync_all`.
             let mmap = unsafe { MmapMut::map_mut(&file) }?;
             Ok::<_, std::io::Error>((mmap, file))
         })

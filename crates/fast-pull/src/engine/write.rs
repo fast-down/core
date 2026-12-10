@@ -12,10 +12,14 @@
 //! own start, and an empty tail means the sink accepted the chunk (a decorator
 //! may be holding it until its next flush), which the contract counts as
 //! written.
+//!
+//! A sink that keeps rejecting chunks without accepting a byte is bounded by
+//! [`Ctx::max_unproductive_pushes`], so a permanently failing sink cannot make
+//! the driver retry forever when `retry_gap` and `stall_timeout` are zero.
 
 use crate::session::clock::ProgressClock;
 use crate::session::watch::FlushGuard;
-use crate::{Event, ProgressEntry, Pusher, WorkerId};
+use crate::{Event, ProgressEntry, PushError, Pusher, WorkerId};
 use bytes::Bytes;
 use crossfire::{MTx, mpmc};
 use std::time::{Duration, Instant};
@@ -46,13 +50,13 @@ pub enum Received {
 }
 
 /// Everything a write driver needs besides the sink and its chunks.
-pub struct Ctx<'a, E1, E2>
+pub struct Ctx<'a, RE, WE>
 where
-    E1: Send + Unpin + 'static,
-    E2: Send + Unpin + 'static,
+    RE: Send + Unpin + 'static,
+    WE: PushError,
 {
     /// The session's event channel.
-    pub tx: &'a MTx<mpmc::List<Event<E1, E2>>>,
+    pub tx: &'a MTx<mpmc::List<Event<RE, WE>>>,
     /// Last-progress clock the stall watchdog reads.
     pub clock: &'a ProgressClock,
     /// Session cancellation.
@@ -65,23 +69,48 @@ where
     pub retry_gap: Duration,
     /// Give-up window for the final flush.
     pub stall_timeout: Duration,
+    /// Consecutive pushes that accept no byte before the driver cancels the
+    /// session.
+    ///
+    /// `0` means "no bound" and leaves `stall_timeout` as the only limit. A
+    /// nonzero value is the same "tolerate N, end on the next one" rule as
+    /// [`max_unproductive_attempts`](crate::single::DownloadOptions::max_unproductive_attempts),
+    /// applied to chunks instead of pull attempts: a sink that rejects
+    /// `max + 1` chunks in a row without persisting anything ends the session
+    /// with no flush, so buffered bytes are discarded and the download is
+    /// reported as aborted. A push that persists a prefix counts as progress
+    /// and resets the count, exactly like it beats the progress clock. Both
+    /// engines fill it from their own `max_unproductive_pushes`:
+    /// [`multi`](crate::multi::DownloadOptions::max_unproductive_pushes) and
+    /// [`single`](crate::single::DownloadOptions::max_unproductive_pushes).
+    pub max_unproductive_pushes: u32,
 }
 
-impl<E1, E2> Ctx<'_, E1, E2>
+impl<RE, WE> Ctx<'_, RE, WE>
 where
-    E1: Send + Unpin + 'static,
-    E2: Send + Unpin + 'static,
+    RE: Send + Unpin + 'static,
+    WE: PushError,
 {
     /// Write every chunk `recv` yields, then flush the sink.
     ///
     /// Returns early on cancellation, leaving the sink unflushed so a cancelled
     /// download cannot be finalised. A session is done when the event channel
     /// disconnects, which the caller observes by draining it.
+    ///
+    /// A sink that rejects more than
+    /// [`max_unproductive_pushes`](Self::max_unproductive_pushes) chunks in a
+    /// row without accepting a byte also ends the driver here: the session is
+    /// cancelled and the sink is left unflushed, so a dead sink ends as an
+    /// incomplete download instead of an endless retry (which, with a zero
+    /// `retry_gap`, would flood the event channel).
     pub fn run<W, F>(&self, mut pusher: W, mut recv: F)
     where
-        W: Pusher<Error = E2>,
+        W: Pusher<Error = WE>,
         F: FnMut() -> Received,
     {
+        // Consecutive pushes that moved no byte, across chunks: only a push that
+        // persists something (or succeeds) resets it.
+        let mut unproductive: u32 = 0;
         loop {
             if self.token.is_cancelled() {
                 return;
@@ -104,21 +133,51 @@ where
                         // from every sink: `set_listener` may be the default
                         // no-op.
                         self.clock.beat();
+                        unproductive = 0;
                         break;
                     }
                     Err((err, bytes)) => {
+                        // A permanent error cannot be fixed by repeating the
+                        // same push, so report it, end the session and discard
+                        // the buffered bytes instead of retrying or spending the
+                        // zero-progress budget. This is what a dead handle or a
+                        // caller contract violation (a range the sink can never
+                        // accept) needs.
+                        let irrecoverable = err.is_irrecoverable();
                         let _ = self.tx.send(Event::PushError(id, spin.clone(), err));
+                        if irrecoverable {
+                            self.token.cancel();
+                            return;
+                        }
                         let written = len_before_push.saturating_sub(bytes.len());
                         data = bytes;
                         spin.start += written as u64;
                         // `written > 0` covers both a persisted prefix and a sink
                         // that accepted the whole chunk (an empty remainder makes
                         // `written` the full length): either way bytes moved, so
-                        // the stall watchdog must see it. A sink that rejected
-                        // the chunk without persisting anything has `written == 0`
-                        // and must not beat.
+                        // the stall watchdog must see it and the give-up counter
+                        // resets. A sink that rejected the chunk without
+                        // persisting anything has `written == 0` and must not
+                        // beat.
                         if written > 0 {
                             self.clock.beat();
+                            unproductive = 0;
+                        } else {
+                            unproductive = unproductive.saturating_add(1);
+                            if self.max_unproductive_pushes != 0
+                                && unproductive > self.max_unproductive_pushes
+                            {
+                                // Same end as a caller's `abort` as far as the
+                                // session is concerned: no flush, buffered bytes
+                                // discarded, `is_aborted()` true. The pull side
+                                // observes the token and stops; without the
+                                // cancel it would keep feeding a driver that has
+                                // nowhere to deliver (and with a zero retry gap
+                                // the events above would grow the channel at
+                                // memory speed).
+                                self.token.cancel();
+                                return;
+                            }
                         }
                         if data.is_empty() {
                             break;
@@ -154,6 +213,13 @@ where
     /// last one can overshoot the deadline by less than that floor. The session
     /// still gives up on time when `retry_gap` is huge.
     ///
+    /// The window is only consulted between attempts: a call to
+    /// [`flush`](Pusher::flush) that is already running is never interrupted by
+    /// it (there is no cancellation point inside the sink), so an attempt that
+    /// blocks past the deadline is waited out and only its result is judged — a
+    /// returned `Ok` completes the flush normally, and a returned `Err` is
+    /// checked against the elapsed window before another attempt starts.
+    ///
     /// The window restarts on every beat of the progress clock: a sink that
     /// keeps failing *after* persisting a prefix is still moving, exactly like a
     /// slow sink on the push path, and cutting it off `stall_timeout` after its
@@ -166,7 +232,7 @@ where
     /// reports `Flushing` before it starts and `FlushError` if it fails.
     fn flush<W>(&self, pusher: &mut W)
     where
-        W: Pusher<Error = E2>,
+        W: Pusher<Error = WE>,
     {
         // Serialise with the watchdog's stall decision. Claiming first is what
         // makes "the flush has begun" and "the session is stalled" mutually
@@ -191,13 +257,23 @@ where
             let Err(err) = pusher.flush() else {
                 return;
             };
+            let irrecoverable = err.is_irrecoverable();
             let beat = self.clock.stamp();
             if beat != seen_beat {
                 seen_beat = beat;
                 first_failure = None;
             }
-            let since = *first_failure.get_or_insert_with(Instant::now);
             let _ = self.tx.send(Event::FlushError(err));
+            if irrecoverable {
+                // A dead handle (a closed fd, `EBADF` from `fsync`, a read-only
+                // mount) cannot be fixed by retrying, and with `stall_timeout`
+                // off the loop below would never end. Same ending as a permanent
+                // push error: cancel the session and leave it incomplete rather
+                // than claim a successful flush.
+                self.token.cancel();
+                return;
+            }
+            let since = *first_failure.get_or_insert_with(Instant::now);
             let mut wait = retry_gap;
             if !self.stall_timeout.is_zero() {
                 let elapsed = since.elapsed();
@@ -286,6 +362,7 @@ mod tests {
             guard: &guard,
             retry_gap: Duration::ZERO,
             stall_timeout,
+            max_unproductive_pushes: 0,
         };
         let mut first = true;
         ctx.run(
@@ -381,6 +458,7 @@ mod tests {
             guard: &guard,
             retry_gap: Duration::ZERO,
             stall_timeout,
+            max_unproductive_pushes: 0,
         };
         let started = Instant::now();
         ctx.run(
@@ -429,6 +507,7 @@ mod tests {
             guard: &guard,
             retry_gap: Duration::ZERO,
             stall_timeout,
+            max_unproductive_pushes: 0,
         };
         let started = Instant::now();
         ctx.run(DeadFlush, || Received::Closed);
@@ -512,6 +591,7 @@ mod tests {
             guard: &guard,
             retry_gap: Duration::ZERO,
             stall_timeout,
+            max_unproductive_pushes: 0,
         };
         ctx.run(
             CancelDuringSecondFlush {
@@ -586,6 +666,7 @@ mod tests {
             guard: &guard,
             retry_gap: Duration::ZERO,
             stall_timeout: Duration::from_millis(50),
+            max_unproductive_pushes: 0,
         };
         ctx.run(
             CountingFlush {
@@ -667,6 +748,7 @@ mod tests {
                     guard: &guard,
                     retry_gap: Duration::ZERO,
                     stall_timeout,
+                    max_unproductive_pushes: 0,
                 };
                 ctx.run(
                     BlockingFlush {
@@ -731,5 +813,826 @@ mod tests {
         assert!(!token.is_cancelled(), "the download completed normally");
         assert_eq!(guard.state(), FlushGuard::FLUSHING);
         assert!(stop.is_cancelled(), "the flush still stops the watchdog");
+    }
+
+    /// Rejects every push without accepting a byte, and counts the attempts.
+    struct DeadPush {
+        pushes: Arc<AtomicUsize>,
+    }
+
+    impl Pusher for DeadPush {
+        type Error = std::io::Error;
+
+        fn set_listener(&mut self, _: ProgressListener) {}
+
+        fn push(&mut self, _: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            self.pushes.fetch_add(1, Ordering::SeqCst);
+            Err((std::io::Error::other("dead push"), bytes))
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            panic!("a driver that gave up on its sink must not flush it");
+        }
+    }
+
+    #[test]
+    fn consecutive_zero_progress_pushes_end_the_driver() {
+        // Regression: every push error used to be retried forever, so with a
+        // zero `retry_gap` a sink that rejects everything spun at full speed and
+        // the unbounded event channel grew at memory speed; with a zero
+        // `stall_timeout` the session never ended at all. The bound has to stop
+        // the driver without a flush, and the session must report the abort.
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let guard = FlushGuard::new();
+        let pushes = Arc::new(AtomicUsize::new(0));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            retry_gap: Duration::ZERO,
+            stall_timeout: Duration::ZERO,
+            max_unproductive_pushes: 3,
+        };
+        let mut first = true;
+        let started = Instant::now();
+        ctx.run(
+            DeadPush {
+                pushes: pushes.clone(),
+            },
+            || {
+                if std::mem::take(&mut first) {
+                    Received::Item((0, 0..10, Bytes::from_static(b"0123456789")))
+                } else {
+                    Received::Closed
+                }
+            },
+        );
+
+        assert_eq!(
+            pushes.load(Ordering::SeqCst),
+            4,
+            "`3` tolerates three zero-progress attempts and gives up on the fourth"
+        );
+        assert!(token.is_cancelled(), "giving up must cancel the session");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the bound must end the driver promptly, took {:?}",
+            started.elapsed(),
+        );
+        assert_eq!(
+            guard.state(),
+            FlushGuard::RUNNING,
+            "a session that gave up never claims the flush"
+        );
+
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::PushError(..)))
+                .count(),
+            4,
+            "every rejected attempt must still be reported: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Flushing)),
+            "the sink must not be flushed after giving up: {events:?}"
+        );
+    }
+
+    /// Rejects every push, counting attempts, and cancels the session on the
+    /// `quit_after`-th one (the only way to end a driver with the bound off).
+    struct DeadPushUntilQuit {
+        pushes: Arc<AtomicUsize>,
+        quit_after: usize,
+        token: CancellationToken,
+    }
+
+    impl Pusher for DeadPushUntilQuit {
+        type Error = std::io::Error;
+
+        fn set_listener(&mut self, _: ProgressListener) {}
+
+        fn push(&mut self, _: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            if self.pushes.fetch_add(1, Ordering::SeqCst) + 1 >= self.quit_after {
+                self.token.cancel();
+            }
+            Err((std::io::Error::other("dead push"), bytes))
+        }
+    }
+
+    #[test]
+    fn a_zero_bound_keeps_retrying_zero_progress_pushes() {
+        // `0` has to keep the documented "no bound" semantics, or a session that
+        // relies on `stall_timeout` (or on its own abort) would end early.
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let guard = FlushGuard::new();
+        let pushes = Arc::new(AtomicUsize::new(0));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            retry_gap: Duration::ZERO,
+            stall_timeout: Duration::ZERO,
+            max_unproductive_pushes: 0,
+        };
+        let mut first = true;
+        ctx.run(
+            DeadPushUntilQuit {
+                pushes: pushes.clone(),
+                quit_after: 6,
+                token: token.clone(),
+            },
+            || {
+                if std::mem::take(&mut first) {
+                    Received::Item((0, 0..10, Bytes::from_static(b"0123456789")))
+                } else {
+                    Received::Closed
+                }
+            },
+        );
+
+        assert_eq!(
+            pushes.load(Ordering::SeqCst),
+            6,
+            "`0` must not impose the default bound"
+        );
+        assert!(token.is_cancelled(), "the sink cancelled the session");
+    }
+
+    /// Blocks for a whole multiple of the stall window inside `flush`, then
+    /// succeeds without beating the clock.
+    struct SlowSucceedingFlush {
+        delay: Duration,
+        flushes: Arc<AtomicUsize>,
+    }
+
+    impl Pusher for SlowSucceedingFlush {
+        type Error = std::io::Error;
+
+        fn set_listener(&mut self, _: ProgressListener) {}
+
+        fn push(&mut self, _: &ProgressEntry, _: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            self.flushes.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(self.delay);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_single_flush_may_outlive_the_window_and_still_succeed() {
+        // The window is only observed between attempts. An attempt that blocks
+        // longer than the whole window must be waited out, and its `Ok` must end
+        // the session as a success: there is no cancellation point inside the
+        // sink, so cutting it off would require abandoning a call that already
+        // succeeded (or is still writing).
+        let stall_timeout = Duration::from_millis(40);
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let guard = FlushGuard::new();
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            retry_gap: Duration::ZERO,
+            stall_timeout,
+            max_unproductive_pushes: 3,
+        };
+        let started = Instant::now();
+        ctx.run(
+            SlowSucceedingFlush {
+                // Three windows: well past the deadline by the time it returns.
+                delay: stall_timeout * 3,
+                flushes: flushes.clone(),
+            },
+            || Received::Closed,
+        );
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            flushes.load(Ordering::SeqCst),
+            1,
+            "the blocking flush must not be retried"
+        );
+        assert!(
+            elapsed >= stall_timeout * 3,
+            "the test must outlive the window, took {elapsed:?}"
+        );
+        assert!(
+            !token.is_cancelled(),
+            "a flush that returned `Ok` must complete the session even after the window"
+        );
+        assert_eq!(guard.state(), FlushGuard::FLUSHING);
+        assert!(
+            stop.is_cancelled(),
+            "the flush still stops the stall watchdog"
+        );
+    }
+
+    /// Rejects every push with a permanent `InvalidInput`, counting attempts.
+    struct PermanentPush {
+        pushes: Arc<AtomicUsize>,
+    }
+
+    impl Pusher for PermanentPush {
+        type Error = std::io::Error;
+
+        fn set_listener(&mut self, _: ProgressListener) {}
+
+        fn push(&mut self, _: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            self.pushes.fetch_add(1, Ordering::SeqCst);
+            Err((
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "range the sink can never accept",
+                ),
+                bytes,
+            ))
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            panic!("a permanent push error must end the driver without a flush");
+        }
+    }
+
+    /// Rejects every push with a possibly-transient `Other` error, so the
+    /// zero-progress bound still applies.
+    struct TransientPush {
+        pushes: Arc<AtomicUsize>,
+    }
+
+    impl Pusher for TransientPush {
+        type Error = std::io::Error;
+
+        fn set_listener(&mut self, _: ProgressListener) {}
+
+        fn push(&mut self, _: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            self.pushes.fetch_add(1, Ordering::SeqCst);
+            Err((std::io::Error::other("possibly transient"), bytes))
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            panic!("giving up on the sink must not flush it");
+        }
+    }
+
+    #[test]
+    fn a_permanent_push_error_ends_the_driver_without_retrying() {
+        // The sink says the same push can never succeed. Retrying would only
+        // repeat the error (and with a zero retry gap flood the channel), so the
+        // driver must report it once, cancel, and leave the sink unflushed.
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let guard = FlushGuard::new();
+        let pushes = Arc::new(AtomicUsize::new(0));
+        // A long gap: a retry would show up as a multi-second test, while the
+        // permanent path returns at once.
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            retry_gap: Duration::from_secs(5),
+            stall_timeout: Duration::ZERO,
+            // High enough that only the permanent flag can end this promptly.
+            max_unproductive_pushes: 1_000,
+        };
+        let started = Instant::now();
+        let mut first = true;
+        ctx.run(
+            PermanentPush {
+                pushes: pushes.clone(),
+            },
+            || {
+                if std::mem::take(&mut first) {
+                    Received::Item((0, 0..10, Bytes::from_static(b"0123456789")))
+                } else {
+                    Received::Closed
+                }
+            },
+        );
+
+        assert_eq!(
+            pushes.load(Ordering::SeqCst),
+            1,
+            "no second push may follow"
+        );
+        assert!(
+            token.is_cancelled(),
+            "the permanent error cancels the session"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the driver must not wait out `retry_gap`, took {:?}",
+            started.elapsed(),
+        );
+        assert_eq!(
+            guard.state(),
+            FlushGuard::RUNNING,
+            "no flush may be claimed"
+        );
+
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::PushError(..)))
+                .count(),
+            1,
+            "the permanent error must be reported exactly once: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                Event::Flushing | Event::FlushError(_) | Event::Finished(_) | Event::Stalled(_)
+            )),
+            "a permanent push error must not flush, finish or report a stall: {events:?}"
+        );
+    }
+
+    #[test]
+    fn a_transient_push_error_is_still_retried() {
+        // Control for the test above: without the classification the identical
+        // error is retried and the zero-progress bound ends the driver.
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let guard = FlushGuard::new();
+        let pushes = Arc::new(AtomicUsize::new(0));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            retry_gap: Duration::ZERO,
+            stall_timeout: Duration::ZERO,
+            max_unproductive_pushes: 1,
+        };
+        let mut first = true;
+        ctx.run(
+            TransientPush {
+                pushes: pushes.clone(),
+            },
+            || {
+                if std::mem::take(&mut first) {
+                    Received::Item((0, 0..10, Bytes::from_static(b"0123456789")))
+                } else {
+                    Received::Closed
+                }
+            },
+        );
+
+        assert_eq!(
+            pushes.load(Ordering::SeqCst),
+            2,
+            "`1` tolerates one zero-progress push and gives up on the second"
+        );
+        assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn a_rejected_chunk_from_mem_pusher_ends_at_once_even_with_no_bound() {
+        // Regression for the original hot loop: a real `MemPusher` rejects a
+        // payload whose length disagrees with the range, and with the bound and
+        // the stall window off the driver must still end on that permanent error
+        // rather than spin forever.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        // Run in a thread so a regression (the old infinite retry) cannot hang
+        // the whole test binary; the timeout only guards that regression.
+        std::thread::spawn(move || {
+            let clock = Arc::new(ProgressClock::new());
+            let token = CancellationToken::new();
+            let stop = CancellationToken::new();
+            let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+            let guard = FlushGuard::new();
+            let ctx = Ctx {
+                tx: &tx,
+                clock: &clock,
+                token: &token,
+                watch_stop: &stop,
+                guard: &guard,
+                retry_gap: Duration::ZERO,
+                stall_timeout: Duration::ZERO,
+                // Explicitly unbounded: only the permanent signal can end this.
+                max_unproductive_pushes: 0,
+            };
+            let mut first = true;
+            ctx.run(crate::MemPusher::new(), || {
+                if std::mem::take(&mut first) {
+                    // Range covers 10 bytes, payload has 3: `MemPusher`
+                    // answers `InvalidInput`, which it marks permanent.
+                    Received::Item((0, 0..10, Bytes::from_static(b"abc")))
+                } else {
+                    Received::Closed
+                }
+            });
+            let mut push_errors = 0usize;
+            while let Ok(event) = rx.try_recv() {
+                if matches!(event, Event::PushError(..)) {
+                    push_errors += 1;
+                }
+            }
+            let _ = done_tx.send((token.is_cancelled(), push_errors));
+        });
+        let (cancelled, push_errors) = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the permanent MemPusher error must not spin forever");
+        assert!(cancelled, "a permanent push error cancels the session");
+        assert_eq!(push_errors, 1, "the rejected chunk must be reported once");
+    }
+
+    #[test]
+    fn a_permanent_error_survives_box_pusher_erasure() {
+        // The real API path boxes its pusher, so erasure must not lose the
+        // permanent-failure signal: `Box<dyn AnyError>` forwards
+        // `PushError::is_irrecoverable` to the stored value. If that forwarding
+        // regressed to the default `false`, the driver would retry until the
+        // zero-progress bound (and the test would see more than one push).
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, rx) = mpmc::unbounded_async::<Event<(), Box<dyn crate::AnyError>>>();
+        let guard = FlushGuard::new();
+        let pushes = Arc::new(AtomicUsize::new(0));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            retry_gap: Duration::ZERO,
+            stall_timeout: Duration::ZERO,
+            max_unproductive_pushes: 3,
+        };
+        let mut first = true;
+        ctx.run(
+            crate::BoxPusher::new(PermanentPush {
+                pushes: pushes.clone(),
+            }),
+            || {
+                if std::mem::take(&mut first) {
+                    Received::Item((0, 0..10, Bytes::from_static(b"0123456789")))
+                } else {
+                    Received::Closed
+                }
+            },
+        );
+
+        assert_eq!(
+            pushes.load(Ordering::SeqCst),
+            1,
+            "the boxed permanent error must not be retried"
+        );
+        assert!(token.is_cancelled());
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::PushError(..)))
+                .count(),
+            1,
+            "the boxed error path must report exactly one `PushError`: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Flushing)),
+            "the boxed permanent error must skip the flush: {events:?}"
+        );
+    }
+
+    /// A custom error type that classifies itself, exercising the `PushError`
+    /// implementation rather than the `io::Error` one.
+    #[derive(Debug)]
+    struct ClassifiedPushError {
+        irrecoverable: bool,
+    }
+
+    impl std::fmt::Display for ClassifiedPushError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("classified push error")
+        }
+    }
+
+    impl std::error::Error for ClassifiedPushError {}
+
+    impl PushError for ClassifiedPushError {
+        fn is_irrecoverable(&self) -> bool {
+            self.irrecoverable
+        }
+    }
+
+    /// Rejects every push with [`ClassifiedPushError`].
+    struct ClassifiedSink {
+        pushes: Arc<AtomicUsize>,
+        irrecoverable: bool,
+    }
+
+    impl Pusher for ClassifiedSink {
+        type Error = ClassifiedPushError;
+
+        fn push(&mut self, _: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            self.pushes.fetch_add(1, Ordering::SeqCst);
+            Err((
+                ClassifiedPushError {
+                    irrecoverable: self.irrecoverable,
+                },
+                bytes,
+            ))
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            panic!("a rejected chunk must not lead to a flush here");
+        }
+    }
+
+    #[test]
+    fn a_custom_irrecoverable_error_survives_box_pusher_erasure() {
+        // A type that overrides `PushError` to `true` must end the driver on the
+        // first failure even through `BoxPusher`, despite a large bound.
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, rx) = mpmc::unbounded_async::<Event<(), Box<dyn crate::AnyError>>>();
+        let guard = FlushGuard::new();
+        let pushes = Arc::new(AtomicUsize::new(0));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            // A retry would take this long, so the immediate return is visible.
+            retry_gap: Duration::from_secs(5),
+            stall_timeout: Duration::ZERO,
+            max_unproductive_pushes: 1_000,
+        };
+        let started = Instant::now();
+        let mut first = true;
+        ctx.run(
+            crate::BoxPusher::new(ClassifiedSink {
+                pushes: pushes.clone(),
+                irrecoverable: true,
+            }),
+            || {
+                if std::mem::take(&mut first) {
+                    Received::Item((0, 0..10, Bytes::from_static(b"0123456789")))
+                } else {
+                    Received::Closed
+                }
+            },
+        );
+
+        assert_eq!(
+            pushes.load(Ordering::SeqCst),
+            1,
+            "the custom irrecoverable error must not be retried"
+        );
+        assert!(token.is_cancelled());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the driver must not wait out `retry_gap`, took {:?}",
+            started.elapsed(),
+        );
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::PushError(..)))
+                .count(),
+            1,
+            "the boxed custom error must be reported once: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Flushing)),
+            "the boxed custom error must skip the flush: {events:?}"
+        );
+    }
+
+    #[test]
+    fn a_custom_default_error_survives_box_pusher_erasure_as_retryable() {
+        // Control: the same custom type with the default `false` keeps the old
+        // retry behaviour, so the test above is not passing just because every
+        // boxed error ends the driver.
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, _rx) = mpmc::unbounded_async::<Event<(), Box<dyn crate::AnyError>>>();
+        let guard = FlushGuard::new();
+        let pushes = Arc::new(AtomicUsize::new(0));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            retry_gap: Duration::ZERO,
+            stall_timeout: Duration::ZERO,
+            max_unproductive_pushes: 1,
+        };
+        let mut first = true;
+        ctx.run(
+            crate::BoxPusher::new(ClassifiedSink {
+                pushes: pushes.clone(),
+                irrecoverable: false,
+            }),
+            || {
+                if std::mem::take(&mut first) {
+                    Received::Item((0, 0..10, Bytes::from_static(b"0123456789")))
+                } else {
+                    Received::Closed
+                }
+            },
+        );
+
+        assert_eq!(
+            pushes.load(Ordering::SeqCst),
+            2,
+            "a default `false` error must be retried until the bound ends the session"
+        );
+        assert!(token.is_cancelled());
+    }
+
+    /// Fails every flush permanently until the sink itself cancels the token on
+    /// the `cancel_after`-th attempt (which also tests the retry path).
+    struct FlushErrorSink {
+        flushes: Arc<AtomicUsize>,
+        token: CancellationToken,
+        cancel_after: usize,
+    }
+
+    impl Pusher for FlushErrorSink {
+        type Error = std::io::Error;
+
+        fn set_listener(&mut self, _: ProgressListener) {}
+
+        fn push(&mut self, _: &ProgressEntry, _: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            let attempt = self.flushes.fetch_add(1, Ordering::SeqCst) + 1;
+            if attempt >= self.cancel_after {
+                self.token.cancel();
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "dead sink handle",
+            ))
+        }
+    }
+
+    #[test]
+    fn a_permanent_flush_error_ends_the_driver_on_the_first_attempt() {
+        // With `stall_timeout` off the flush loop would otherwise retry a dead
+        // handle forever (and hold the write thread, so the caller's drain never
+        // ends). The permanent flag must end it after the first failure.
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let guard = FlushGuard::new();
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            retry_gap: Duration::ZERO,
+            stall_timeout: Duration::ZERO,
+            max_unproductive_pushes: 3,
+        };
+        ctx.run(
+            FlushErrorSink {
+                flushes: flushes.clone(),
+                token: token.clone(),
+                // A retry would show up as a second flush; the permanent path
+                // returns before that.
+                cancel_after: usize::MAX,
+            },
+            || Received::Closed,
+        );
+
+        assert_eq!(
+            flushes.load(Ordering::SeqCst),
+            1,
+            "the flush must not retry"
+        );
+        assert!(token.is_cancelled(), "the permanent flush error cancels");
+
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::FlushError(_)))
+                .count(),
+            1,
+            "the flush error must be reported exactly once: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Stalled(_))),
+            "a permanent flush error is not an engine stall: {events:?}"
+        );
+    }
+
+    /// Fails every flush with a possibly-transient error and cancels after the
+    /// second attempt so the retry path terminates.
+    struct TransientFlush {
+        flushes: Arc<AtomicUsize>,
+        token: CancellationToken,
+    }
+
+    impl Pusher for TransientFlush {
+        type Error = std::io::Error;
+
+        fn push(&mut self, _: &ProgressEntry, _: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            let attempt = self.flushes.fetch_add(1, Ordering::SeqCst) + 1;
+            if attempt >= 2 {
+                self.token.cancel();
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "possibly transient",
+            ))
+        }
+    }
+
+    #[test]
+    fn a_transient_flush_error_is_still_retried() {
+        // Control: same `InvalidInput`, but the sink does not classify it, so the
+        // loop keeps retrying (here the sink aborts on the second attempt so the
+        // test terminates).
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let guard = FlushGuard::new();
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            retry_gap: Duration::ZERO,
+            stall_timeout: Duration::ZERO,
+            max_unproductive_pushes: 3,
+        };
+        ctx.run(
+            TransientFlush {
+                flushes: flushes.clone(),
+                token: token.clone(),
+            },
+            || Received::Closed,
+        );
+
+        assert_eq!(
+            flushes.load(Ordering::SeqCst),
+            2,
+            "an unclassified flush error must be retried"
+        );
+        assert!(token.is_cancelled());
     }
 }

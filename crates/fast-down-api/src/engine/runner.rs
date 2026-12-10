@@ -884,6 +884,7 @@ fn start_session(
                 stall_timeout: config.stall_timeout,
                 min_chunk_size: config.min_chunk_size,
                 max_speculative: config.max_speculative,
+                max_unproductive_pushes: config.max_unproductive_pushes,
             },
         )
     } else {
@@ -896,6 +897,7 @@ fn start_session(
                 push_queue_cap: config.write_queue_cap,
                 stall_timeout: config.stall_timeout,
                 max_unproductive_attempts: config.max_unproductive_attempts,
+                max_unproductive_pushes: config.max_unproductive_pushes,
             },
         )
     }

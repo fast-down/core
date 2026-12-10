@@ -22,14 +22,14 @@ use tokio_util::sync::CancellationToken;
 /// live in the shared `TaskQueue`, so without it this type would not be
 /// `Send + Sync` and the handle could not honestly be shared across threads
 /// (`set_threads` is documented as callable from any of them).
-struct DownloadResultInner<E, PullError, PushError>
+struct DownloadResultInner<E, RE, WE>
 where
     E: Executor + Send + Sync,
     E::Handle: Send,
-    PullError: Send + Unpin + 'static,
-    PushError: Send + Unpin + 'static,
+    RE: Send + Unpin + 'static,
+    WE: Send + Unpin + 'static,
 {
-    event_chain: MAsyncRx<mpmc::List<Event<PullError, PushError>>>,
+    event_chain: MAsyncRx<mpmc::List<Event<RE, WE>>>,
     /// The work-stealing queue of a multi-threaded session together with the
     /// executor that spawns its workers, or `None` for a single-threaded one.
     ///
@@ -52,12 +52,12 @@ where
     abort_token: CancellationToken,
 }
 
-impl<E, PullError, PushError> fmt::Debug for DownloadResultInner<E, PullError, PushError>
+impl<E, RE, WE> fmt::Debug for DownloadResultInner<E, RE, WE>
 where
     E: Executor + Send + Sync,
     E::Handle: Send,
-    PullError: Send + Unpin + 'static,
-    PushError: Send + Unpin + 'static,
+    RE: Send + Unpin + 'static,
+    WE: Send + Unpin + 'static,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DownloadResultInner")
@@ -67,12 +67,12 @@ where
     }
 }
 
-impl<E, PullError, PushError> DownloadResultInner<E, PullError, PushError>
+impl<E, RE, WE> DownloadResultInner<E, RE, WE>
 where
     E: Executor + Send + Sync,
     E::Handle: Send,
-    PullError: Send + Unpin + 'static,
-    PushError: Send + Unpin + 'static,
+    RE: Send + Unpin + 'static,
+    WE: Send + Unpin + 'static,
 {
     /// Cancel the session's root token.
     ///
@@ -108,12 +108,12 @@ where
     }
 }
 
-impl<E, PullError, PushError> Drop for DownloadResultInner<E, PullError, PushError>
+impl<E, RE, WE> Drop for DownloadResultInner<E, RE, WE>
 where
     E: Executor + Send + Sync,
     E::Handle: Send,
-    PullError: Send + Unpin + 'static,
-    PushError: Send + Unpin + 'static,
+    RE: Send + Unpin + 'static,
+    WE: Send + Unpin + 'static,
 {
     fn drop(&mut self) {
         self.abort();
@@ -143,22 +143,22 @@ where
 /// is the `Send`-safe form of that call; prefer it over
 /// `result.event_chain().recv()` in a `tokio::spawn`ed driver.
 #[must_use = "dropping the last handle cancels the download"]
-pub struct DownloadResult<E, PullError, PushError>
+pub struct DownloadResult<E, RE, WE>
 where
     E: Executor + Send + Sync,
     E::Handle: Send,
-    PullError: Send + Unpin + 'static,
-    PushError: Send + Unpin + 'static,
+    RE: Send + Unpin + 'static,
+    WE: Send + Unpin + 'static,
 {
-    inner: ForceSend<Arc<DownloadResultInner<E, PullError, PushError>>>,
+    inner: ForceSend<Arc<DownloadResultInner<E, RE, WE>>>,
 }
 
-impl<E, PullError, PushError> fmt::Debug for DownloadResult<E, PullError, PushError>
+impl<E, RE, WE> fmt::Debug for DownloadResult<E, RE, WE>
 where
     E: Executor + Send + Sync,
     E::Handle: Send,
-    PullError: Send + Unpin + 'static,
-    PushError: Send + Unpin + 'static,
+    RE: Send + Unpin + 'static,
+    WE: Send + Unpin + 'static,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DownloadResult")
@@ -167,12 +167,12 @@ where
     }
 }
 
-impl<E, PullError, PushError> Clone for DownloadResult<E, PullError, PushError>
+impl<E, RE, WE> Clone for DownloadResult<E, RE, WE>
 where
     E: Executor + Send + Sync,
     E::Handle: Send,
-    PullError: Send + Unpin + 'static,
-    PushError: Send + Unpin + 'static,
+    RE: Send + Unpin + 'static,
+    WE: Send + Unpin + 'static,
 {
     fn clone(&self) -> Self {
         Self {
@@ -181,12 +181,12 @@ where
     }
 }
 
-impl<E, PullError, PushError> DownloadResult<E, PullError, PushError>
+impl<E, RE, WE> DownloadResult<E, RE, WE>
 where
     E: Executor + Send + Sync,
     E::Handle: Send,
-    PullError: Send + Unpin + 'static,
-    PushError: Send + Unpin + 'static,
+    RE: Send + Unpin + 'static,
+    WE: Send + Unpin + 'static,
 {
     /// Construct a [`DownloadResult`] from the raw session pieces.
     ///
@@ -203,7 +203,7 @@ where
     /// spawns tasks.
     #[doc(hidden)]
     pub fn new(
-        event_chain: MAsyncRx<mpmc::List<Event<PullError, PushError>>>,
+        event_chain: MAsyncRx<mpmc::List<Event<RE, WE>>>,
         task_queue: Option<(E, TaskQueue<E::Handle>)>,
         abort_token: CancellationToken,
         min_chunk_size: Option<Arc<AtomicU64>>,
@@ -228,7 +228,7 @@ where
     /// awaited. Dropping the last handle cancels the session and drops the
     /// receiver with it.
     #[must_use]
-    pub fn event_chain(&self) -> &MAsyncRx<mpmc::List<Event<PullError, PushError>>> {
+    pub fn event_chain(&self) -> &MAsyncRx<mpmc::List<Event<RE, WE>>> {
         &self.inner.event_chain
     }
 
@@ -244,9 +244,8 @@ where
     /// registers a waker, which allocates one `Arc` per `recv()` future.
     pub fn recv(
         &self,
-    ) -> impl std::future::Future<Output = Result<Event<PullError, PushError>, crossfire::RecvError>>
-    + Send
-    + '_ {
+    ) -> impl std::future::Future<Output = Result<Event<RE, WE>, crossfire::RecvError>> + Send + '_
+    {
         self.inner.event_chain.recv()
     }
 
@@ -447,6 +446,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 3,
+                max_unproductive_pushes: 3,
             },
         );
         // `Debug` of `DownloadResultInner` is reached through `DownloadResult`'s
@@ -477,6 +477,7 @@ mod tests {
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
         // `DownloadResult` is `Clone`.
@@ -509,6 +510,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 3,
+                max_unproductive_pushes: 3,
             },
         );
         // Live session: flag starts false and must stay false after a resize.
@@ -549,6 +551,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 1,
+                max_unproductive_pushes: 3,
             },
         );
 
@@ -599,6 +602,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 1,
+                max_unproductive_pushes: 3,
             },
         );
 
@@ -639,6 +643,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 1,
+                max_unproductive_pushes: 3,
             },
         );
 
@@ -688,6 +693,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 3,
+                max_unproductive_pushes: 3,
             },
         );
 
@@ -778,6 +784,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 3,
+                max_unproductive_pushes: 3,
             },
         );
 

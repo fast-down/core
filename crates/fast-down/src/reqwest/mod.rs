@@ -555,6 +555,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 3,
+                max_unproductive_pushes: 3,
             },
         );
 
@@ -705,6 +706,7 @@ mod tests {
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
                 max_speculative: 3,
+                max_unproductive_pushes: 3,
             },
         );
 
@@ -819,6 +821,7 @@ mod tests {
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
             },
         );
 

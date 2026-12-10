@@ -12,8 +12,15 @@ use std::{sync::Arc, vec::Vec};
 /// A chunk whose length does not match its range is rejected with
 /// [`std::io::ErrorKind::InvalidInput`] instead of being written truncated or
 /// panicking. Growth uses `try_reserve`, so an offset the allocator cannot
-/// satisfy is reported as the same error instead of aborting the process; there
-/// is no fixed size cap beyond what the allocator accepts.
+/// satisfy is reported as [`std::io::ErrorKind::OutOfMemory`] instead of
+/// aborting the process; there is no fixed size cap beyond what the allocator
+/// accepts. Both the length mismatch and the allocation failure are marked
+/// permanent by [`PushError::is_irrecoverable`](crate::PushError::is_irrecoverable).
+///
+/// On a system that overcommits memory, `try_reserve` can succeed for a huge
+/// offset while the following `resize(end, 0)` has to zero-fill every page up to
+/// `end`; the process can then be killed by the OOM killer, and that failure
+/// does not arrive as a `PushError`.
 #[derive(Default)]
 pub struct MemPusher {
     /// The shared buffer the pusher writes into.
@@ -115,7 +122,7 @@ impl Pusher for MemPusher {
             if let Err(err) = guard.try_reserve(content.len()) {
                 return Err((
                     std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
+                        std::io::ErrorKind::OutOfMemory,
                         format!("cannot grow the buffer by {} bytes: {err}", content.len()),
                     ),
                     content,
@@ -130,7 +137,7 @@ impl Pusher for MemPusher {
                 if let Err(err) = guard.try_reserve(additional) {
                     return Err((
                         std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
+                            std::io::ErrorKind::OutOfMemory,
                             format!("cannot grow the buffer to {end} bytes: {err}"),
                         ),
                         content,
