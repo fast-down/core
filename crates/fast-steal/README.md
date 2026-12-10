@@ -97,8 +97,10 @@ impl Executor for TokioExecutor {
 
                 // Claim before computing. `safe_add_start` advances the shared
                 // cursor atomically, so two workers can never compute the same
-                // unit. A stale `current.start` yields a shorter span that
-                // begins at the real cursor; always use the returned range.
+                // unit *within this cursor*; two overlapping ranges are two
+                // units and both run (see `TaskQueue::new`). A stale
+                // `current.start` yields a shorter span that begins at the real
+                // cursor; always use the returned range.
                 let i = match task.safe_add_start(current.start, 1) {
                     Claim::Span(span) | Claim::Last(span) => span.start,
                     Claim::Exhausted => continue,
@@ -180,7 +182,9 @@ the caller got:
   of that claim. Later splits never shrink the end below `range.end`, so a
   `Last` stays the last claim.
 - `Claim::Exhausted` — nothing was claimable: the cursor is already at the end,
-  or the supplied `start` ran ahead of it.
+  the supplied `start` ran ahead of it, or the call asked for no forward progress
+  (a zero bias, or a `start` far enough behind the cursor that `start + bias` does
+  not pass it).
 
 Always use the returned range instead of assuming `start..start + bias`: a stale
 `start` still succeeds, but the span begins at the real cursor and is shorter
@@ -195,8 +199,9 @@ leave a span that no worker will ever claim again.
   re-registered against it. "Fresh" is what the queue handed out, not a promise
   that work remains: a speculative twin can drain the shared cursor first.
 - `StealOutcome::NoWork` — the worker was registered but nothing was stealable:
-  `waiting` was empty and no registered cursor could be split or take another
-  sharer. It is deregistered as a side effect (it is leaving), and that is
+  `waiting` held no usable (non-empty) task, and no registered cursor could be
+  split or take another sharer. It is deregistered as a side effect (it is
+  leaving), and that is
   permanent: no later call re-registers that worker. Only a later
   [`TaskQueue::set_threads`] gets work moving again, and it does so by spawning a
   **new** worker through `Executor::execute`.
@@ -224,7 +229,9 @@ size, and an optional executor:
 - `threads` is a target and an upper bound on how many workers **that call
   registers**, not a promise. Growth drains `waiting`, then splits the fattest
   running range, and stops as soon as both run dry; it returns `Some(())` even
-  when fewer workers were registered than requested. Every spawn is registered,
+  when fewer workers were registered than requested. A call that needs to grow
+  **without** an executor returns `None`; the sweep still runs, so the next call
+  with an executor resumes the growth. Every spawn is registered,
   including one a dead runtime drops (it is swept later), so `Executor::execute`
   runs at most until the pool reaches `threads`. `0` is clamped to
   one, and there is no constant upper bound on the target (with

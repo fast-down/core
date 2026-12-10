@@ -85,13 +85,20 @@ pub trait Handle {
     /// cooperative (a signal the worker observes at its next await point); the
     /// queue does not require the worker to have stopped when this returns.
     ///
-    /// **Do not panic.** The queue calls this while holding its lock, with the
-    /// surplus registrations already drained out of the running set; their tasks
-    /// are still on the stack (in a local buffer and inside the `Drain` iterator)
-    /// and are only pushed back onto the waiting queue after the loop. An unwind
-    /// here drops every one of them, so the ranges those workers had not claimed
-    /// are lost for the rest of the session — the same hazard as a panic in
-    /// [`Executor::execute`], for the same reason.
+    /// **Do not panic.** The queue calls this while holding its lock, from two
+    /// places: the shrink branch of
+    /// [`set_threads`](crate::TaskQueue::set_threads), with the surplus
+    /// registrations already drained out of the running set; and
+    /// [`cancel_task`](crate::TaskQueue::cancel_task), where no range is at risk
+    /// (the twins share the caller's cursor, which the caller keeps). In the shrink
+    /// branch the drained tasks are still on the stack (in a local buffer and
+    /// inside the `Drain` iterator) and are only pushed back onto the waiting queue
+    /// after the loop, so an unwind there drops every one of them: the ranges
+    /// those workers had not claimed are lost for the rest of the session. That is
+    /// worse than a panic in [`Executor::execute`], whose growth path hands the
+    /// range it was about to spawn back to `waiting` on unwind and leaves only a
+    /// partially grown pool. Both still escape a queue operation whose callers
+    /// have no reason to expect a panic.
     ///
     /// **Cancellation must not lose progress the worker already claimed but has
     /// not published yet.** A worker advances its cursor with
@@ -124,8 +131,13 @@ pub trait Handle {
     /// surplus handle is dropped right after `abort`). `Drop` is therefore under
     /// the same rules as [`abort`](Self::abort): cheap, non-blocking, never
     /// panicking, and never calling back into the queue. A blocking drop spins the
-    /// pool under `spin`; an unwind from it loses the ranges the queue operation is
-    /// still holding.
+    /// pool under `spin`. An unwind from it loses ranges only where the queue holds
+    /// them in a local buffer: `sweep_dead` (the reclaimed ranges are pushed to
+    /// `waiting` only after the round) and the shrink's drain (the `temp` buffer
+    /// and the `Drain` are dropped). [`steal`](crate::TaskQueue::steal)'s `NoWork`
+    /// retires an exhausted worker, and
+    /// [`cancel_task`](crate::TaskQueue::cancel_task) only drops twins that share
+    /// the caller's cursor, so neither has a range to lose.
     fn abort(&mut self);
 }
 

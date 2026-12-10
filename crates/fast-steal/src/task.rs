@@ -52,12 +52,12 @@ pub struct Task {
 /// [`safe_add_start`](ArmedTask::safe_add_start) lives here: an observer must not
 /// be able to advance a worker's cursor.
 ///
-/// The queue builds one for every worker it starts — on
-/// [`set_threads`](crate::TaskQueue::set_threads) growth and on
-/// [`steal`](crate::TaskQueue::steal) refills — and hands it to
-/// [`Executor::execute`](crate::Executor::execute). Dropping it marks the worker
-/// dead, which is what lets the queue's liveness sweep reclaim the range that
-/// worker had not claimed.
+/// The queue builds one for every worker it starts -- each spawn in
+/// [`set_threads`](crate::TaskQueue::set_threads) growth, which is the only place
+/// [`Executor::execute`](crate::Executor::execute) is called -- and rebuilds the
+/// caller's own value on a [`steal`](crate::TaskQueue::steal) refill, which spawns
+/// nothing. Dropping it marks the worker dead, which is what lets the queue's
+/// liveness sweep reclaim the range that worker had not claimed.
 ///
 /// Deliberately not `Clone`: a second owner could outlive the worker and keep a
 /// dead registration looking alive. Take an observing
@@ -246,8 +246,9 @@ pub enum Claim {
     Span(Range<u64>),
     /// Claimed this slice, which consumed the rest of the range.
     Last(Range<u64>),
-    /// Nothing was claimable: the cursor is already at the end, or `start`
-    /// ran ahead of it.
+    /// Nothing was claimable: the cursor is already at the end, `start` ran ahead
+    /// of it, or the call asked for no forward progress (a zero bias, or a `start`
+    /// far enough behind the cursor that `start + bias` does not pass it).
     Exhausted,
 }
 
@@ -283,6 +284,22 @@ impl Task {
         Self {
             inner: Arc::new(TaskInner { state, alive }),
         }
+    }
+    /// Builds a handle whose packed cursor is inverted (`start > end`), a state
+    /// the constructors refuse to produce.
+    ///
+    /// Only the defensive branches in [`split_two`](Task::split_two) and
+    /// [`take`](Task::take) can observe it: debug builds assert on the impossible
+    /// range, release builds answer `None` without touching the state. The tests
+    /// use this to pin both sides without putting an `unsafe` write in the
+    /// production path.
+    #[cfg(test)]
+    fn new_inverted(start: u64, end: u64) -> Self {
+        debug_assert!(start > end, "the test helper needs an inverted range");
+        Self::with_alive(
+            Arc::new(AtomicU128::new(Self::pack(start..end))),
+            Arc::new(AtomicBool::new(false)),
+        )
     }
     /// Returns `true` while the worker registered against this identity is alive.
     ///
@@ -539,6 +556,11 @@ mod tests {
         let claim = task.safe_add_start(10, 100);
         assert_eq!(claim, Claim::Last(10..12));
         assert_eq!(task.get(), 12..12);
+        // `Last` really consumed the rest: nothing is left to split, take or
+        // claim, so no later operation can hand the same range out again.
+        assert_eq!(task.as_task().split_two(1), None);
+        assert_eq!(task.as_task().take(), None);
+        assert_eq!(task.safe_add_start(12, 1), Claim::Exhausted);
     }
 
     #[test]
@@ -547,6 +569,42 @@ mod tests {
         assert_eq!(task.take(), Some(5..9));
         assert_eq!(task.take(), None);
         assert_eq!(task.remain(), 0);
+    }
+
+    /// The packed range is only written by the constructors and the CAS loops, all
+    /// of which keep `start <= end`, so an inverted state is unreachable through
+    /// the API. The defensive branch still has to answer `None` in release builds
+    /// instead of splitting a range that does not exist; debug builds assert.
+    /// This pins both sides of that `cfg`.
+    #[test]
+    fn split_two_refuses_an_inverted_packed_range() {
+        let task = Task::new_inverted(10, 5);
+        if cfg!(debug_assertions) {
+            let panicked =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task.split_two(1)))
+                    .is_err();
+            assert!(panicked, "debug builds assert on the impossible range");
+        } else {
+            assert_eq!(task.split_two(1), None);
+            let inverted = core::ops::Range { start: 10, end: 5 };
+            assert_eq!(task.get(), inverted, "a refused split changes nothing");
+        }
+    }
+
+    /// Same release/debug split for `take`: a release build must not claim-and-
+    /// invert a range that cannot exist.
+    #[test]
+    fn take_refuses_an_inverted_packed_range() {
+        let task = Task::new_inverted(10, 5);
+        if cfg!(debug_assertions) {
+            let panicked =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task.take())).is_err();
+            assert!(panicked, "debug builds assert on the impossible range");
+        } else {
+            assert_eq!(task.take(), None);
+            let inverted = core::ops::Range { start: 10, end: 5 };
+            assert_eq!(task.get(), inverted, "a refused take changes nothing");
+        }
     }
 
     /// Only the owned value keeps the worker alive: a handle reports the same
@@ -687,18 +745,24 @@ mod tests {
 
     #[test]
     fn split_two_survives_contention() {
-        // Contention exercises `split_two`'s CAS-failure branch.
+        // Contention exercises `split_two`'s CAS-failure branch. A minimum of 2
+        // puts the refusal boundary where it matters: the loop stops with a
+        // 2-or-3-wide remainder, so the final `split_two` is refused *because a
+        // half would fall below the minimum*, not merely because the range is
+        // empty.
         let task = Arc::new(Task::new(0..2_000));
         let mut handles = Vec::new();
         for _ in 0..4 {
             let t = task.clone();
-            handles.push(thread::spawn(move || while t.split_two(1).is_some() {}));
+            handles.push(thread::spawn(move || while t.split_two(2).is_some() {}));
         }
         for h in handles {
             h.join().unwrap();
         }
-        // split_two leaves a single (un-splittable) remaining element.
-        assert_eq!(task.remain(), 1);
+        // Repeated halving of 2000: 1000, 500, 250, 125, 62, 31, 15, 7, 3, and
+        // then `3 / 2 < 2` refuses. The refused piece is exactly 3 wide.
+        assert_eq!(task.remain(), 3);
+        assert_eq!(task.split_two(2), None);
     }
 
     #[test]
