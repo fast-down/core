@@ -171,11 +171,13 @@ pub trait Pusher: Send + 'static {
     /// than retried forever. A sink that keeps persisting a prefix and then
     /// failing does not hit that bound: the written prefix counts as progress
     /// (and a leaf sink reports it through the listener), so it is treated as a
-    /// slow sink rather than a dead one. The reported range is the one handed to
-    /// the sink for that attempt — already shifted past the bytes an earlier
-    /// attempt wrote — so a chunk can produce several `Pushing` / `PushError`
-    /// events, and with a cache decorator the range that actually failed may lie
-    /// elsewhere.
+    /// slow sink rather than a dead one. The same holds for a cache decorator
+    /// that persists a prefix of a *different* cached chunk while evicting: its
+    /// listener report resets the count even though the chunk handed to `push`
+    /// comes back untouched. The reported range is the one handed to the sink
+    /// for that attempt — already shifted past the bytes an earlier attempt
+    /// wrote — so a chunk can produce several `Pushing` / `PushError` events, and
+    /// with a cache decorator the range that actually failed may lie elsewhere.
     ///
     /// Requirement 3 is the sharp edge: an empty remainder is *reported as an
     /// error* first and then counted as written, so that range's `PushProgress`

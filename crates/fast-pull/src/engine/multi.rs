@@ -294,8 +294,10 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
         let clock = clock.clone();
         Box::new(move |p| {
             let _ = tx.send(Event::PushProgress(p));
-            // A slow-but-moving sink must not trip the stall guard.
-            clock.beat();
+            // A slow-but-moving sink must not trip the stall guard, and the
+            // write driver reads the separate push stamp to tell this report
+            // from a pull-side beat.
+            clock.push_beat();
         })
     });
     // The channel asserts `1 <= capacity <= u32::MAX` (and normalises 0 to 1),

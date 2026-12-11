@@ -9,11 +9,19 @@ use std::time::{Duration, Instant};
 /// The hot path is one relaxed `fetch_max`: a monotonic millisecond stamp is
 /// enough for a watchdog that only needs second-scale resolution, and the
 /// maximum keeps an out-of-order beat from moving the clock backwards.
+///
+/// A second counter records listener-reported writes. It exists because the
+/// write driver must tell "this push moved bytes" from "the pull side accepted
+/// another chunk": the pull side beats the same clock, so a plain timestamp
+/// would let a cache decorator that persists a prefix of *another* chunk look
+/// like zero progress and be counted against the sink's give-up bound.
 #[derive(Debug)]
 pub struct ProgressClock {
     start: Instant,
     /// Milliseconds since `start` of the latest beat; grows monotonically.
     pub last_ms: AtomicU64,
+    /// Monotonic count of listener reports (bytes that reached the destination).
+    push_stamp: AtomicU64,
 }
 
 impl ProgressClock {
@@ -23,6 +31,7 @@ impl ProgressClock {
         Self {
             start: Instant::now(),
             last_ms: AtomicU64::new(0),
+            push_stamp: AtomicU64::new(0),
         }
     }
 
@@ -35,6 +44,17 @@ impl ProgressClock {
     pub fn beat(&self) {
         self.last_ms
             .fetch_max(millis(self.start.elapsed()), Ordering::Relaxed);
+    }
+
+    /// Record a write reported by a sink's progress listener.
+    ///
+    /// Beats the clock and increments the separate push counter. The counter is
+    /// what the write driver compares around one `push`/`flush` attempt to
+    /// detect progress a cache decorator made while evicting a different chunk;
+    /// pull-side [`beat`](Self::beat)s deliberately do not touch it.
+    pub fn push_beat(&self) {
+        self.push_stamp.fetch_add(1, Ordering::Relaxed);
+        self.beat();
     }
 
     /// How long has passed since the last [`beat`](Self::beat).
@@ -50,6 +70,14 @@ impl ProgressClock {
     /// without exposing the atomic or its ordering to another module.
     pub fn stamp(&self) -> u64 {
         self.last_ms.load(Ordering::Relaxed)
+    }
+
+    /// The monotonic listener-report stamp, for the write driver's zero-progress
+    /// accounting.
+    ///
+    /// Unlike [`stamp`](Self::stamp), pull-side beats do not move this value.
+    pub fn push_stamp(&self) -> u64 {
+        self.push_stamp.load(Ordering::Relaxed)
     }
 }
 
@@ -84,6 +112,24 @@ mod tests {
             1_000_000,
             "a beat must not move the stamp backwards"
         );
+        assert_eq!(clock.idle(), Duration::ZERO);
+    }
+
+    #[test]
+    fn progress_clock_push_beat_is_separate_from_pull_beats() {
+        // The write driver's zero-progress accounting must not be reset by the
+        // pull side: only a listener report (a byte that reached the sink)
+        // moves `push_stamp`, while any beat moves `last_ms`.
+        let clock = ProgressClock::new();
+        let push_before = clock.push_stamp();
+        clock.beat();
+        assert_eq!(
+            clock.push_stamp(),
+            push_before,
+            "a pull-side beat must not count as a sink write"
+        );
+        clock.push_beat();
+        assert_eq!(clock.push_stamp(), push_before + 1);
         assert_eq!(clock.idle(), Duration::ZERO);
     }
 
