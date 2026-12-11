@@ -3,7 +3,7 @@
 use crate::engine;
 use crate::engine::write::{self, PUSH_POLL, Received};
 use crate::session::clock::ProgressClock;
-use crate::session::panic::PanicGuard;
+use crate::session::panic::{CompletionGuard, PanicGuard};
 use crate::session::watch::{FlushGuard, spawn_stall_watch};
 use crate::{DownloadResult, Event, ProgressEntry, Puller, Pusher, WorkerId};
 use bytes::Bytes;
@@ -251,21 +251,27 @@ impl<T> Drop for ReleasePrefetched<T> {
 /// beats and only
 /// [`stall_timeout`](DownloadOptions::stall_timeout) can end the session; the
 /// backoff merely paces the requests. With [`Duration::ZERO`] there the watchdog
-/// is not even spawned, so the worker re-requests the range forever. This differs
+/// is not even spawned, so the worker re-requests the range forever. A
+/// non-empty prefix is different: it advances the shared cursor, so the next
+/// request starts after those bytes and the range still completes. This differs
 /// from [`download_single`](crate::single::download_single), where `Ok(None)`
-/// ends the download when the attempt reached as far as any earlier one.
+/// may end the download and an early end is counted against
+/// [`max_unproductive_attempts`](crate::single::DownloadOptions::max_unproductive_attempts).
 ///
 /// A panic in a worker or in the blocking push driver cancels the session
 /// instead of letting a truncated download look like a clean one: a dead worker
 /// would otherwise just stop advancing its cursor, and the push driver would
-/// flush and finish. The panicking worker does not hand its unclaimed interval
-/// on itself; `fast-steal`'s liveness sweep (`sweep_dead`, run at the top of
-/// `steal`/`add`/`set_threads`) reclaims it into `waiting`. Because the panic
-/// already cancelled the session, however, no survivor claims it: the reclaim
-/// keeps the queue consistent, not the download running. Normal cancellation
-/// via `abort()` makes every worker leave its range and the push driver return
-/// without flushing, so buffered bytes are discarded and the file is left
-/// incomplete. Either ending is observed by
+/// flush and finish. The same guard covers a worker future that is **dropped
+/// without unwinding** (a runtime shutdown drops spawned tasks): the worker's
+/// completion guard cancels the session when it is dropped before the worker
+/// ran to its normal exit. The panicking worker does not hand its unclaimed
+/// interval on itself; `fast-steal`'s liveness sweep (`sweep_dead`, run at the
+/// top of `steal`/`add`/`set_threads`) reclaims it into `waiting`. Because the
+/// panic already cancelled the session, however, no survivor claims it: the
+/// reclaim keeps the queue consistent, not the download running. Normal
+/// cancellation via `abort()` makes every worker leave its range and the push
+/// driver return without flushing, so buffered bytes are discarded and the file
+/// is left incomplete. Either ending is observed by
 /// draining `event_chain`, because the senders are dropped when the last side
 /// exits.
 ///
@@ -556,11 +562,13 @@ where
         let max_speculative = self.max_speculative;
         let clock = self.clock.clone();
         let worker_token = token.clone();
-        // A panicking worker would otherwise look like one that finished: its
-        // cursor stops moving and it drops its queue sender, after which the push
-        // driver flushes and can end the session as if the missing range had been
-        // downloaded. The guard is dropped during the unwind, before the senders
-        // go away, so the cancel lands while the failure is still observable.
+        // A worker that dies without finishing would otherwise look like one
+        // that finished: its cursor stops moving and it drops its queue sender,
+        // after which the push driver flushes and can end the session as if the
+        // missing range had been downloaded. This covers both an unwind and a
+        // future dropped without one (a shutdown runtime). The guard is dropped
+        // before the senders go away, so the cancel lands while the failure is
+        // still observable.
         let panic_token = self.token.clone();
         // Spawn on the session's runtime handle rather than through the
         // thread-local context: `set_threads` calls this while the caller may be
@@ -585,11 +593,13 @@ where
             });
             // Declared after `mode` on purpose: locals drop in reverse, so the
             // guard cancels before the mode drops its queue senders during an
-            // unwind. A plain `let _ = ...` would bind nothing and drop at once;
-            // this binding lives to the end of the task. On a normal exit it does
-            // nothing, because `Drop` only cancels while panicking.
-            let _panic_guard = PanicGuard(panic_token);
+            // unwind — or when the whole future is dropped without unwinding
+            // (a shutdown runtime). A plain `let _ = ...` would bind nothing and
+            // drop at once; this binding lives to the end of the task. On a
+            // normal exit `complete` makes the drop a no-op.
+            let mut guard = CompletionGuard::new(panic_token);
             mode.drive().await;
+            guard.complete();
         });
         TokioHandle { token }
     }
@@ -3135,5 +3145,139 @@ mod tests {
         })
         .await
         .expect("the driver must release the unconsumed prefetch while it unwinds");
+    }
+
+    /// A puller whose request never completes, so the worker stays alive until
+    /// the runtime is dropped.
+    #[derive(Clone, Copy, Debug)]
+    struct PendingPuller;
+
+    type PendingPullResult = crate::PullResult<
+        futures::stream::Empty<crate::PullResult<Bytes, std::convert::Infallible>>,
+        std::convert::Infallible,
+    >;
+
+    impl crate::Puller for PendingPuller {
+        type Error = std::convert::Infallible;
+        type Prefetched = ();
+
+        fn pull(
+            &mut self,
+            _range: Option<&crate::ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
+        ) -> impl Future<
+            Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
+        > + Send {
+            std::future::pending::<PendingPullResult>()
+        }
+    }
+
+    /// A puller that always returns one byte and then ends, regardless of the
+    /// requested range. The shared cursor should advance on every delivered
+    /// byte, so the range completes instead of being re-requested forever.
+    #[derive(Clone, Copy, Debug)]
+    struct OneByteThenEndPuller;
+
+    impl crate::Puller for OneByteThenEndPuller {
+        type Error = std::convert::Infallible;
+        type Prefetched = ();
+
+        fn pull(
+            &mut self,
+            _range: Option<&crate::ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
+        ) -> impl Future<
+            Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
+        > + Send {
+            std::future::ready(Ok(stream::iter(vec![Ok::<
+                Bytes,
+                (std::convert::Infallible, Option<Duration>),
+            >(Bytes::from_static(
+                b"x",
+            ))])))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_source_that_delivers_one_byte_then_ends_still_completes() {
+        // Regression against the assumption that a prefix-then-end source has
+        // no terminating condition: every delivered byte advances the shared
+        // cursor, so the worker requests the next byte and the range completes.
+        // Only an *empty* body leaves the cursor where it is.
+        let mock_data = build_mock_data(8);
+        let pusher = MemPusher::with_capacity(mock_data.len());
+        let receive = pusher.receive.clone();
+        let result = download_multi(
+            OneByteThenEndPuller,
+            None,
+            pusher,
+            DownloadOptions {
+                concurrent: 1,
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 16,
+                download_chunks: std::iter::once(0..8u64),
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout: Duration::from_secs(60),
+                // Keep the one worker on the range; a steal would only add
+                // requests without changing the cursor argument.
+                min_chunk_size: 8,
+                max_speculative: 1,
+                max_unproductive_pushes: 3,
+            },
+        );
+        timeout(Duration::from_secs(10), async {
+            while result.event_chain().recv().await.is_ok() {}
+        })
+        .await
+        .expect("a one-byte-then-end source must complete the range");
+        assert!(!result.is_aborted());
+        assert_eq!(&**receive.lock(), b"xxxxxxxx");
+    }
+
+    #[test]
+    fn a_dropped_worker_future_cancels_the_session() {
+        // A runtime shutdown drops spawned tasks without unwinding. The worker's
+        // completion guard must cancel the session, or the push driver would see
+        // a clean disconnect and report a truncated download as complete.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("a test runtime");
+            let result = rt.block_on(async {
+                download_multi(
+                    PendingPuller,
+                    None,
+                    MemPusher::with_capacity(0),
+                    DownloadOptions {
+                        concurrent: 1,
+                        retry_gap: Duration::from_secs(1),
+                        push_queue_cap: 16,
+                        download_chunks: std::iter::once(0..10u64),
+                        pull_timeout: Duration::from_secs(60),
+                        stall_timeout: Duration::from_secs(60),
+                        min_chunk_size: 1,
+                        max_speculative: 1,
+                        max_unproductive_pushes: 3,
+                    },
+                )
+            });
+            // Let the worker enter its pending pull before shutting the runtime
+            // down; an unpolled future is dropped by the shutdown too.
+            std::thread::sleep(Duration::from_millis(50));
+            drop(rt);
+            // `drop(rt)` waits for the blocking push driver, which observes the
+            // cancel and returns.
+            let aborted = result.is_aborted();
+            let _ = done_tx.send(aborted);
+        });
+        let aborted = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("dropping the runtime must not hang the session");
+        assert!(
+            aborted,
+            "a worker dropped without finishing must cancel the session"
+        );
     }
 }

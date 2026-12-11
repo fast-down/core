@@ -1,4 +1,4 @@
-//! Cancels a session whose owning task unwinds.
+//! Cancels a session whose owning task unwinds or is dropped before finishing.
 
 use tokio_util::sync::CancellationToken;
 
@@ -24,6 +24,47 @@ impl Drop for PanicGuard {
     fn drop(&mut self) {
         if std::thread::panicking() {
             self.0.cancel();
+        }
+    }
+}
+
+/// Cancels the session when a worker future is dropped before it finished.
+///
+/// [`PanicGuard`] only covers an unwind. A future can also be **dropped without
+/// unwinding** — a runtime shutdown drops every spawned task — and the worker's
+/// queue sender then goes away exactly as if the worker had finished, so the
+/// push driver flushes and the session can end as a clean, truncated download.
+/// This guard is told when the worker reached its normal exit
+/// ([`complete`](Self::complete)); any other drop cancels the token.
+///
+/// Declare it **after** the worker state so it drops first: the cancellation
+/// must land before the state's senders go away, or the driver can observe the
+/// disconnect while the token is still live.
+pub struct CompletionGuard {
+    token: CancellationToken,
+    completed: bool,
+}
+
+impl CompletionGuard {
+    /// Start guarding a worker that owns a clone of `token`.
+    #[must_use]
+    pub const fn new(token: CancellationToken) -> Self {
+        Self {
+            token,
+            completed: false,
+        }
+    }
+
+    /// Mark the worker as finished normally; the drop is then a no-op.
+    pub const fn complete(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for CompletionGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.token.cancel();
         }
     }
 }
