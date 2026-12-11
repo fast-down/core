@@ -212,11 +212,13 @@ where
     /// `min_chunk_size` is the session's live steal-granularity cell, or `None`
     /// for a single-threaded session (see [`set_min_chunk_size`](Self::set_min_chunk_size)).
     ///
-    /// Not part of the stable surface: kept reachable only so the allocation
-    /// tests can build a session without going through an entry point that
-    /// spawns tasks.
+    /// The session gets no shared [`FlushGuard`]; the engines use
+    /// [`with_guard`](Self::with_guard) so the watchdog and the write driver
+    /// share theirs. This method is public only for the crate's own tests: it is
+    /// not part of the stable surface and may change or disappear in any
+    /// release.
     #[doc(hidden)]
-    pub fn new(
+    pub fn new_for_tests(
         event_chain: MAsyncRx<mpmc::List<Event<RE, WE>>>,
         task_queue: Option<(E, TaskQueue<E::Handle>)>,
         abort_token: CancellationToken,
@@ -261,6 +263,10 @@ where
     /// still arrive. Draining the receiver is therefore how completion is
     /// awaited. Dropping the last handle cancels the session and drops the
     /// receiver with it.
+    ///
+    /// The receiver is **single-consumer**, and every clone of the handle shares
+    /// it: concurrent `recv` calls on clones split the events between them, each
+    /// event going to exactly one caller.
     #[must_use]
     pub fn event_chain(&self) -> &MAsyncRx<mpmc::List<Event<RE, WE>>> {
         &self.inner.event_chain
@@ -522,6 +528,144 @@ mod tests {
         let _clone = result.clone();
         result.set_threads(4);
         while result.event_chain().recv().await.is_ok() {}
+        assert_eq!(&**receive.lock(), mock_data);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clone_keeps_the_session_alive_after_the_original_drops() {
+        // The session is cancelled only when the **last** handle goes. Dropping
+        // the original while a clone is alive must not abort the download.
+        let mock_data = build_mock_data(1024);
+        let puller = SlowPuller {
+            data: Arc::from(mock_data.as_slice()),
+            delay: Duration::from_millis(20),
+        };
+        let pusher = MemPusher::with_capacity(mock_data.len());
+        let receive = pusher.receive.clone();
+        let result = download_multi(
+            puller,
+            None,
+            pusher,
+            DownloadOptions {
+                concurrent: 1,
+                retry_gap: Duration::from_secs(1),
+                push_queue_cap: 1024,
+                download_chunks: std::iter::once(0..mock_data.len() as u64),
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout: Duration::from_secs(60),
+                min_chunk_size: 1,
+                max_speculative: 1,
+                max_unproductive_pushes: 3,
+            },
+        );
+        let clone = result.clone();
+        drop(result);
+        timeout(Duration::from_secs(10), async {
+            while clone.event_chain().recv().await.is_ok() {}
+        })
+        .await
+        .expect("the clone must keep the session alive");
+        assert!(!clone.is_aborted(), "the download must complete normally");
+        assert_eq!(&**receive.lock(), mock_data);
+    }
+
+    /// A sink that records its own drop, so a test can observe the write driver
+    /// exiting.
+    struct DropFlagSink(Arc<std::sync::atomic::AtomicBool>);
+
+    impl crate::Pusher for DropFlagSink {
+        type Error = std::io::Error;
+
+        fn push(&mut self, _: &crate::ProgressEntry, _: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    impl Drop for DropFlagSink {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_the_last_handle_cancels_the_session() {
+        // Dropping the last handle is the implicit `abort()`: the worker stops,
+        // the write driver returns and the sink is dropped. A puller that would
+        // otherwise run for a minute proves the end came from the drop.
+        let mock_data = build_mock_data(1024);
+        let puller = SlowPuller {
+            data: Arc::from(mock_data.as_slice()),
+            delay: Duration::from_secs(60),
+        };
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let result = download_multi(
+            puller,
+            None,
+            DropFlagSink(dropped.clone()),
+            DownloadOptions {
+                concurrent: 1,
+                retry_gap: Duration::from_secs(1),
+                push_queue_cap: 16,
+                download_chunks: std::iter::once(0..mock_data.len() as u64),
+                pull_timeout: Duration::from_secs(60),
+                stall_timeout: Duration::from_secs(60),
+                min_chunk_size: 1,
+                max_speculative: 1,
+                max_unproductive_pushes: 3,
+            },
+        );
+        // Let the worker enter its pull before the handle goes away.
+        sleep(Duration::from_millis(50)).await;
+        drop(result);
+        timeout(Duration::from_secs(5), async {
+            while !dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("dropping the last handle must cancel the session");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn set_threads_zero_keeps_one_worker_alive() {
+        // The scheduler clamps a shrink to one worker, so `set_threads(0)` must
+        // not end the session; the remaining worker finishes the download.
+        let mock_data = build_mock_data(8 * 1024);
+        let download_chunks = eight_chunks(mock_data.len() as u64);
+        let puller = ChunkedPuller {
+            data: Arc::from(mock_data.as_slice()),
+            piece: 512,
+            delay: Duration::from_millis(1),
+        };
+        let pusher = MemPusher::with_capacity(mock_data.len());
+        let receive = pusher.receive.clone();
+        let result = download_multi(
+            puller,
+            None,
+            pusher,
+            DownloadOptions {
+                concurrent: 4,
+                retry_gap: Duration::from_millis(1),
+                push_queue_cap: 1024,
+                download_chunks: download_chunks.iter().cloned(),
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout: Duration::from_secs(60),
+                min_chunk_size: 1,
+                max_speculative: 1,
+                max_unproductive_pushes: 3,
+            },
+        );
+        result.set_threads(0);
+        timeout(Duration::from_secs(10), async {
+            while result.event_chain().recv().await.is_ok() {}
+        })
+        .await
+        .expect("set_threads(0) must keep a worker running");
+        assert!(!result.is_aborted());
         assert_eq!(&**receive.lock(), mock_data);
     }
 

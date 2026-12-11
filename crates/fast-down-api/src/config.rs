@@ -183,12 +183,13 @@ pub struct Config {
     ///   delays cannot be cancelled, so an unclamped `503 + Retry-After: 3600`
     ///   would park the build — and, in a [`crate::Queue`], the slot — for an
     ///   hour.
-    /// - **Download** (the `fast-pull` engines): the header is used verbatim,
-    ///   with no ceiling of its own. A wait longer than
-    ///   [`Config::stall_timeout`] is simply a period with no accepted chunk, so
-    ///   such a run ends as [`Event::Stalled`](crate::Event::Stalled) rather
-    ///   than sleeping indefinitely; set `stall_timeout` (or `Duration::ZERO`
-    ///   to disable that guard) with this in mind.
+    /// - **Download** (the `fast-pull` engines): the header is clamped to the
+    ///   same one-minute ceiling by the HTTP layer, and the engine sleeps the
+    ///   clamped gap. A wait longer than [`Config::stall_timeout`] is simply a
+    ///   period with no accepted chunk, so such a run ends as
+    ///   [`Event::Stalled`](crate::Event::Stalled) rather than sleeping
+    ///   indefinitely; set `stall_timeout` (or `Duration::ZERO` to disable that
+    ///   guard) with this in mind.
     #[config(default = Duration::from_millis(500))]
     #[config(partial_attr(serde(with = "humantime_serde::option")))]
     #[config(partial_attr(serde(default)))]
@@ -266,9 +267,10 @@ pub struct Config {
     ///
     /// Only the single-stream path uses this counter for pull restarts. A ranged
     /// (`fast_download`) download has its own sink-side bound,
-    /// [`Config::max_unproductive_pushes`]; its workers still have no per-range
-    /// attempt limit, so an unproductive *source* there is stopped by
-    /// [`Config::stall_timeout`] alone.
+    /// [`Config::max_unproductive_pushes`]; its workers have no per-range
+    /// attempt limit, so a source that delivers nothing is stopped by
+    /// [`Config::stall_timeout`], while a delivered prefix advances the range's
+    /// cursor and the range still completes.
     ///
     /// `0` disables the bound, leaving [`Config::stall_timeout`] as the only
     /// limit.
@@ -298,8 +300,11 @@ pub struct Config {
     ///
     /// `0` disables the bound, leaving [`Config::stall_timeout`] (or a caller's
     /// cancellation) as the only limit for a sink that never accepts anything.
-    /// The default of three matches the value both paths hard-coded before the
-    /// option existed, so the behaviour is unchanged.
+    /// The default of three is a new bound: before this option existed neither
+    /// engine bounded rejected pushes, so a sink that rejected everything was
+    /// retried until `stall_timeout` or a caller's abort. A caller that tuned
+    /// [`Config::max_unproductive_attempts`] for the sink side now follows this
+    /// key instead: that option bounds only the sequential source restarts.
     #[config(default = 3)]
     pub max_unproductive_pushes: u32,
 
@@ -869,5 +874,25 @@ mod tests {
         let partial: PartialConfig = toml::from_str("max_unproductive_pushes = 0\n").unwrap();
         assert_eq!(partial.max_unproductive_pushes, Some(0));
         assert_eq!(partial.build().max_unproductive_pushes, 0);
+    }
+
+    #[test]
+    fn simplify_from_drops_the_default_push_bound_but_keeps_zero() {
+        // The `.fd` stores only differences from the defaults. The default of
+        // three must be stripped, while an explicit `0` (unbounded) is a
+        // meaningful difference and must survive.
+        let mut partial = PartialConfig {
+            max_unproductive_pushes: Some(3),
+            ..Default::default()
+        };
+        partial.simplify_from(&PartialConfig::default());
+        assert_eq!(partial.max_unproductive_pushes, None);
+
+        let mut partial = PartialConfig {
+            max_unproductive_pushes: Some(0),
+            ..Default::default()
+        };
+        partial.simplify_from(&PartialConfig::default());
+        assert_eq!(partial.max_unproductive_pushes, Some(0));
     }
 }

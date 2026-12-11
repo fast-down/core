@@ -1,18 +1,28 @@
 //! Pusher decorators that buffer out-of-order chunks before writing.
 //!
-//! Each decorator in this module wraps an inner [`Pusher`](crate::Pusher) and
-//! absorbs out-of-order writes using a `BTreeMap` keyed by `range.start`,
-//! flushing runs to the inner sink once a watermark is reached. Variants differ
-//! in how runs are emitted: [`CacheDirectPusher`](crate::CacheDirectPusher) flushes
-//! each chunk as-is, [`CacheMergePusher`](crate::CacheMergePusher) coalesces each
-//! run into one contiguous buffer, and [`CacheSeqPusher`](crate::CacheSeqPusher)
-//! reorders runs into sequential order. [`BufWriterPusher`](crate::BufWriterPusher)
-//! instead mimics `std::io::BufWriter` with a fixed-size contiguous buffer.
+//! [`CacheDirectPusher`](crate::CacheDirectPusher),
+//! [`CacheMergePusher`](crate::CacheMergePusher) and
+//! [`CacheSeqPusher`](crate::CacheSeqPusher) absorb out-of-order writes in a
+//! `BTreeMap` keyed by `range.start`, flushing runs to the inner sink once a
+//! watermark is reached. They differ in how runs are emitted:
+//! [`CacheDirectPusher`](crate::CacheDirectPusher) flushes each chunk as-is,
+//! [`CacheMergePusher`](crate::CacheMergePusher) coalesces each run into one
+//! contiguous buffer, and [`CacheSeqPusher`](crate::CacheSeqPusher) writes in
+//! ascending offset order across gaps and finishes the contiguous run it is on.
+//! Only `CacheSeqPusher` is used by the built-in file pipeline
+//! ([`CacheFilePusher`](crate::CacheFilePusher)).
+//! [`BufWriterPusher`](crate::BufWriterPusher) instead mimics
+//! `std::io::BufWriter` with a fixed-size contiguous `BytesMut`: it coalesces
+//! only writes that continue the buffered run and flushes on a gap or overflow.
 //!
-//! Eviction is run-based: whole contiguous runs are written, never split to hit
-//! the low watermark exactly, so the buffered size can end up below it — a
-//! sequential download, whose buffer is a single run, is emptied once it reaches
-//! the high watermark.
+//! Eviction is run-based for `CacheDirectPusher` and `CacheMergePusher`: whole
+//! contiguous runs are written, never split to hit the low watermark exactly, so
+//! the buffered size can end up below it. `CacheSeqPusher` is offset-based
+//! instead: each pass starts at the lowest buffered offset, writes chunks in
+//! ascending order (crossing gaps while the buffered size is still above the low
+//! watermark), and a run can be split at a pass boundary. In every case a
+//! sequential download is one contiguous run, so reaching the high watermark
+//! empties the cache.
 //!
 //! A chunk that overlaps cached entries at other offsets (a re-pushed range)
 //! replaces the overlapped bytes: the entries are clipped or dropped before the

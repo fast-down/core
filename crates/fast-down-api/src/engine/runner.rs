@@ -1233,8 +1233,12 @@ mod tests {
         let fd_path = dir.join("out.bin.fd");
 
         let (event_tx, event_rx) = crossfire::mpmc::unbounded_async();
-        let res: Session =
-            fast_down::DownloadResult::new(event_rx, None, CancellationToken::new(), None);
+        let res: Session = fast_down::DownloadResult::new_for_tests(
+            event_rx,
+            None,
+            CancellationToken::new(),
+            None,
+        );
         // Queue the flood before the loop starts: the stream is non-empty (and
         // therefore always ready) for the whole run.
         for _ in 0..10_000 {

@@ -32,11 +32,12 @@ pub struct DownloadOptions {
     ///
     /// [`Duration::ZERO`] disables the backoff: a failed pull or push is retried
     /// immediately, as fast as the loop can spin. Combined with a zero
-    /// [`stall_timeout`](Self::stall_timeout), which turns the watchdog off, a
+    /// [`stall_timeout`](Self::stall_timeout), which turns the watchdog off, and
+    /// a zero [`max_unproductive_attempts`](Self::max_unproductive_attempts), a
     /// puller that fails permanently leaves the session with no terminating
     /// condition, and the unbounded event channel grows at memory speed for as
-    /// long as the caller does not drain it. A sink that rejects chunk after
-    /// chunk without accepting a byte is bounded by
+    /// long as the caller does not drain it. A sink that rejects push after
+    /// push without accepting a byte is bounded by
     /// [`max_unproductive_pushes`](Self::max_unproductive_pushes) instead;
     /// setting that to `0` too leaves a permanently failing sink unbounded as
     /// well. The final flush retries are floored at a millisecond, so a zero gap
@@ -164,10 +165,13 @@ pub struct DownloadOptions {
 /// new attempt did not overwrite. Reporting success would rename a corrupt file,
 /// so such an attempt is counted as unproductive (like a failed one) and the
 /// download restarts from byte 0 instead, after
-/// [`retry_gap`](DownloadOptions::retry_gap) like every other restart.
+/// [`retry_gap`](DownloadOptions::retry_gap) like every other restart. The
+/// puller is rebuilt for that restart, exactly as for an error: the ended stream
+/// is treated as a failed attempt, so the next one gets a fresh client.
 ///
 /// This differs from [`download_multi`](crate::multi::download_multi), where an
-/// ended stream only ends the pull attempt and the same range is requested again.
+/// ended stream only ends the pull attempt and the same range is requested again
+/// on the kept puller.
 ///
 /// An irrecoverable pull error abandons the attempt and restarts it from byte 0
 /// (there is no cursor to resume from on a server without Range support). Once
@@ -1425,6 +1429,121 @@ mod tests {
         assert_eq!(&**receive.lock(), mock_data);
     }
 
+    /// Records whether each `pull` call received the prefetched value, and
+    /// fails the first request so the session has to retry.
+    #[derive(Clone)]
+    struct PrefetchRecordingPuller {
+        data: Arc<[u8]>,
+        seen: Arc<Mutex<Vec<bool>>>,
+        fail_first: Arc<AtomicBool>,
+    }
+
+    impl Puller for PrefetchRecordingPuller {
+        type Error = FatalErr;
+        type Prefetched = &'static str;
+
+        fn pull(
+            &mut self,
+            _range: Option<&ProgressEntry>,
+            prefetched: Option<Self::Prefetched>,
+        ) -> impl Future<
+            Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
+        > + Send {
+            self.seen.lock().push(prefetched.is_some());
+            let first = self.fail_first.swap(false, Ordering::SeqCst);
+            let data = self.data.clone();
+            let items: Vec<crate::PullResult<Bytes, FatalErr>> = if first {
+                Vec::new()
+            } else {
+                vec![Ok(Bytes::copy_from_slice(&data))]
+            };
+            std::future::ready(if first {
+                Err((FatalErr, Some(Duration::ZERO)))
+            } else {
+                Ok(stream::iter(items))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_prefetched_response_is_consumed_by_the_first_attempt_only() {
+        // The first attempt starts at byte 0 and consumes the prefetched
+        // response; the retry after a failed request must get `None` instead of
+        // reusing a response that was already handed out.
+        let mock_data = build_mock_data(1024);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let puller = PrefetchRecordingPuller {
+            data: Arc::from(mock_data.as_slice()),
+            seen: seen.clone(),
+            fail_first: Arc::new(AtomicBool::new(true)),
+        };
+        let pusher = MemPusher::with_capacity(mock_data.len());
+        let receive = pusher.receive.clone();
+        let result = download_single(
+            puller,
+            Some("prefetched"),
+            pusher,
+            DownloadOptions {
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 1024,
+                stall_timeout: Duration::from_secs(60),
+                max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
+            },
+        );
+        while result.event_chain().recv().await.is_ok() {}
+        assert_eq!(
+            *seen.lock(),
+            vec![true, false],
+            "only the first attempt may receive the prefetched response"
+        );
+        assert!(!result.is_aborted());
+        assert_eq!(&**receive.lock(), mock_data);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn abort_wakes_a_driver_parked_in_the_retry_gap() {
+        // The write driver waits out a failed push with `park_timeout`. A huge
+        // gap must not delay `abort()`: the supervisor unparks the driver, which
+        // then observes the token. Without the unpark this test would sit in the
+        // 60 s gap and time out.
+        let mock_data = build_mock_data(1024);
+        let puller = MockPuller::new(&mock_data);
+        let sink = FlakySink::new();
+        sink.fail_push.store(true, Ordering::SeqCst);
+        let result = download_single(
+            puller,
+            None,
+            sink,
+            DownloadOptions {
+                retry_gap: Duration::from_secs(60),
+                push_queue_cap: 1,
+                stall_timeout: Duration::from_secs(60),
+                max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
+            },
+        );
+        let started = Instant::now();
+        let mut aborted = false;
+        timeout(Duration::from_secs(5), async {
+            while let Ok(event) = result.event_chain().recv().await {
+                if matches!(event, Event::PushError(..)) && !aborted {
+                    aborted = true;
+                    result.abort();
+                }
+            }
+        })
+        .await
+        .expect("abort must wake a driver parked in the retry gap");
+        assert!(aborted, "the sink's first push must have failed");
+        assert!(result.is_aborted());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the parked driver must wake on abort, took {:?}",
+            started.elapsed()
+        );
+    }
+
     #[tokio::test]
     async fn test_single_repeated_truncated_attempts_abort_the_session() {
         // Every attempt delivers the same 1 KiB prefix and then fails
@@ -1768,8 +1887,11 @@ mod tests {
 
     #[tokio::test]
     async fn abort_does_not_wait_out_a_server_retry_gap() {
-        // The gap comes from the server (`Retry-After`), so a cancelled session
-        // must not sit it out: the sleep has to race the pull token.
+        // The gap comes from the server (`Retry-After`). The sequential pull
+        // loop's own `sleep` does not poll the token, so the end here comes from
+        // the supervisor force-aborting the pull task (`pull_handle.abort()`),
+        // not from a cancellation point inside the sleep. Do not remove that
+        // abort on the assumption that the token already covers this path.
         let result = download_single(
             SlowRetryPuller,
             None,

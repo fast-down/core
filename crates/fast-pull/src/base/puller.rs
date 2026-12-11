@@ -105,9 +105,11 @@ pub trait PullerError: std::error::Error + Send + Sync + Unpin + 'static {
     /// as it does for a recoverable error. The difference is only that the
     /// broken stream is discarded instead of being polled again.
     ///
-    /// There is no attempt limit on that path: a puller that fails forever keeps
-    /// being retried until the session is cancelled or the stall watchdog
-    /// ([`stall_timeout`](crate::multi::DownloadOptions::stall_timeout)) ends it.
+    /// There is no attempt limit on that path in the concurrent engine: a puller
+    /// that fails forever keeps being retried until the session is cancelled.
+    /// A source that delivers nothing is also stopped by the stall watchdog
+    /// ([`stall_timeout`](crate::multi::DownloadOptions::stall_timeout)); a
+    /// delivered prefix advances the range's cursor, so it still completes.
     /// [`download_single`](crate::single::download_single) additionally bounds
     /// consecutive restarts that do not beat the furthest byte reached
     /// ([`max_unproductive_attempts`](crate::single::DownloadOptions::max_unproductive_attempts)).

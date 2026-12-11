@@ -683,6 +683,39 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_zero_concurrent_option_keeps_one_worker() {
+        // `concurrent` is clamped to at least one worker; `0` must not mean
+        // "spawn nothing" and leave the session waiting forever.
+        let mock_data = build_mock_data(1024);
+        let puller = MockPuller::new(&mock_data);
+        let pusher = MemPusher::with_capacity(mock_data.len());
+        let receive = pusher.receive.clone();
+        let result = download_multi(
+            puller,
+            None,
+            pusher,
+            DownloadOptions {
+                concurrent: 0,
+                retry_gap: Duration::from_secs(1),
+                push_queue_cap: 1024,
+                download_chunks: std::iter::once(0..mock_data.len() as u64),
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout: Duration::from_secs(60),
+                min_chunk_size: 1,
+                max_speculative: 3,
+                max_unproductive_pushes: 3,
+            },
+        );
+        timeout(Duration::from_secs(10), async {
+            while result.event_chain().recv().await.is_ok() {}
+        })
+        .await
+        .expect("concurrent = 0 must still run a worker");
+        assert!(!result.is_aborted());
+        assert_eq!(&**receive.lock(), mock_data);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_concurrent_download_abort_discards() {
         let mock_data = build_mock_data(3 * 1024);
         let puller = MockPuller::new(&mock_data);

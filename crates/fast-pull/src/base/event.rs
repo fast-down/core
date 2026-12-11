@@ -25,7 +25,11 @@ pub enum Event<RE, WE> {
     /// ended early reports it again. It does not carry the range, so it cannot
     /// tell which span was requested.
     Pulling(WorkerId),
-    /// A worker failed to fetch its range.
+    /// A worker's pull attempt failed.
+    ///
+    /// Covers both a request error and a stream error after part of the range
+    /// was already delivered: the attempt ends, and a later one may restart
+    /// from byte 0 (sequential) or re-request the range (concurrent).
     PullError(WorkerId, RE),
     /// A worker's fetch exceeded its time budget and was aborted.
     PullTimeout(WorkerId),

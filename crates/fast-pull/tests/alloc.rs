@@ -9,7 +9,7 @@
 //!
 //! The allocation counter is process-global, so this file must contain exactly
 //! one test (it does) and nothing else may allocate on other threads while it
-//! runs. `DownloadResult::new` spawns no tasks, so its body is fully
+//! runs. `DownloadResult::new_for_tests` spawns no tasks, so its body is fully
 //! synchronous and the measurement is deterministic.
 
 use crossfire::mpmc;
@@ -52,7 +52,7 @@ fn handle_construction_allocates_once_and_clone_allocates_none() {
     let token = tokio_util::sync::CancellationToken::new();
 
     let before = ALLOCATIONS.load(Ordering::Relaxed);
-    let handle: Handle = DownloadResult::new(rx, None, token, None);
+    let handle: Handle = DownloadResult::new_for_tests(rx, None, token, None);
     let after = ALLOCATIONS.load(Ordering::Relaxed);
     assert_eq!(
         after - before,

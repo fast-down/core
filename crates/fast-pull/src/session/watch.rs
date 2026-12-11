@@ -187,8 +187,12 @@ pub fn spawn_stall_watch<RE, WE>(
     // and make every consumer's final drain wait forever on a finished session.
     let tx = tx.downgrade();
     // Check several times per window so the session ends close to `timeout`
-    // without spinning on very short test timeouts.
-    let tick = (timeout / 4).clamp(Duration::from_millis(10), Duration::from_secs(1));
+    // without spinning: at most a quarter of the window, between 1 ms and 1 s,
+    // and never longer than the window itself. The old 10 ms floor made a
+    // 1 ms window fire at ~10 ms and a 30 ms one at 30–40 ms.
+    let tick = (timeout / 4)
+        .clamp(Duration::from_millis(1), Duration::from_secs(1))
+        .min(timeout);
     tokio::spawn(async move {
         loop {
             tokio::select! {

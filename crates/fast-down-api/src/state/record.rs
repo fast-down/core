@@ -13,6 +13,14 @@ use url::Url;
 /// `.fd` path with its extension swapped to `.part`. Keeping the pairing
 /// implicit lets the two files be renamed or moved together, and removes a
 /// hand-editable path from the file.
+///
+/// # Version compatibility
+///
+/// The file is TOML and its optional fields are `#[serde(default)]`, so a `.fd`
+/// written by an older version loads with the current defaults. The reverse is
+/// not guaranteed: an older version ignores fields it does not know (for
+/// example `max_unproductive_pushes`) and runs with its own behaviour. There is
+/// no schema-version field.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Record {
     /// The durable initial URL (never a transient redirect target).

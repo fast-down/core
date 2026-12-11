@@ -39,9 +39,20 @@ impl TaskError {
     }
 
     /// Attempt to recover the concrete error this wraps.
+    ///
+    /// Nested `Box<dyn AnyError>` layers (a [`BoxPusher`](fast_down::BoxPusher)
+    /// wrapped in another `BoxPusher`, say) are unwrapped until the concrete
+    /// error is reached, so a cause behind more than one box is still found.
     #[must_use]
     pub fn downcast_ref<T: Error + 'static>(&self) -> Option<&T> {
-        self.0.downcast_ref()
+        let mut error: &(dyn Error + 'static) = &*self.0;
+        loop {
+            if let Some(found) = error.downcast_ref::<T>() {
+                return Some(found);
+            }
+            let boxed = error.downcast_ref::<Box<dyn fast_down::AnyError>>()?;
+            error = &**boxed;
+        }
     }
 }
 
@@ -49,6 +60,7 @@ impl TaskError {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use fast_down::Pusher;
     use std::fmt;
 
     #[derive(Debug)]
@@ -86,5 +98,31 @@ mod tests {
         let err = TaskError::from_boxed(boxed);
         assert!(err.downcast_ref::<std::io::Error>().is_some());
         assert!(err.downcast_ref::<Boom>().is_none());
+    }
+
+    /// `BoxPusher::new(BoxPusher)` boxes the error a second time. The concrete
+    /// cause must still be reachable through the nested boxes, or a caller
+    /// forwarding an `io::Error` through the API could not tell a full disk from
+    /// a permission failure.
+    #[test]
+    fn a_nested_boxed_worker_error_keeps_its_concrete_type() {
+        let inner: Box<dyn fast_down::AnyError> =
+            fast_down::BoxPusher::upcast(std::io::Error::other("disk full"));
+        let outer: Box<dyn fast_down::AnyError> = Box::new(inner);
+        let err = TaskError::from_boxed(outer);
+        assert!(err.downcast_ref::<std::io::Error>().is_some());
+        assert!(err.downcast_ref::<Boom>().is_none());
+    }
+
+    /// `BoxPusher::from_boxed` is the single-layer composition path: it must
+    /// forward pushes and keep the concrete cause reachable.
+    #[test]
+    fn box_pusher_from_boxed_avoids_the_second_box() {
+        let inner = fast_down::BoxPusher::new(fast_down::MemPusher::new());
+        let mut outer = fast_down::BoxPusher::from_boxed(Box::new(inner));
+        outer
+            .push(&(0..2), bytes::Bytes::from_static(b"hi"))
+            .unwrap();
+        outer.flush().unwrap();
     }
 }

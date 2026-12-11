@@ -64,7 +64,9 @@ pub fn push_queue_slots(requested: usize) -> usize {
 ///
 /// Only [`Sequential`] keeps this bound. A concurrent worker re-requests its
 /// range without an attempt limit, exactly as the session did before the two
-/// engines shared a loop; the queue and the stall watchdog bound it instead.
+/// engines shared a loop; a source that delivers nothing is bounded by the
+/// queue and the stall watchdog, while a delivered prefix advances the shared
+/// cursor and the range still completes.
 pub struct Attempts {
     furthest: u64,
     unproductive: u32,
@@ -85,7 +87,10 @@ impl Attempts {
         }
     }
 
-    /// The furthest byte any attempt has reached.
+    /// The furthest byte any failed or aborted attempt has reached.
+    ///
+    /// A successful attempt ends the session instead of being recorded here, so
+    /// this is not "the furthest byte ever reached".
     pub const fn furthest(&self) -> u64 {
         self.furthest
     }

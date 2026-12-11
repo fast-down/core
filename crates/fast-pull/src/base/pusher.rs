@@ -330,11 +330,29 @@ impl<P: Pusher> Pusher for PusherAdapter<P> {
 
 impl BoxPusher {
     /// Box a concrete [`Pusher`], erasing its error type.
+    ///
+    /// If `pusher` already has `Error = Box<dyn AnyError>` (for example another
+    /// [`BoxPusher`]), this adds a second box around the error; use
+    /// [`from_boxed`](Self::from_boxed) instead when composing such pushers.
     pub fn new<P: Pusher>(pusher: P) -> Self {
         Self {
             pusher: Box::new(PusherAdapter { inner: pusher }),
         }
     }
+
+    /// Box a pusher whose error type is already erased, without adding a second
+    /// `Box<dyn AnyError>` layer.
+    ///
+    /// Use this instead of [`new`](Self::new) when `pusher` is itself a
+    /// [`BoxPusher`] (or any pusher with `Error = Box<dyn AnyError>`). The
+    /// single-layer form keeps the concrete error reachable through
+    /// `TaskError::downcast_ref`; `new` still works because the API unwraps
+    /// nested boxes, but it costs an extra allocation and an extra level to walk.
+    #[must_use]
+    pub fn from_boxed(pusher: Box<dyn Pusher<Error = Box<dyn AnyError>>>) -> Self {
+        Self { pusher }
+    }
+
     /// Box an error into the type-erased `AnyError` form used by [`BoxPusher`].
     pub fn upcast<E: AnyError>(e: E) -> Box<dyn AnyError> {
         Box::new(e)

@@ -23,8 +23,32 @@ made before it was introduced.
 - **`fast-down-api`**: a `getifaddrs` feature that passes through to `fast-down`,
   for a caller that enumerates local interfaces itself. Nothing in the crate
   calls it, so it stays off by default.
+- **`fast-pull`**: `PushError`, a `Pusher` error supertrait that separates a
+  permanent failure from a possibly transient one. A sink can now end a session
+  on a deterministic error (a dead handle, an unaddressable range) instead of
+  leaving the driver to retry it forever. This is a breaking change for a
+  custom `Pusher::Error`: it must implement `PushError` (the default answers
+  "transient").
+- **`fast-pull`**: `max_unproductive_pushes` on both
+  `single::DownloadOptions` and `multi::DownloadOptions`, and the matching
+  `fast-down-api` `Config::max_unproductive_pushes`. It bounds consecutive
+  pushes that persist nothing, and also a final flush that keeps failing. `0`
+  keeps the old unbounded behaviour. Both `DownloadOptions` structs are not
+  `#[non_exhaustive]`, so a literal construction must name the new field.
+- **`fast-pull`**: `BufWriterPusher::try_new`, which reports an unallocatable
+  buffer as an error, and `BoxPusher::from_boxed`, which composes an
+  already-type-erased pusher without adding a second error box.
 
 ### Changed
+
+- **`fast-pull`**: `Pusher::Error` is now `PushError` (see Added). The cache
+  decorators keep their `debug_assert_eq!` length check; the engine itself now
+  also rejects an over-long or non-suffix remainder instead of forwarding it as
+  the next payload.
+- **`fast-pull`**: `CacheFilePusher::new` rejects a write buffer that cannot be
+  allocated with `InvalidInput` instead of aborting the process.
+- **`fast-down-api`**: `Config` gained `max_unproductive_pushes`. The field is
+  `#[serde(default)]`, so a `Config` serialized before it existed still loads.
 
 - **`fast-pull`**: `PullerError::is_irrecoverable` defaults to `true`. An
   implementor that leaves the default now abandons the stream after any error,
@@ -126,6 +150,36 @@ made before it was introduced.
   after the prefetch.
 - **`fast-down-api`**: `PlanError::BadStatePath` and the `GenPathError` it emits
   share one message.
+- **`fast-pull`**: a final flush that keeps failing without moving anything is
+  now bounded by `max_unproductive_pushes`, so a non-permanent error (a full
+  disk, `EIO`, a read-only mount reported as an unclassified platform error)
+  can no longer retry forever when `stall_timeout` is `0`.
+- **`fast-pull`**: the `io::Error` classification treats `ReadOnlyFilesystem`,
+  `BrokenPipe` and `NotConnected` as permanent, and no longer treats
+  `OutOfMemory` as permanent. Platform errors that cannot be classified
+  (`EBADF`, `EIO`) are not guessed: the zero-progress bound ends them.
+- **`fast-pull`**: `BufWriterPusher::flush_buf` clips an over-long remainder to
+  the run it came from, so it can no longer grow past its capacity and overwrite
+  the bytes that follow.
+- **`fast-pull`**: a cache decorator re-buffers the original chunk when an inner
+  sink returns a remainder that is not its suffix, instead of storing the bogus
+  bytes over the chunk's own range.
+- **`fast-pull`**: the write driver keeps the original chunk when a sink returns
+  an over-long remainder, instead of pushing the longer buffer with the old
+  range.
+- **`fast-pull`**: a listener report counts as progress for the zero-progress
+  bound, so a cache decorator that persists a prefix of another cached chunk is
+  no longer mistaken for a dead sink.
+- **`fast-pull`**: a multi-threaded worker future that is dropped without
+  unwinding (a runtime shutdown) cancels the session, instead of letting the
+  truncated download end as a clean one.
+- **`fast-pull`**: an `abort()` claims the flush/stall decision, so a flush or
+  watchdog that is about to report `Stalled` no longer attributes the caller's
+  end to the engine.
+- **`fast-pull`**: `StdFilePusher` and `MmapFilePusher` validate the range of an
+  empty payload instead of accepting a reversed or over-long one.
+- **`fast-pull`**: the stall watchdog checks a very short `stall_timeout` on a
+  1 ms tick instead of waiting up to 10 ms.
 
 ## [fast-down 9.0.0] - 2026-11-19
 
