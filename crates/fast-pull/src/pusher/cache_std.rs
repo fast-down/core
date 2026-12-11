@@ -19,19 +19,24 @@ pub struct CacheFilePusher {
     inner: CacheSeqPusher<BufWriterPusher<StdFilePusher>>,
 }
 
-/// Largest value accepted for a buffer or watermark knob.
+/// Largest value accepted for a watermark knob before the arithmetic checks.
 ///
-/// `BytesMut::with_capacity` panics above `isize::MAX`, and keeping every knob at
-/// or below it also keeps `buf.len() + bytes.len()` from overflowing.
-/// `usize::MAX / 2` is `isize::MAX` on every Rust target.
+/// `usize::MAX / 2` is `isize::MAX` on every Rust target, and keeping every
+/// watermark at or below it also keeps `buf.len() + bytes.len()` from
+/// overflowing. The write buffer has its own allocatability check in
+/// [`BufWriterPusher::try_new`], but it shares this ceiling so a mistyped value
+/// is rejected with the same message as the watermarks.
 const MAX_TUNING: usize = usize::MAX / 2;
 
-/// Reject tuning values that would degrade silently or panic later.
+/// Reject tuning values that would degrade silently or fail much later.
 ///
 /// A zero write buffer silently turns the buffer into a pass-through, a zero
-/// high watermark evicts on every push, and a huge value panics inside
-/// `BytesMut::with_capacity`. All three are configuration mistakes, so they are
-/// reported at construction instead of much later (or not at all).
+/// high watermark evicts on every push, and a watermark above [`MAX_TUNING`]
+/// overflows the size arithmetic. All of them are configuration mistakes, so
+/// they are reported at construction instead of much later (or not at all).
+/// A write buffer within the ceiling can still be unallocatable; that is
+/// reported by [`BufWriterPusher::try_new`] and surfaced by
+/// [`CacheFilePusher::new`].
 fn validate_tuning(
     high_watermark: usize,
     low_watermark: usize,
@@ -74,7 +79,8 @@ impl CacheFilePusher {
     /// 2. Returns an error if [`StdFilePusher`] initialization fails.
     /// 3. Returns [`ErrorKind::InvalidInput`](std::io::ErrorKind::InvalidInput)
     ///    if a tuning value is unusable: `buffer_size` or `high_watermark` is
-    ///    zero, either exceeds `isize::MAX`, or `low_watermark > high_watermark`.
+    ///    zero, either exceeds `isize::MAX`, `buffer_size` cannot be allocated,
+    ///    or `low_watermark > high_watermark`.
     pub async fn new(
         file: tokio::fs::File,
         size: u64,
@@ -84,8 +90,17 @@ impl CacheFilePusher {
         buffer_size: usize,
     ) -> std::io::Result<Self> {
         validate_tuning(high_watermark, low_watermark, buffer_size)?;
-        let file_pusher =
-            BufWriterPusher::new(StdFilePusher::new(file, size, sync_all).await?, buffer_size);
+        let file_pusher = StdFilePusher::new(file, size, sync_all).await?;
+        // Allocate the buffer before wrapping it: `BytesMut::with_capacity`
+        // would abort the process on a large but representable value, so the
+        // fallible constructor is what turns a mistyped `write_buffer_size` into
+        // the documented `BuildPusherError`.
+        let file_pusher = BufWriterPusher::try_new(file_pusher, buffer_size).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("the write buffer size {buffer_size} cannot be allocated: {e}"),
+            )
+        })?;
         let inner = CacheSeqPusher::new(file_pusher, high_watermark, low_watermark);
         Ok(Self { inner })
     }
@@ -158,6 +173,12 @@ mod tests {
         let cases: &[(usize, usize, usize, &str)] = &[
             (1024, 512, 0, "zero write buffer"),
             (1024, 512, usize::MAX, "huge write buffer"),
+            (
+                1024,
+                512,
+                usize::MAX / 2,
+                "representable but unallocatable write buffer",
+            ),
             (0, 0, 1024, "zero high watermark"),
             (usize::MAX, 0, 1024, "huge high watermark"),
             (1024, 2048, 1024, "low above high"),

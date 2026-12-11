@@ -67,9 +67,11 @@ impl<P: Pusher> BufWriterPusher<P> {
     /// # Panics
     /// Panics if `capacity` exceeds `isize::MAX`. `BytesMut::with_capacity`
     /// cannot represent a larger allocation and would panic (or abort) inside
-    /// the allocator; the explicit check reports the bad value instead. Use
-    /// `CacheFilePusher::new` when the capacity comes from configuration and
-    /// should fail as an error rather than a panic.
+    /// the allocator; the explicit check reports the bad value instead. It also
+    /// panics if the allocation itself fails (the allocator's abort or panic).
+    /// Use [`try_new`](Self::try_new) to turn an allocation failure into an
+    /// error, or `CacheFilePusher::new` when the capacity comes from
+    /// configuration.
     #[must_use]
     pub fn new(inner: P, capacity: usize) -> Self {
         assert!(
@@ -77,18 +79,44 @@ impl<P: Pusher> BufWriterPusher<P> {
             "buffer capacity {capacity} exceeds the largest supported value {}",
             isize::MAX,
         );
-        Self {
+        Self::try_new(inner, capacity).expect("the buffer allocation failed")
+    }
+
+    /// Build a buffered pusher, reporting an allocation failure instead of
+    /// aborting.
+    ///
+    /// The buffer is allocated with [`Vec::try_reserve_exact`] and handed to
+    /// `BytesMut` through `Bytes`, which reuses that allocation, so a large but
+    /// representable `capacity` fails here as an error rather than inside the
+    /// allocator. (Only the small `Shared` header around the buffer is allocated
+    /// infallibly; the buffer itself never is.)
+    ///
+    /// # Errors
+    /// Returns [`std::collections::TryReserveError`] when `capacity` cannot be
+    /// allocated (including a capacity above `isize::MAX`).
+    pub fn try_new(inner: P, capacity: usize) -> Result<Self, std::collections::TryReserveError> {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(capacity)?;
+        let buf = BytesMut::from(Bytes::from(buf));
+        debug_assert!(
+            buf.capacity() >= capacity,
+            "the fallible allocation must survive the BytesMut conversion"
+        );
+        Ok(Self {
             inner,
-            buf: BytesMut::with_capacity(capacity),
+            buf,
             capacity,
             run_start: 0,
-        }
+        })
     }
 
     /// Flush the currently buffered run to the inner pusher, if any.
     ///
     /// On an inner failure the unwritten tail is kept in `self.buf` and `Err(e)`
-    /// is returned (data is still held internally for the next flush).
+    /// is returned (data is still held internally for the next flush). A
+    /// remainder longer than the run, or one that is not its suffix, violates
+    /// the trait contract: it is not trusted, and the whole run is kept for a
+    /// retry at its original offset.
     fn flush_buf(&mut self) -> Result<(), P::Error> {
         if self.buf.is_empty() {
             return Ok(());
