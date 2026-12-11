@@ -100,6 +100,12 @@ async fn main() {
 }
 ```
 
+A custom `Pusher::Error` must implement `fast_pull::PushError`. The default
+`is_irrecoverable` returns `false` (retry, bounded by `max_unproductive_pushes`
+and `stall_timeout`); override it to `true` for an error the same sink can never
+recover from, and the engine reports it once, cancels the session and skips the
+final flush.
+
 ## License
 
 Licensed under the same terms as the rest of the `fast-down` workspace. Thanks to

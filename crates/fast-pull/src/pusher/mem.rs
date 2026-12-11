@@ -14,8 +14,11 @@ use std::{sync::Arc, vec::Vec};
 /// panicking. Growth uses `try_reserve`, so an offset the allocator cannot
 /// satisfy is reported as [`std::io::ErrorKind::OutOfMemory`] instead of
 /// aborting the process; there is no fixed size cap beyond what the allocator
-/// accepts. Both the length mismatch and the allocation failure are marked
-/// permanent by [`PushError::is_irrecoverable`](crate::PushError::is_irrecoverable).
+/// accepts. The length mismatch is permanent (the same range can never fit); an
+/// allocation failure is treated as transient by
+/// [`PushError::is_irrecoverable`](crate::PushError::is_irrecoverable), because
+/// memory pressure may pass, and is ended by the engine's zero-progress bound
+/// if it does not.
 ///
 /// On a system that overcommits memory, `try_reserve` can succeed for a huge
 /// offset while the following `resize(end, 0)` has to zero-fill every page up to
@@ -31,6 +34,9 @@ impl Clone for MemPusher {
     fn clone(&self) -> Self {
         Self {
             receive: self.receive.clone(),
+            // A clone shares the buffer but not the listener: the listener is
+            // installed per handle by the engine, so a clone made before that
+            // does not inherit it (and does not fire progress events).
             listener: None,
         }
     }

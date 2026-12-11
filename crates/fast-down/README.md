@@ -172,10 +172,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The event stream is how a failure surfaces. Draining it without looking,
     // or dropping `result`, silently turns a failed download into a clean exit.
-    // A pull, push or flush error is a single failed attempt: the engine retries
-    // it, so seeing one does not mean the download failed. The session reports
-    // failure by being cancelled instead — `is_aborted()` is what turns a
-    // terminal outcome (after `Stalled`, for example) into an error.
+    // A pull, push or flush error is usually a single failed attempt: the engine
+    // retries it, so seeing one does not mean the download failed. A sink can
+    // mark an error as permanent (`fast_down::PushError::is_irrecoverable`):
+    // such a push or flush error is reported once and ends the session at once,
+    // skipping the final flush. The session reports failure by being cancelled
+    // instead — `is_aborted()` is what turns a terminal outcome (after
+    // `Stalled` or a permanent error, for example) into an error.
     //
     // One case escapes both signals: a single-stream download whose length was
     // never declared stops at EOF, so a body that was cut short looks exactly
@@ -218,3 +221,10 @@ A sequential, single-threaded download uses
 whenever the
 resource's size or range support is unknown, because the multi-stream entry
 point needs the chunk list it can only build from both.
+
+A custom `Pusher` error type must implement `fast_down::PushError`. Its
+`is_irrecoverable` defaults to `false` (retry, bounded by
+`max_unproductive_pushes` and `stall_timeout`); override it to `true` for a
+failure the same sink can never recover from, such as a dead handle or a range
+the destination cannot address. The engine then reports the error once, cancels
+the session and skips the final flush.

@@ -229,6 +229,11 @@ pub enum Event {
     /// `ProgressEntry` is the range being written.
     Pushing(WorkerId, ProgressEntry),
     /// Worker `id` failed to write `ProgressEntry` to the sink.
+    ///
+    /// Usually a single failed attempt: the engine retries it. A permanent error
+    /// (`fast_down::PushError::is_irrecoverable`) is reported once and ends the
+    /// run immediately, skipping the final flush; the run then terminates as
+    /// [`TerminationReason::Incomplete`].
     PushError(WorkerId, ProgressEntry, TaskError),
     /// A range was written to the sink.
     ///
@@ -258,6 +263,11 @@ pub enum Event {
     /// The sink is being flushed and synced to the `.part` file.
     Flushing,
     /// Flushing / syncing the sink failed.
+    ///
+    /// Usually retried: bounded by [`crate::Config::max_unproductive_pushes`]
+    /// and [`crate::Config::stall_timeout`]. A permanent error
+    /// (`fast_down::PushError::is_irrecoverable`) is reported once and ends the
+    /// run.
     FlushError(TaskError),
     /// Worker `id` left its pull loop and exited.
     ///
@@ -290,10 +300,12 @@ pub enum TerminationReason {
     /// on disk so a later resume can pick up where this run stopped.
     Cancelled,
     /// The run stopped on its own without completing the file — every worker
-    /// gave up, for example because the connection kept failing. The `.part` and
-    /// `.fd` files are left on disk, so the next resolve resumes from the
-    /// recorded progress; a pair this run created and never wrote a byte to is an
-    /// exception and is removed.
+    /// gave up, for example because the connection kept failing, or the sink
+    /// gave up after a permanent push/flush error or more than
+    /// [`crate::Config::max_unproductive_pushes`] zero-progress writes. The
+    /// `.part` and `.fd` files are left on disk, so the next resolve resumes
+    /// from the recorded progress; a pair this run created and never wrote a
+    /// byte to is an exception and is removed.
     Incomplete,
     /// A fatal error ended the run: metadata could not be fetched, the output
     /// file could not be opened, the rename failed, and so on.

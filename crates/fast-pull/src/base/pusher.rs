@@ -16,15 +16,23 @@ use bytes::Bytes;
 /// Leaf sinks store this and call it directly from their writes; wrappers must
 /// forward it to the inner sink. The alias exists so the `Box<dyn Fn...>`
 /// parameter does not trip `clippy::type_complexity`.
+///
+/// # Lifetime
+///
+/// The callback holds a sender for the session's event channel. A sink must
+/// drop it when the sink is dropped and must not call it after `push`/`flush`
+/// returns: a copy that outlives the session keeps the channel open, so the
+/// caller's drain loop never sees the disconnect.
 pub type ProgressListener = Box<dyn FnMut(ProgressEntry) + Send + 'static>;
 
 /// Extension trait for push/flush errors, telling a permanent failure from a
 /// possibly transient one.
 ///
 /// [`PullerError`](crate::PullerError) is the source-side counterpart. Their
-/// defaults deliberately differ: a puller that guesses "transient" only wastes
-/// one attempt, while a pusher that guesses "permanent" cancels the whole
-/// download. This trait therefore defaults to `false` (retry, and let
+/// defaults deliberately differ: a puller that guesses "permanent" only wastes
+/// one attempt (the stream is abandoned and the range is requested again),
+/// while a pusher that guesses "permanent" cancels the whole download. This
+/// trait therefore defaults to `false` (retry, and let
 /// `max_unproductive_pushes`/`stall_timeout` decide), and `PullerError` defaults
 /// to `true` (abandon the attempt).
 pub trait PushError: std::error::Error + Send + Sync + Unpin + 'static {
@@ -32,19 +40,24 @@ pub trait PushError: std::error::Error + Send + Sync + Unpin + 'static {
     ///
     /// The engine calls this for every push and flush error. Returning `true`
     /// means "the same call would fail with the same error again" — an offset or
-    /// length the sink can never accept, an allocation of that size that can
-    /// never be satisfied, a handle that is already dead. The engine then
-    /// reports the error once, cancels the session, skips the final flush and
-    /// leaves the download aborted; it does not retry and does not spend the
+    /// length the sink can never accept, a handle that is already dead, a
+    /// read-only target. The engine then reports the error once, cancels the
+    /// session, skips the final flush and leaves the download aborted; it does
+    /// not retry and does not spend the
     /// [`max_unproductive_pushes`](crate::multi::DownloadOptions::max_unproductive_pushes)
     /// budget on it. Returning `false` (the default) means the error may be
-    /// transient, so the usual
-    /// [`retry_gap`](crate::multi::DownloadOptions::retry_gap) retry and the
-    /// zero-progress bound still apply.
+    /// transient: a push is retried after
+    /// [`retry_gap`](crate::multi::DownloadOptions::retry_gap) and bounded by
+    /// the zero-progress bound; a flush is retried after the same gap and
+    /// bounded by the zero-progress bound and the stall window. A flush error
+    /// classified as permanent is not retried at all — the failed flush is
+    /// simply not repeated.
     ///
-    /// Implementations must classify by the error's *type*, not by the sink's
-    /// state: the trait is on the error, so the same value answers the same way
-    /// wherever it surfaces.
+    /// Implementations classify by the error value itself (its kind, or its own
+    /// state), not by external sink state: the trait is on the error, so the
+    /// same value answers the same way wherever it surfaces. A custom
+    /// [`Pusher::Error`](Pusher::Error) must implement this trait; the default
+    /// treats every error as possibly transient.
     fn is_irrecoverable(&self) -> bool {
         false
     }
@@ -52,21 +65,31 @@ pub trait PushError: std::error::Error + Send + Sync + Unpin + 'static {
 
 impl PushError for std::io::Error {
     fn is_irrecoverable(&self) -> bool {
+        // Only kinds that map reliably to "the same call fails again":
+        //
         // * `InvalidInput` — an offset/length contract violation (a range the
-        //   file cannot address, a payload whose length disagrees with it): the
-        //   same call necessarily fails again.
+        //   file cannot address, a payload whose length disagrees with it).
         // * `Unsupported` — this sink/target cannot perform this write at all.
-        // * `OutOfMemory` — an allocation of the same size will fail again while
-        //   nothing else changes.
+        // * `ReadOnlyFilesystem` — the target cannot be written while it stays
+        //   mounted read-only.
+        // * `BrokenPipe` / `NotConnected` — the sink's connection is gone and
+        //   retrying the same call cannot re-establish it.
+        //
         // Deliberately *not* permanent: `StorageFull` and `PermissionDenied`
         // (external state may change), `TimedOut`/`Interrupted` (transient by
-        // definition), and everything else. Those stay with the zero-progress
-        // bound and `stall_timeout`.
+        // definition), `OutOfMemory` (memory pressure may pass; a persistent
+        // allocation failure is ended by the zero-progress bound), and the
+        // platform errors that land in `Uncategorized`/`Other` (`EBADF`, `EIO`):
+        // those cannot be classified reliably, so they are not guessed.
+        // Classification is best-effort; termination is guaranteed by the
+        // zero-progress bound (`max_unproductive_pushes`), not by this method.
         matches!(
             self.kind(),
             std::io::ErrorKind::InvalidInput
                 | std::io::ErrorKind::Unsupported
-                | std::io::ErrorKind::OutOfMemory
+                | std::io::ErrorKind::ReadOnlyFilesystem
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::NotConnected
         )
     }
 }
@@ -104,6 +127,9 @@ impl PushError for Box<dyn AnyError> {
 /// [`abort`]: crate::DownloadResult::abort
 pub trait Pusher: Send + 'static {
     /// Error produced while pushing.
+    ///
+    /// A custom error type must implement [`PushError`]; the default treats it
+    /// as possibly transient.
     type Error: PushError;
     /// Write `content` covering the given `range` to the destination.
     ///
@@ -188,6 +214,10 @@ pub trait Pusher: Send + 'static {
     /// neighbouring ranges). A decorator that dropped the data would turn the
     /// failure into silent corruption. The engine treats the chunk as done and
     /// moves on to the next one; it does not push the accepted chunk again.
+    /// This is skipped when [`PushError::is_irrecoverable`](PushError::is_irrecoverable)
+    /// returns `true`: the session is cancelled and the accepted chunk is
+    /// discarded with the rest of the buffer, exactly like every other
+    /// permanent error.
     #[allow(clippy::missing_errors_doc)]
     fn push(&mut self, range: &ProgressEntry, content: Bytes) -> Result<(), (Self::Error, Bytes)>;
     /// Flush any buffered data to the destination.
@@ -235,6 +265,9 @@ pub trait Pusher: Send + 'static {
     /// default implementation is a no-op. Leaf sinks override this to store the
     /// callback; every wrapper **must** override this to forward it to its inner
     /// pusher, otherwise progress events are silently dropped.
+    ///
+    /// A sink must drop the callback when the sink is dropped and must not call
+    /// it after `push`/`flush` returns; see [`ProgressListener`].
     #[allow(clippy::needless_pass_by_value)]
     #[allow(unused_variables)]
     fn set_listener(&mut self, cb: ProgressListener) {}
@@ -331,10 +364,16 @@ mod tests {
     #[test]
     fn io_error_is_classified_by_kind() {
         // The single classification shared by every sink that uses `io::Error`.
+        // Only kinds that map reliably to "the same call fails again" are
+        // permanent; `OutOfMemory` and the platform errors that land in
+        // `Uncategorized`/`Other` (EBADF, EIO) are left to the zero-progress
+        // bound.
         let permanent = [
             std::io::ErrorKind::InvalidInput,
             std::io::ErrorKind::Unsupported,
-            std::io::ErrorKind::OutOfMemory,
+            std::io::ErrorKind::ReadOnlyFilesystem,
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::NotConnected,
         ];
         for kind in permanent {
             assert!(
@@ -347,6 +386,7 @@ mod tests {
             std::io::ErrorKind::PermissionDenied,
             std::io::ErrorKind::TimedOut,
             std::io::ErrorKind::Interrupted,
+            std::io::ErrorKind::OutOfMemory,
             std::io::ErrorKind::Other,
         ];
         for kind in transient {

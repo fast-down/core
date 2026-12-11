@@ -50,8 +50,13 @@ pub enum Event<RE, WE> {
     /// that actually failed may lie elsewhere, and the reported one is not a
     /// statement about which bytes are bad.
     ///
-    /// Emitted by the write driver, with the same ordering caveat as
-    /// [`Pushing`](Self::Pushing).
+    /// Sent for every failed attempt. When the sink marks the error permanent
+    /// ([`PushError::is_irrecoverable`](crate::PushError::is_irrecoverable)),
+    /// this is the only report: the session is cancelled and the final flush is
+    /// skipped. Otherwise the driver retries, bounded by
+    /// [`max_unproductive_pushes`](crate::multi::DownloadOptions::max_unproductive_pushes)
+    /// and the stall window. Emitted by the write driver, with the same ordering
+    /// caveat as [`Pushing`](Self::Pushing).
     PushError(WorkerId, ProgressEntry, WE),
     /// A range was successfully written to the sink.
     ///
