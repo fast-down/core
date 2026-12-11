@@ -70,11 +70,15 @@ pub struct DownloadOptions {
     /// point inside the sink), so the call runs to completion and only its result
     /// is judged.
     ///
-    /// Retrying a final flush is bounded by the same window, but measured from
-    /// the last progress rather than from the first failure: every beat restarts
-    /// it, so a flush whose sink reports the bytes it persists is never cut off;
-    /// only a flush that reports nothing is abandoned after `stall_timeout`,
-    /// reporting [`Event::Stalled`] exactly like the watchdog does.
+    /// Retrying a final flush is bounded by the same window, but the window
+    /// starts at the first failure after the last beat rather than at the last
+    /// progress itself: every beat restarts it, so a flush whose sink reports
+    /// the bytes it persists is never cut off; only a flush that reports nothing
+    /// is abandoned after `stall_timeout`, reporting [`Event::Stalled`] exactly
+    /// like the watchdog does. When this window is disabled, a flush that keeps
+    /// failing without moving anything is still bounded by
+    /// [`max_unproductive_pushes`](Self::max_unproductive_pushes); with both
+    /// disabled it retries until the caller aborts.
     ///
     /// [`Duration::ZERO`] disables the guard.
     pub stall_timeout: Duration,
@@ -109,17 +113,24 @@ pub struct DownloadOptions {
     /// gives up on the next: the token is cancelled, the sink is left unflushed,
     /// the buffered bytes are discarded and [`is_aborted`] reports the truncated
     /// download. A push that persists a prefix (or succeeds) counts as progress
-    /// and resets the count. This is the same "tolerate N, end on the next" rule
-    /// as [`max_unproductive_attempts`](Self::max_unproductive_attempts), applied
-    /// to pushes instead of pull restarts.
+    /// and resets the count, and so does a write the sink reports through its
+    /// progress listener. The same counter also bounds a final flush that keeps
+    /// failing without a listener report. This is the same "tolerate N, end on
+    /// the next" rule as [`max_unproductive_attempts`](Self::max_unproductive_attempts),
+    /// applied to pushes and flush attempts instead of pull restarts.
     ///
-    /// The `fast-down-api` crate's `Config::max_unproductive_pushes` defaults to
-    /// three, the value this engine used before the options were split. (This
-    /// type has no `Default`, so the value has no default of its own.)
+    /// `fast-down-api`'s `Config::max_unproductive_pushes` defaults to three.
+    /// This is a new bound, not a preserved one: before the option existed this
+    /// engine did not bound rejected pushes at all, so a sink that rejected
+    /// everything was retried until [`stall_timeout`](Self::stall_timeout) or a
+    /// caller's abort. A caller that set `max_unproductive_attempts` to tune the
+    /// sink side must now set this option instead; `max_unproductive_attempts`
+    /// bounds only pull restarts. (This type has no `Default`, so the value has
+    /// no default of its own.)
     ///
     /// `0` disables this bound only: the sequential restarts are still bounded
     /// by [`max_unproductive_attempts`](Self::max_unproductive_attempts), and a
-    /// permanently failing sink is then limited only by
+    /// permanently failing sink or flush is then limited only by
     /// [`stall_timeout`](Self::stall_timeout) or a caller's abort.
     ///
     /// [`is_aborted`]: crate::DownloadResult::is_aborted
@@ -167,8 +178,9 @@ pub struct DownloadOptions {
 /// the truncated download. The sink's zero-progress bound is separate: after
 /// more than
 /// [`max_unproductive_pushes`](DownloadOptions::max_unproductive_pushes)
-/// consecutive pushes that accept no byte the session is cancelled too, and the
-/// flush is skipped, so even the bytes a decorator holds are discarded.
+/// consecutive pushes (or final-flush attempts) that move no byte the session is
+/// cancelled too, and the flush is skipped, so even the bytes a decorator holds
+/// are discarded.
 ///
 /// The session is finished once the push driver has drained `rx_push` and
 /// flushed; the `event_chain` sender lives inside that driver, so it is dropped
@@ -1208,7 +1220,9 @@ mod tests {
         // `retry_gap = ZERO` must not turn the final flush into a busy loop: the
         // retries are floored at a millisecond, so collecting a fixed number of
         // them takes measurable time. Measuring the floor directly keeps the
-        // test independent of when the stall watchdog happens to fire.
+        // test independent of when the stall watchdog happens to fire. The
+        // zero-progress bound is disabled here so the retries are not cut off
+        // before the sample is collected.
         let mock_data = build_mock_data(1024);
         let puller = MockPuller::new(&mock_data);
         let mut sink = FlakySink::new();
@@ -1224,7 +1238,7 @@ mod tests {
                 // not end the session before enough retries are observed.
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 3,
-                max_unproductive_pushes: 3,
+                max_unproductive_pushes: 0,
             },
         );
         let started = std::time::Instant::now();
@@ -1268,9 +1282,11 @@ mod tests {
     #[tokio::test]
     async fn test_single_failing_flush_gives_up() {
         // A flush that keeps failing must end the session after the stall
-        // window instead of retrying forever. The window is a full second so a
-        // loaded machine cannot trip the watchdog before the flush starts (the
-        // assertion below is about the flush being reported, not about timing).
+        // window instead of retrying forever. The zero-progress bound is
+        // disabled here so this covers the window, not the other bound. The
+        // window is a full second so a loaded machine cannot trip the watchdog
+        // before the flush starts (the assertion below is about the flush being
+        // reported, not about timing).
         let mock_data = build_mock_data(3 * 1024);
         let puller = MockPuller::new(&mock_data);
         let mut sink = FlakySink::new();
@@ -1284,7 +1300,7 @@ mod tests {
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_secs(1),
                 max_unproductive_attempts: 3,
-                max_unproductive_pushes: 3,
+                max_unproductive_pushes: 0,
             },
         );
         let mut flush_errors = 0;
@@ -1299,6 +1315,52 @@ mod tests {
         .expect("a failing flush must end after the stall window");
         assert!(flush_errors > 0, "the failure must be reported");
         assert!(result.is_aborted(), "the engine must abort the session");
+    }
+
+    #[tokio::test]
+    async fn test_single_failing_flush_is_bounded_with_the_watchdog_disabled() {
+        // Regression: with `stall_timeout == 0` a non-permanent flush error used
+        // to retry every millisecond forever, so the write thread never returned
+        // and the event channel never closed. The zero-progress bound must end
+        // it: three tolerated failures, the fourth ends the session.
+        let mock_data = build_mock_data(1024);
+        let puller = MockPuller::new(&mock_data);
+        let mut sink = FlakySink::new();
+        sink.always_fail_flush = true;
+        let result = download_single(
+            puller,
+            None,
+            sink,
+            DownloadOptions {
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 1024,
+                stall_timeout: Duration::ZERO,
+                max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
+            },
+        );
+        let mut flush_errors = 0;
+        let mut stalled = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Ok(event) = result.event_chain().recv().await {
+                match event {
+                    Event::FlushError(_) => flush_errors += 1,
+                    Event::Stalled(_) => stalled = true,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("a failing flush must end even with the watchdog disabled");
+        assert_eq!(
+            flush_errors, 4,
+            "three failures are tolerated and the fourth ends the session"
+        );
+        assert!(result.is_aborted(), "the engine must abort the session");
+        assert!(
+            !stalled,
+            "the zero-progress bound ends the flush without `Stalled`"
+        );
     }
 
     #[tokio::test]

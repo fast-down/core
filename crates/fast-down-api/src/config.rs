@@ -230,12 +230,16 @@ pub struct Config {
     /// [`Event::Stalled`](crate::Event::Stalled) and
     /// [`TerminationReason::Incomplete`](crate::TerminationReason::Incomplete).
     ///
-    /// The same window also bounds retrying a final flush, but it restarts on
-    /// every beat of the progress clock (for a leaf sink, every byte its flush
-    /// reports as written): a flush that keeps reporting a prefix is never cut
-    /// off, and one that reports nothing is abandoned after `stall_timeout`,
-    /// reporting [`Event::Stalled`](crate::Event::Stalled) like the watchdog.
-    /// That case ends with
+    /// The same window also bounds retrying a final flush, but it starts at the
+    /// first failure after the last beat rather than at the last progress
+    /// itself, and it restarts on every beat of the progress clock (for a leaf
+    /// sink, every byte its flush reports as written): a flush that keeps
+    /// reporting a prefix is never cut off, and one that reports nothing is
+    /// abandoned after `stall_timeout`, reporting [`Event::Stalled`](crate::Event::Stalled)
+    /// like the watchdog. When this window is disabled, a flush that keeps
+    /// failing without moving anything is still bounded by
+    /// [`Config::max_unproductive_pushes`]; with both disabled it retries until
+    /// the caller cancels. That case ends with
     /// [`TerminationReason::Failed`](crate::TerminationReason::Failed) when
     /// every byte was already written, and with `Incomplete` otherwise (the
     /// unflushed tail is re-fetched on resume). The `.part`/`.fd` pair is left
@@ -276,10 +280,14 @@ pub struct Config {
     ///
     /// Both engines use this for the sink side. It counts pushes the sink
     /// rejected without persisting a single byte; a push that writes a prefix
-    /// counts as progress and resets the count. After this many consecutive
+    /// counts as progress and resets the count, and so does a write the sink
+    /// reports through its progress listener. After this many consecutive
     /// failures the run makes one more attempt; when that one also persists
     /// nothing it is cancelled, the final flush is skipped and the download is
-    /// reported as incomplete.
+    /// reported as incomplete. The same counter also bounds a final flush that
+    /// keeps failing without a listener report, so disabling
+    /// [`Config::stall_timeout`] does not leave the flush unbounded unless this
+    /// is `0` too.
     ///
     /// A sink can also mark an error as permanent through
     /// [`PushError::is_irrecoverable`](fast_down::PushError::is_irrecoverable); such

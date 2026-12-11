@@ -74,7 +74,11 @@ pub enum Event<RE, WE> {
     /// Flushing the sink failed.
     ///
     /// Sent for every failed attempt, so a flush that keeps failing reports one
-    /// event per retry.
+    /// event per retry. A permanent error
+    /// ([`PushError::is_irrecoverable`](crate::PushError::is_irrecoverable)) is
+    /// reported once and ends the session; otherwise the retries are bounded by
+    /// [`max_unproductive_pushes`](crate::multi::DownloadOptions::max_unproductive_pushes)
+    /// and [`stall_timeout`](crate::multi::DownloadOptions::stall_timeout).
     FlushError(WE),
     /// A worker left its pull loop and exited.
     ///

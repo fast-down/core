@@ -14,8 +14,9 @@
 //! written.
 //!
 //! A sink that keeps rejecting chunks without accepting a byte is bounded by
-//! [`Ctx::max_unproductive_pushes`], so a permanently failing sink cannot make
-//! the driver retry forever when `retry_gap` and `stall_timeout` are zero.
+//! [`Ctx::max_unproductive_pushes`], and so is a final flush that keeps failing
+//! without moving anything, so a permanently failing sink cannot make the
+//! driver retry forever when `retry_gap` and `stall_timeout` are zero.
 
 use crate::session::clock::ProgressClock;
 use crate::session::watch::FlushGuard;
@@ -69,18 +70,22 @@ where
     pub retry_gap: Duration,
     /// Give-up window for the final flush.
     pub stall_timeout: Duration,
-    /// Consecutive pushes that accept no byte before the driver cancels the
-    /// session.
+    /// Consecutive pushes **and final-flush attempts** that move no byte before
+    /// the driver cancels the session.
     ///
     /// `0` means "no bound" and leaves `stall_timeout` as the only limit. A
     /// nonzero value is the same "tolerate N, end on the next one" rule as
     /// [`max_unproductive_attempts`](crate::single::DownloadOptions::max_unproductive_attempts),
-    /// applied to chunks instead of pull attempts: a sink that rejects
-    /// `max + 1` chunks in a row without persisting anything ends the session
-    /// with no flush, so buffered bytes are discarded and the download is
-    /// reported as aborted. A push that persists a prefix counts as progress
-    /// and resets the count, exactly like it beats the progress clock. Both
-    /// engines fill it from their own `max_unproductive_pushes`:
+    /// applied to pushes (attempts, not distinct chunks) instead of pull
+    /// attempts: a sink that rejects `max + 1` pushes in a row without
+    /// persisting anything ends the session with no flush, so buffered bytes are
+    /// discarded and the download is reported as aborted. A push that persists
+    /// a prefix — or a write the sink reports through its progress listener —
+    /// counts as progress and resets the count, exactly like it beats the
+    /// progress clock. The same counter bounds a final flush that keeps failing
+    /// without a listener report; that path cancels without reporting
+    /// [`Event::Stalled`], like the push bound. Both engines fill it from their
+    /// own `max_unproductive_pushes`:
     /// [`multi`](crate::multi::DownloadOptions::max_unproductive_pushes) and
     /// [`single`](crate::single::DownloadOptions::max_unproductive_pushes).
     pub max_unproductive_pushes: u32,
@@ -98,7 +103,7 @@ where
     /// disconnects, which the caller observes by draining it.
     ///
     /// A sink that rejects more than
-    /// [`max_unproductive_pushes`](Self::max_unproductive_pushes) chunks in a
+    /// [`max_unproductive_pushes`](Self::max_unproductive_pushes) pushes in a
     /// row without accepting a byte also ends the driver here: the session is
     /// cancelled and the sink is left unflushed, so a dead sink ends as an
     /// incomplete download instead of an endless retry (which, with a zero
@@ -108,8 +113,9 @@ where
         W: Pusher<Error = WE>,
         F: FnMut() -> Received,
     {
-        // Consecutive pushes that moved no byte, across chunks: only a push that
-        // persists something (or succeeds) resets it.
+        // Consecutive pushes that moved no byte (attempts, not distinct
+        // chunks): only a push that persists something, succeeds, or reports a
+        // write through the listener resets it.
         let mut unproductive: u32 = 0;
         loop {
             if self.token.is_cancelled() {
@@ -191,11 +197,18 @@ where
         self.flush(&mut pusher);
     }
 
-    /// Flush the sink, retrying until it succeeds, the session is cancelled, or
-    /// `stall_timeout` has passed since the last progress.
+    /// Flush the sink, retrying until it succeeds, the session is cancelled, the
+    /// zero-progress bound is exceeded, or `stall_timeout` has passed since the
+    /// last progress.
     ///
-    /// A flush error is normally permanent (full disk, EIO), so a session that
-    /// keeps failing ends instead of looping forever.
+    /// A flush error is not necessarily permanent: `StorageFull` and `EIO` may
+    /// clear, and the platform errors that cannot be classified reliably
+    /// (`EBADF`, `EIO`) are left transient on purpose. The zero-progress bound
+    /// is what ends a flush that keeps failing when `stall_timeout` is
+    /// disabled: after `max_unproductive_pushes + 1` attempts in a row without a
+    /// progress-listener report the session is cancelled. With both bounds
+    /// disabled (`stall_timeout == 0` and `max_unproductive_pushes == 0`) it
+    /// retries forever until the caller aborts.
     ///
     /// Entering the flush is a **claim** on the session's end, taken through
     /// [`FlushGuard`] before anything else: the pull side delivered every chunk
@@ -220,13 +233,17 @@ where
     /// returned `Ok` completes the flush normally, and a returned `Err` is
     /// checked against the elapsed window before another attempt starts.
     ///
-    /// The window restarts on every beat of the progress clock: a sink that
-    /// keeps failing *after* persisting a prefix is still moving, exactly like a
-    /// slow sink on the push path, and cutting it off `stall_timeout` after its
+    /// The window starts at the first failure after the last beat, not at the
+    /// last progress itself: a call that blocks before failing starts a fresh
+    /// window when it returns. Every beat resets it, so a sink that keeps
+    /// failing *after* persisting a prefix is still moving, exactly like a slow
+    /// sink on the push path, and cutting it off `stall_timeout` after its
     /// first failure would abort a download the disk is draining. Only a flush
-    /// that moves nothing ends, and it reports [`Event::Stalled`] before
-    /// cancelling — the same signal the watchdog sends, so a consumer can tell an
-    /// engine timeout from a caller's `abort()`.
+    /// that moves nothing ends. When the window expires it reports
+    /// [`Event::Stalled`] before cancelling — the same signal the watchdog
+    /// sends, so a consumer can tell an engine timeout from a caller's
+    /// `abort()`. When the zero-progress bound ends the flush instead, the
+    /// session is cancelled without `Stalled`, like the push bound.
     ///
     /// Events describe attempts rather than state changes: every attempt
     /// reports `Flushing` before it starts and `FlushError` if it fails.
@@ -237,18 +254,25 @@ where
         // Serialise with the watchdog's stall decision. Claiming first is what
         // makes "the flush has begun" and "the session is stalled" mutually
         // exclusive; a failed claim means the watchdog already cancelled the
-        // session, so the sink must not be flushed and the buffered bytes are
-        // discarded.
+        // session (or the caller aborted), so the sink must not be flushed and
+        // the buffered bytes are discarded.
         if !self.guard.begin_flush() {
             return;
         }
         self.watch_stop.cancel();
         let retry_gap = self.retry_gap.max(FLUSH_RETRY_FLOOR);
         let mut first_failure: Option<Instant> = None;
+        // Consecutive flush attempts that moved nothing. A listener report (a
+        // leaf sink persisting bytes during the flush) resets it, exactly like a
+        // push that wrote a prefix.
+        let mut unproductive: u32 = 0;
         // Last observed beat. A leaf sink beats the clock from its listener on
         // every partial write, so an unchanged stamp means this attempt moved
-        // nothing.
+        // nothing. The separate push stamp is exact (the millisecond clock can
+        // stay on the same value for two writes in one millisecond) and it also
+        // tells a listener report from any other beat.
         let mut seen_beat = self.clock.stamp();
+        let mut seen_push = self.clock.push_stamp();
         loop {
             if self.token.is_cancelled() {
                 return;
@@ -259,19 +283,33 @@ where
             };
             let irrecoverable = err.is_irrecoverable();
             let beat = self.clock.stamp();
-            if beat != seen_beat {
+            let push = self.clock.push_stamp();
+            let moved = beat != seen_beat || push != seen_push;
+            if moved {
                 seen_beat = beat;
+                seen_push = push;
                 first_failure = None;
+                unproductive = 0;
             }
             let _ = self.tx.send(Event::FlushError(err));
             if irrecoverable {
-                // A dead handle (a closed fd, `EBADF` from `fsync`, a read-only
-                // mount) cannot be fixed by retrying, and with `stall_timeout`
-                // off the loop below would never end. Same ending as a permanent
-                // push error: cancel the session and leave it incomplete rather
-                // than claim a successful flush.
+                // The sink says the same flush can never succeed. Retrying
+                // would only repeat the error, so cancel and leave the session
+                // incomplete rather than claim a successful flush.
                 self.token.cancel();
                 return;
+            }
+            if !moved {
+                // The same "tolerate N, end on the next one" rule as the push
+                // side. This is what ends a flush that never moves when
+                // `stall_timeout` is disabled; with the default of three the
+                // fourth consecutive failure ends the session.
+                unproductive = unproductive.saturating_add(1);
+                if self.max_unproductive_pushes != 0 && unproductive > self.max_unproductive_pushes
+                {
+                    self.token.cancel();
+                    return;
+                }
             }
             let since = *first_failure.get_or_insert_with(Instant::now);
             let mut wait = retry_gap;
@@ -833,6 +871,86 @@ mod tests {
         fn flush(&mut self) -> Result<(), Self::Error> {
             panic!("a driver that gave up on its sink must not flush it");
         }
+    }
+
+    /// Fails every flush without moving anything, and counts the attempts.
+    struct DeadFlushCounting {
+        flushes: Arc<AtomicUsize>,
+    }
+
+    impl Pusher for DeadFlushCounting {
+        type Error = std::io::Error;
+
+        fn set_listener(&mut self, _: ProgressListener) {}
+
+        fn push(&mut self, _: &ProgressEntry, _: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            self.flushes.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::Error::other("dead flush"))
+        }
+    }
+
+    #[test]
+    fn a_failing_flush_is_bounded_when_the_watchdog_is_disabled() {
+        // Regression: with `stall_timeout == 0` a non-permanent flush error had
+        // no terminating condition and retried every millisecond forever. The
+        // zero-progress bound must end it: three tolerated failures, the fourth
+        // ends the session, and the ending is a cancellation without `Stalled`
+        // (the engine's bound, not its stall window, decided it).
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let guard = FlushGuard::new();
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            retry_gap: Duration::ZERO,
+            stall_timeout: Duration::ZERO,
+            max_unproductive_pushes: 3,
+        };
+        let started = Instant::now();
+        ctx.run(
+            DeadFlushCounting {
+                flushes: flushes.clone(),
+            },
+            || Received::Closed,
+        );
+
+        assert_eq!(
+            flushes.load(Ordering::SeqCst),
+            4,
+            "three failures are tolerated and the fourth ends the session"
+        );
+        assert!(token.is_cancelled());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the bound must end the flush promptly, took {:?}",
+            started.elapsed()
+        );
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::FlushError(_)))
+                .count(),
+            4,
+            "every failed attempt is still reported: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Stalled(_))),
+            "the zero-progress bound ends the flush without `Stalled`: {events:?}"
+        );
     }
 
     #[test]

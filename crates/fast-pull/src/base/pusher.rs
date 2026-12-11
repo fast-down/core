@@ -161,7 +161,7 @@ pub trait Pusher: Send + 'static {
     /// Any other error is retried after
     /// [`retry_gap`](crate::multi::DownloadOptions::retry_gap), and the engine
     /// separately bounds a run of zero-progress attempts: a sink that rejects
-    /// chunks in a row without persisting any byte is given up on after the
+    /// pushes in a row without persisting any byte is given up on after the
     /// session's configured bound —
     /// [`max_unproductive_pushes`](crate::single::DownloadOptions::max_unproductive_pushes)
     /// for the sequential engine,
@@ -196,17 +196,30 @@ pub trait Pusher: Send + 'static {
     ///
     /// The engine retries a failed flush after its
     /// [`retry_gap`](crate::multi::DownloadOptions::retry_gap), never closer than
-    /// 1 ms, until it succeeds, the session is cancelled, or the stall window
-    /// (measured from the last progress) expires. A flush error for which
+    /// 1 ms, until it succeeds, the session is cancelled, the zero-progress bound
+    /// is exceeded, or the stall window expires. The window starts at the first
+    /// failure after the last beat (not at the last progress itself), and every
+    /// beat restarts it; an attempt that is already running is waited out and
+    /// only its result is judged. A flush error for which
     /// [`PushError::is_irrecoverable`](PushError::is_irrecoverable) returns
     /// `true` is not retried at all: the session is cancelled with the error
-    /// reported once, so a dead handle cannot loop forever when the stall window
-    /// is disabled.
-    /// `Err` carries no remainder, so
-    /// everything not written must stay buffered for the next call, and a later
-    /// `Ok` must mean that everything left the pusher; a partial flush that
-    /// forgot its tail would lose it silently. Returning `Ok` when nothing is
-    /// buffered is always fine.
+    /// reported once.
+    ///
+    /// When the stall window is disabled, a flush that keeps failing without
+    /// moving anything is still bounded by
+    /// [`max_unproductive_pushes`](crate::multi::DownloadOptions::max_unproductive_pushes):
+    /// after that many consecutive failures the session is cancelled (with the
+    /// same "no flush, aborted" ending as the push bound). Only with both bounds
+    /// disabled (`stall_timeout == 0` and `max_unproductive_pushes == 0`) does a
+    /// failing flush retry until the caller aborts.
+    ///
+    /// The classification is best-effort: platform errors that cannot be mapped
+    /// reliably (for example `EBADF` or `EIO` on a removed device) are left as
+    /// transient, and the zero-progress bound is what guarantees termination.
+    /// `Err` carries no remainder, so everything not written must stay buffered
+    /// for the next call, and a later `Ok` must mean that everything left the
+    /// pusher; a partial flush that forgot its tail would lose it silently.
+    /// Returning `Ok` when nothing is buffered is always fine.
     #[allow(clippy::missing_errors_doc)]
     fn flush(&mut self) -> Result<(), Self::Error> {
         Ok(())

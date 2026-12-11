@@ -58,8 +58,8 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
     /// [`stall_timeout`](Self::stall_timeout), which turns the watchdog off, a
     /// puller that fails permanently leaves the session with no terminating
     /// condition, and the unbounded event channel grows at memory speed for as
-    /// long as the caller does not drain it. A sink that rejects chunk after
-    /// chunk without accepting a byte is bounded separately by
+    /// long as the caller does not drain it. A sink that rejects push after push
+    /// without accepting a byte is bounded separately by
     /// [`max_unproductive_pushes`](Self::max_unproductive_pushes): the write
     /// driver tolerates that many consecutive zero-progress pushes (three by
     /// default) and gives up on the next, cancels the session and skips the
@@ -122,17 +122,20 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
     /// point inside the sink), so the call runs to completion and only its result
     /// is judged.
     ///
-    /// Retrying a final flush is bounded by the same window, but measured from
-    /// the last progress rather than from the first failure: every beat restarts
-    /// it, so a flush whose sink reports the bytes it persists is never cut off;
-    /// only a flush that reports nothing is abandoned after `stall_timeout`,
-    /// reporting [`Event::Stalled`] exactly like the watchdog does.
+    /// Retrying a final flush is bounded by the same window, but the window
+    /// starts at the first failure after the last beat rather than at the last
+    /// progress itself: every beat restarts it, so a flush whose sink reports
+    /// the bytes it persists is never cut off; only a flush that reports nothing
+    /// is abandoned after `stall_timeout`, reporting [`Event::Stalled`] exactly
+    /// like the watchdog does.
     ///
     /// [`Duration::ZERO`] disables the guard. A sink that keeps rejecting whole
-    /// chunks still ends the session: the write driver tolerates
+    /// pushes still ends the session: the write driver tolerates
     /// [`max_unproductive_pushes`](Self::max_unproductive_pushes) consecutive
     /// pushes that accept no byte (three by default) and gives up on the next,
-    /// independently of this window.
+    /// independently of this window. The same counter also bounds a final flush
+    /// that keeps failing without moving anything, so disabling this window does
+    /// not leave the flush unbounded unless that option is `0` too.
     pub stall_timeout: Duration,
     /// Minimum size (bytes) of a range handed to a worker when stealing.
     ///
@@ -156,19 +159,24 @@ pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
     /// the buffered bytes are discarded and [`is_aborted`] reports the truncated
     /// download. This is the same "tolerate N, end on the next" rule as
     /// [`max_unproductive_attempts`](crate::single::DownloadOptions::max_unproductive_attempts),
-    /// applied to pushes instead of pull attempts. A push that persists a prefix
-    /// counts as progress and resets the count.
+    /// applied to pushes and final-flush attempts instead of pull attempts. A
+    /// push that persists a prefix counts as progress and resets the count, and
+    /// so does a write the sink reports through its progress listener.
     ///
-    /// `fast-down-api`'s `Config` defaults this to three, the value this engine
-    /// hard-coded before the option existed, so the default behaviour is
-    /// unchanged. (This type has no `Default`, so the value has no default of
-    /// its own.)
+    /// `fast-down-api`'s `Config::max_unproductive_pushes` defaults this to
+    /// three. This is a new bound, not a preserved one: before the option
+    /// existed this engine did not bound rejected pushes at all, so a sink that
+    /// rejected everything was retried until
+    /// [`stall_timeout`](Self::stall_timeout) or a caller's abort. A caller that
+    /// set `max_unproductive_attempts` to tune the sink side must now set this
+    /// option instead; `max_unproductive_attempts` bounds only the sequential
+    /// path's pull restarts. (This type has no `Default`, so the value has no
+    /// default of its own.)
     ///
-    /// `0` disables the bound: only
-    /// [`stall_timeout`](Self::stall_timeout) or a caller's abort can end a
-    /// session whose sink rejects everything. The two are independent —
-    /// `stall_timeout` measures time since the last progress, while this counts
-    /// consecutive rejected pushes regardless of elapsed time.
+    /// `0` disables the bound: only [`stall_timeout`](Self::stall_timeout) or a
+    /// caller's abort can end a session whose sink rejects everything. The two
+    /// are independent — `stall_timeout` measures time since the last progress,
+    /// while this counts consecutive rejected pushes regardless of elapsed time.
     ///
     /// [`is_aborted`]: crate::DownloadResult::is_aborted
     pub max_unproductive_pushes: u32,
@@ -218,7 +226,7 @@ impl<T> Drop for ReleasePrefetched<T> {
 ///
 /// A sink that rejects more than
 /// [`max_unproductive_pushes`](DownloadOptions::max_unproductive_pushes)
-/// consecutive chunks without accepting a byte ends the driver the same way: the
+/// consecutive pushes without accepting a byte ends the driver the same way: the
 /// session is cancelled, no flush runs, and the download is reported as
 /// incomplete. The `fast-down-api` default of three is what bounds a sink that
 /// never recovers when [`retry_gap`](DownloadOptions::retry_gap) and
