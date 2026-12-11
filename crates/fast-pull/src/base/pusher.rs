@@ -120,11 +120,12 @@ pub trait Pusher: Send + 'static {
     /// **`content.len()` must equal `range.end - range.start`.** Everything below
     /// assumes it: the range is the only record of where the chunk belongs, so a
     /// shorter or longer `content` silently shifts every following byte (or makes
-    /// a sink that indexes by the range panic). The engine does not check it; the
-    /// cache decorators do, with a `debug_assert_eq!` at the top of `push`, and an
-    /// implementation that can afford to should reject the mismatch in release
-    /// builds too (as [`MemPusher`](crate::MemPusher) does) instead of writing a
-    /// truncated or over-long chunk.
+    /// a sink that indexes by the range panic). The engine does not verify this
+    /// before calling `push` (it trusts the range it built); the cache decorators
+    /// check it with a `debug_assert_eq!` at the top of `push` (debug builds
+    /// only), and an implementation that can afford to should reject the
+    /// mismatch in release builds too (as [`MemPusher`](crate::MemPusher) does)
+    /// instead of writing a truncated or over-long chunk.
     ///
     /// # What a partial result promises
     ///
@@ -142,14 +143,16 @@ pub trait Pusher: Send + 'static {
     ///    decorator that is the promise that its next `flush` writes the data it
     ///    kept; the engine records the range as written and moves on.
     ///
-    /// None of the three is verified by the engine. It derives the written
-    /// prefix with a saturating subtraction, so `bytes.len() > content.len()` is
-    /// not reported as a length error but as **zero progress**: the same buffer
-    /// is pushed again with an unchanged offset, and a sink that checks the
-    /// length answers with the same error, so the chunk is retried until
-    /// [`stall_timeout`](crate::multi::DownloadOptions::stall_timeout) ends the
-    /// session. Breaking one shows up as missing or duplicated bytes in the
-    /// destination, not as an error.
+    /// The engine checks the length and suffix parts of requirement 1: a
+    /// `bytes` longer than `content`, or one that is not its suffix, is not used
+    /// as the next payload. The original chunk is retried at the unchanged
+    /// offset and counts as **zero progress**, so a sink that keeps violating
+    /// the contract is bounded by
+    /// [`max_unproductive_pushes`](crate::multi::DownloadOptions::max_unproductive_pushes)
+    /// (when nonzero) or by
+    /// [`stall_timeout`](crate::multi::DownloadOptions::stall_timeout); with
+    /// both zero it is retried forever. Breaking requirement 2 shows up as
+    /// missing or duplicated bytes in the destination, not as an error.
     ///
     /// # What the engine does with a failure
     ///

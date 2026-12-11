@@ -698,7 +698,15 @@ where
                 start = span.end;
                 let _ = ctx.tx.send(Event::PullProgress(ctx.id, span.clone()));
                 ctx.clock.beat();
-                let _ = ctx.tx_push.send((ctx.id, span, chunk)).await;
+                if ctx.tx_push.send((ctx.id, span, chunk)).await.is_err() {
+                    // The write driver is gone, so no chunk can reach the sink
+                    // any more and the span just claimed would be dropped
+                    // silently. Every driver exit path cancels the session
+                    // first, so a closed queue means the session is over; stop
+                    // this worker instead of reading on into a queue nobody
+                    // drains.
+                    return StreamExit::Cancelled;
+                }
                 if last {
                     // The claim consumed the range's end, so the range is
                     // complete: re-read the cursor at the top of the worker loop

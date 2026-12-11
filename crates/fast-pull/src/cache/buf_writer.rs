@@ -102,10 +102,23 @@ impl<P: Pusher> BufWriterPusher<P> {
         // that filled the buffer exactly leaves no capacity, and the next run's
         // first `extend_from_slice` must allocate a fresh buffer.
         let chunk: Bytes = self.buf.split().freeze();
+        // Keep the run itself so a bogus remainder can be replaced instead of
+        // trusted. `Bytes` is reference-counted, so this is a refcount bump.
+        let original = chunk.clone();
         match self.inner.push(&(start..start + len as u64), chunk) {
             Ok(()) => Ok(()),
             Err((e, rem)) => {
-                let written = len.saturating_sub(rem.len());
+                // Clip an over-long remainder to the run it came from, and
+                // reject a non-suffix one: either would otherwise be buffered
+                // past the run and written over the following bytes on the next
+                // flush. An untrusted remainder is treated as zero progress,
+                // keeping the whole original run at `start`.
+                let rem = if rem.len() <= len && original.ends_with(&rem) {
+                    rem
+                } else {
+                    original
+                };
+                let written = len - rem.len();
                 self.buf.extend_from_slice(&rem);
                 self.run_start = start + written as u64;
                 Err(e)
@@ -123,8 +136,8 @@ impl<P: Pusher> Pusher for BufWriterPusher<P> {
 
     fn push(&mut self, range: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
         debug_assert_eq!(
-            bytes.len() as u64,
-            range.end - range.start,
+            Some(bytes.len() as u64),
+            range.end.checked_sub(range.start),
             "push content length must equal the range length"
         );
         if bytes.is_empty() {
@@ -489,6 +502,109 @@ mod tests {
         // generic message) on some targets and abort on others; the constructor
         // checks first so the bad value is named and the panic is deterministic.
         let _ = BufWriterPusher::new(RecordingPusher::default(), usize::MAX);
+    }
+
+    #[test]
+    fn the_testkit_overlong_sink_cannot_grow_the_run() {
+        // The shared `OverlongRemainderSink` returns `bytes.len() + 4`, which is
+        // outside the contract. The run kept for a retry may only cover the
+        // bytes the original chunk accounts for.
+        use crate::utils::testkit::OverlongRemainderSink;
+        let mut bp = BufWriterPusher::new(OverlongRemainderSink, 16);
+        bp.push(&(0..4), Bytes::from_static(b"abcd")).unwrap();
+        assert!(bp.flush().is_err());
+        assert_eq!(
+            bp.buf.len(),
+            4,
+            "the over-long remainder must be clipped to the original run"
+        );
+        assert_eq!(bp.run_start, 0);
+        assert!(bp.buf.len() <= bp.capacity);
+    }
+
+    #[test]
+    fn try_new_reports_an_unallocatable_capacity() {
+        // The fallible constructor must turn the allocation failure into an
+        // error instead of aborting the process. `usize::MAX` is a
+        // `CapacityOverflow` on every target.
+        let err = BufWriterPusher::try_new(RecordingPusher::default(), usize::MAX)
+            .expect_err("an unallocatable capacity must be reported");
+        let _ = err;
+    }
+
+    /// Inner sink that records the range and returns a remainder longer than the
+    /// chunk (and not a suffix of it).
+    #[derive(Clone)]
+    struct OverlongRecordingPusher {
+        log: PushLog,
+    }
+    impl Pusher for OverlongRecordingPusher {
+        type Error = std::io::Error;
+        fn push(
+            &mut self,
+            range: &ProgressEntry,
+            bytes: Bytes,
+        ) -> Result<(), (Self::Error, Bytes)> {
+            self.log
+                .lock()
+                .unwrap()
+                .push((range.start, range.end, bytes.to_vec()));
+            let mut longer = Vec::with_capacity(bytes.len() + 4);
+            longer.extend_from_slice(b"!!!!");
+            longer.extend_from_slice(&bytes);
+            Err((std::io::Error::other("overlong"), Bytes::from(longer)))
+        }
+    }
+
+    #[test]
+    fn an_overlong_remainder_is_clipped_to_the_run() {
+        // A remainder longer than the run (and not its suffix) must not grow
+        // `self.buf` past the run: the next flush may only cover the bytes the
+        // original run accounted for. Before the clip, the bogus tail stayed
+        // buffered and the next flush pushed `0..12` over the following data.
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut bp = BufWriterPusher::new(OverlongRecordingPusher { log: log.clone() }, 1024);
+        bp.push(&(0..4), Bytes::from_static(b"abcd")).unwrap();
+        assert!(bp.flush().is_err());
+        assert!(
+            bp.buf.len() <= bp.capacity,
+            "the retained run must stay within the buffer capacity"
+        );
+        // The retained run is the original chunk, not the bogus 8-byte
+        // remainder: a retry covers exactly [0..4).
+        bp.push(&(4..8), Bytes::from_static(b"efgh")).unwrap();
+        assert!(bp.flush().is_err());
+        let l = log.lock().unwrap();
+        assert_eq!(l.len(), 2);
+        assert_eq!(l[0].0, 0);
+        assert_eq!(l[0].1, 4, "the first attempt covers the original run");
+        assert_eq!(
+            l[1].1, 8,
+            "the retry must stop at the original run's end, not at 12"
+        );
+        drop(l);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "push content length must equal the range length")]
+    fn push_rejects_a_length_mismatch() {
+        // The debug assertion names the violated contract instead of shifting
+        // the following bytes silently. Release builds keep the documented
+        // debug-only check.
+        let mut bp = BufWriterPusher::new(RecordingPusher::default(), 1024);
+        let _ = bp.push(&(0..2), Bytes::from_static(b"abc"));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "push content length must equal the range length")]
+    fn push_rejects_a_reversed_range_without_overflowing() {
+        // `end - start` used to panic with an arithmetic overflow in debug
+        // builds; `checked_sub` makes it the readable contract assertion.
+        let mut bp = BufWriterPusher::new(RecordingPusher::default(), 1024);
+        let range = ProgressEntry { start: 5, end: 3 };
+        let _ = bp.push(&range, Bytes::from_static(b"ab"));
     }
 
     #[test]

@@ -132,6 +132,17 @@ where
                 }
                 let _ = self.tx.send(Event::Pushing(id, spin.clone()));
                 let len_before_push = data.len();
+                // Keep the chunk itself: a sink that returns a remainder
+                // longer than the chunk, or one that is not its suffix, has
+                // violated the contract. That remainder must not become the
+                // next payload — it would be pushed with the unchanged range
+                // and could overwrite the bytes that follow. `Bytes` is
+                // reference-counted, so this is a refcount bump, not a copy.
+                let original = data.clone();
+                // A listener report is progress even when this push returns an
+                // error: a cache decorator can persist a prefix of *another*
+                // cached chunk while evicting, and only the listener sees it.
+                let push_stamp = self.clock.push_stamp();
                 match pusher.push(&spin, data) {
                     Ok(()) => {
                         // A completed write is direct evidence that the session
@@ -155,17 +166,29 @@ where
                             self.token.cancel();
                             return;
                         }
-                        let written = len_before_push.saturating_sub(bytes.len());
-                        data = bytes;
+                        // A remainder longer than the chunk, or one that is not
+                        // its suffix, cannot describe what the sink wrote.
+                        // Treat it as zero progress and retry the original chunk
+                        // at the unchanged offset instead of forwarding a
+                        // payload that breaks the length contract.
+                        let valid = bytes.len() <= len_before_push && original.ends_with(&bytes);
+                        let written = if valid {
+                            len_before_push - bytes.len()
+                        } else {
+                            0
+                        };
+                        data = if valid { bytes } else { original };
                         spin.start += written as u64;
                         // `written > 0` covers both a persisted prefix and a sink
                         // that accepted the whole chunk (an empty remainder makes
                         // `written` the full length): either way bytes moved, so
                         // the stall watchdog must see it and the give-up counter
-                        // resets. A sink that rejected the chunk without
-                        // persisting anything has `written == 0` and must not
-                        // beat.
-                        if written > 0 {
+                        // resets. A listener report covers a decorator that wrote
+                        // bytes belonging to another cached chunk. A sink that
+                        // rejected the chunk without either has `written == 0`
+                        // and must not beat.
+                        let reported = self.clock.push_stamp() != push_stamp;
+                        if written > 0 || reported {
                             self.clock.beat();
                             unproductive = 0;
                         } else {
@@ -351,6 +374,7 @@ mod tests {
     use super::*;
     use crate::ProgressListener;
     use std::sync::Arc;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Persists one byte, hands the tail back, and cancels the session so the
@@ -1089,6 +1113,258 @@ mod tests {
             "`0` must not impose the default bound"
         );
         assert!(token.is_cancelled(), "the sink cancelled the session");
+    }
+
+    /// Records every push and returns a remainder longer than the chunk, which
+    /// violates the `Pusher::push` contract.
+    type OverlongPushLog = Arc<Mutex<Vec<(u64, u64, Vec<u8>)>>>;
+
+    struct OverlongPush {
+        pushes: OverlongPushLog,
+    }
+
+    impl Pusher for OverlongPush {
+        type Error = std::io::Error;
+
+        fn set_listener(&mut self, _: ProgressListener) {}
+
+        fn push(
+            &mut self,
+            range: &ProgressEntry,
+            bytes: Bytes,
+        ) -> Result<(), (Self::Error, Bytes)> {
+            self.pushes
+                .lock()
+                .unwrap()
+                .push((range.start, range.end, bytes.to_vec()));
+            let mut longer = Vec::with_capacity(bytes.len() + 2);
+            longer.extend_from_slice(&bytes);
+            longer.extend_from_slice(b"!!");
+            Err((std::io::Error::other("overlong"), Bytes::from(longer)))
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            panic!("giving up on a contract-violating sink must not flush it");
+        }
+    }
+
+    #[test]
+    fn an_overlong_remainder_is_retried_as_the_original_chunk() {
+        // The engine used to replace its payload with the longer remainder while
+        // keeping the old range, violating its own length contract and growing
+        // the buffer on every retry. It must keep the original chunk and offset,
+        // count the attempt as zero progress, and let the bound end the session.
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let guard = FlushGuard::new();
+        let pushes = Arc::new(Mutex::new(Vec::new()));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            retry_gap: Duration::ZERO,
+            stall_timeout: Duration::ZERO,
+            max_unproductive_pushes: 1,
+        };
+        let mut first = true;
+        ctx.run(
+            OverlongPush {
+                pushes: pushes.clone(),
+            },
+            || {
+                if std::mem::take(&mut first) {
+                    Received::Item((0, 0..10, Bytes::from_static(b"0123456789")))
+                } else {
+                    Received::Closed
+                }
+            },
+        );
+
+        let pushes = pushes.lock().unwrap();
+        assert_eq!(
+            pushes.len(),
+            2,
+            "one tolerated attempt and the one that ends"
+        );
+        for (start, end, bytes) in pushes.iter() {
+            assert_eq!((*start, *end), (0, 10), "the range must stay unchanged");
+            assert_eq!(
+                &bytes[..],
+                b"0123456789",
+                "the engine must retry the original chunk, not the longer remainder"
+            );
+        }
+        drop(pushes);
+        assert!(token.is_cancelled(), "the bound must end the session");
+    }
+
+    /// Reports a listener-style write and then rejects the chunk without
+    /// accepting it, cancelling the session after `quit_after` attempts.
+    struct ProgressThenReject {
+        clock: Arc<ProgressClock>,
+        pushes: Arc<AtomicUsize>,
+        quit_after: usize,
+        token: CancellationToken,
+    }
+
+    impl Pusher for ProgressThenReject {
+        type Error = std::io::Error;
+
+        fn set_listener(&mut self, _: ProgressListener) {}
+
+        fn push(&mut self, _: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            let attempt = self.pushes.fetch_add(1, Ordering::SeqCst) + 1;
+            // A cache decorator persisting a prefix of another cached chunk
+            // reports it through the listener, even though the chunk handed to
+            // `push` comes back untouched.
+            self.clock.push_beat();
+            if attempt >= self.quit_after {
+                self.token.cancel();
+            }
+            Err((std::io::Error::other("rejected"), bytes))
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            panic!("a rejected push must not be followed by a flush here");
+        }
+    }
+
+    #[test]
+    fn a_listener_report_resets_the_zero_progress_bound() {
+        // Without the push stamp, a cache decorator's eviction progress was
+        // invisible to the driver: every caller chunk came back whole, so
+        // `written == 0` and the bound killed a sink that was still writing.
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let guard = FlushGuard::new();
+        let pushes = Arc::new(AtomicUsize::new(0));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            retry_gap: Duration::ZERO,
+            stall_timeout: Duration::ZERO,
+            // Without the listener report this would end on the second attempt.
+            max_unproductive_pushes: 1,
+        };
+        let mut first = true;
+        ctx.run(
+            ProgressThenReject {
+                clock: clock.clone(),
+                pushes: pushes.clone(),
+                quit_after: 4,
+                token: token.clone(),
+            },
+            || {
+                if std::mem::take(&mut first) {
+                    Received::Item((0, 0..10, Bytes::from_static(b"0123456789")))
+                } else {
+                    Received::Closed
+                }
+            },
+        );
+
+        assert_eq!(
+            pushes.load(Ordering::SeqCst),
+            4,
+            "each listener report must reset the zero-progress count"
+        );
+        assert!(
+            token.is_cancelled(),
+            "the sink cancelled the session itself"
+        );
+    }
+
+    /// Rejects every push with a permanent error and an empty remainder.
+    struct PermanentEmptyRemainder {
+        pushes: Arc<AtomicUsize>,
+    }
+
+    impl Pusher for PermanentEmptyRemainder {
+        type Error = std::io::Error;
+
+        fn set_listener(&mut self, _: ProgressListener) {}
+
+        fn push(&mut self, _: &ProgressEntry, _: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            self.pushes.fetch_add(1, Ordering::SeqCst);
+            Err((
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "a range this sink can never accept",
+                ),
+                Bytes::new(),
+            ))
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            panic!("a permanent error must skip the final flush");
+        }
+    }
+
+    #[test]
+    fn an_irrecoverable_error_with_an_empty_remainder_still_cancels() {
+        // An empty remainder normally means "the whole chunk was accepted", but
+        // a permanent error is checked first: the session is cancelled and the
+        // accepted chunk is discarded with the rest of the buffer.
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let guard = FlushGuard::new();
+        let pushes = Arc::new(AtomicUsize::new(0));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            retry_gap: Duration::ZERO,
+            stall_timeout: Duration::ZERO,
+            max_unproductive_pushes: 0,
+        };
+        let mut first = true;
+        ctx.run(
+            PermanentEmptyRemainder {
+                pushes: pushes.clone(),
+            },
+            || {
+                if std::mem::take(&mut first) {
+                    Received::Item((0, 0..10, Bytes::from_static(b"0123456789")))
+                } else {
+                    Received::Closed
+                }
+            },
+        );
+
+        assert_eq!(
+            pushes.load(Ordering::SeqCst),
+            1,
+            "a permanent error is not retried"
+        );
+        assert!(token.is_cancelled());
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::PushError(..)))
+                .count(),
+            1
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Flushing)),
+            "the final flush must be skipped: {events:?}"
+        );
     }
 
     /// Blocks for a whole multiple of the stall window inside `flush`, then

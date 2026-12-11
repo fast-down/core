@@ -106,32 +106,37 @@ pub(super) fn insert_chunk(
 }
 
 /// Re-buffer the tail an inner `push` refused, at the offset just past the
-/// bytes it did write. `total_len` is the length of the chunk that was pushed.
+/// bytes it did write. `total_len` is the length of the chunk that was pushed,
+/// and `original` is that chunk itself.
 ///
-/// A `rem` longer than `total_len` is outside the trait contract (the engine
-/// reads it as zero progress), but it must not corrupt the cache: `written` is
-/// zero then, and inserting the whole thing at `start` would cover whatever is
-/// cached after this chunk. The tail is clipped to the bytes this chunk can
-/// still account for, so the over-long part is discarded.
+/// The remainder is trusted only when it is a suffix of `original` (and no
+/// longer than it): that is the trait contract. Anything else — an over-long
+/// remainder, or one that is not a suffix — cannot describe what the sink
+/// wrote. `written` is then zero and the **original** chunk is re-buffered at
+/// `start`, so the retry rewrites the chunk instead of storing bogus bytes over
+/// the following range. Slicing by `Bytes` keeps a valid remainder zero-copy.
 pub fn rebuffer_tail(
     cache: &mut BTreeMap<u64, Bytes>,
     cache_size: &mut usize,
     start: u64,
     total_len: usize,
+    original: &Bytes,
     rem: Bytes,
 ) {
     if rem.is_empty() {
         return;
     }
-    let written = total_len.saturating_sub(rem.len());
-    // `total_len - written` is `min(total_len, rem.len())`. Slicing by `Bytes`
-    // keeps the remainder zero-copy, and keeping it <= the chunk's own length
-    // is what stops it from reaching into the next cached chunk.
-    let rem = if rem.len() > total_len {
-        rem.slice(..total_len)
-    } else {
+    let rem = if rem.len() <= total_len && original.ends_with(&rem) {
         rem
+    } else {
+        // Contract violation: nothing can be assumed written, so keep the
+        // whole chunk at its original offset.
+        original.clone()
     };
+    // `total_len - rem.len()` is the bytes the sink persisted. Slicing by
+    // `Bytes` keeps the remainder zero-copy, and keeping it <= the chunk's own
+    // length is what stops it from reaching into the next cached chunk.
+    let written = total_len - rem.len();
     // The tail is just another chunk at the shifted offset: routing it through
     // `insert_chunk` clips any cached entry it lands on instead of leaving two
     // entries over the same offsets (which an eviction order would then decide
@@ -243,15 +248,15 @@ mod tests {
     fn rebuffer_tail_cannot_leave_two_entries_over_one_offset() {
         // A pusher that returns a remainder longer than the chunk it was pushed
         // with is outside the trait contract (the engine reads that as zero
-        // progress and retries), but the cache must not answer by storing
-        // overlapping entries: eviction would then pick one by accident and
-        // `cache_size` would count both. The over-long part is discarded, so the
-        // tail can only cover the chunk it came from.
+        // progress and retries). The cache must not store the bogus tail: the
+        // original chunk is kept at its own offset, so eviction can never write
+        // the over-long bytes over the following chunk.
         let mut cache = BTreeMap::new();
         let mut cache_size = 0;
         insert_chunk(&mut cache, &mut cache_size, 0, bb("abcd"));
         insert_chunk(&mut cache, &mut cache_size, 4, bb("efgh"));
-        rebuffer_tail(&mut cache, &mut cache_size, 0, 4, bb("zzzzzz"));
+        let original = bb("abcd");
+        rebuffer_tail(&mut cache, &mut cache_size, 0, 4, &original, bb("zzzzzz"));
 
         assert_eq!(
             cache.keys().copied().collect::<Vec<_>>(),
@@ -259,33 +264,57 @@ mod tests {
             "the over-long tail must not reach into the adjacent entry"
         );
         assert_eq!(cache[&0].len(), 4);
-        assert!(cache[&0].iter().all(|&b| b == b'z'));
+        assert_eq!(
+            &cache[&0][..],
+            b"abcd",
+            "an untrusted remainder must not replace the original chunk"
+        );
         assert_eq!(&cache[&4][..], b"efgh", "the next chunk must stay intact");
         assert_accounted(&cache, cache_size);
         assert_eq!(cache_size, 8);
     }
 
     #[test]
-    fn rebuffer_tail_clips_a_non_suffix_remainder_to_the_chunk_it_retries() {
-        // The bogus remainder need not start with the chunk's bytes; only its
-        // length matters. A tail longer than the chunk is clipped at `total_len`,
-        // so a rebuffer at a non-zero start cannot create a run that swallows the
-        // gap or a later entry either.
+    fn rebuffer_tail_replaces_a_non_suffix_remainder_with_the_original_chunk() {
+        // A remainder of the right length that is not a suffix cannot describe
+        // what the sink wrote. The cache keeps the original chunk instead of
+        // writing the bogus bytes over it.
         let mut cache = BTreeMap::new();
         let mut cache_size = 0;
         insert_chunk(&mut cache, &mut cache_size, 10, bb("wxyz"));
         insert_chunk(&mut cache, &mut cache_size, 20, bb("QRST"));
-        rebuffer_tail(&mut cache, &mut cache_size, 10, 4, bb("0123456789"));
+        let original = bb("wxyz");
+        rebuffer_tail(&mut cache, &mut cache_size, 10, 4, &original, bb("0123"));
 
         assert_eq!(
             cache.keys().copied().collect::<Vec<_>>(),
             vec![10, 20],
-            "the clipped tail must stay inside [10, 14)"
+            "the untrusted tail must stay inside [10, 14)"
         );
-        assert_eq!(&cache[&10][..], b"0123");
+        assert_eq!(
+            &cache[&10][..],
+            b"wxyz",
+            "a non-suffix remainder must not replace the original chunk"
+        );
         assert_eq!(&cache[&20][..], b"QRST");
         assert_accounted(&cache, cache_size);
         assert_eq!(cache_size, 8);
+    }
+
+    #[test]
+    fn rebuffer_tail_keeps_a_valid_suffix_at_the_shifted_offset() {
+        // The contract-abiding case: the first two bytes were written, so only
+        // the two-byte tail is re-buffered at offset 2. (The evicted chunk is no
+        // longer in the cache, which is why no prefix entry remains.)
+        let mut cache = BTreeMap::new();
+        let mut cache_size = 0;
+        let original = bb("abcd");
+        rebuffer_tail(&mut cache, &mut cache_size, 0, 4, &original, bb("cd"));
+
+        assert_eq!(cache.keys().copied().collect::<Vec<_>>(), vec![2]);
+        assert_eq!(&cache[&2][..], b"cd");
+        assert_accounted(&cache, cache_size);
+        assert_eq!(cache_size, 2);
     }
 
     #[test]
@@ -293,7 +322,8 @@ mod tests {
         let mut cache = BTreeMap::new();
         let mut cache_size = 0;
         insert_chunk(&mut cache, &mut cache_size, 0, bb("abcd"));
-        rebuffer_tail(&mut cache, &mut cache_size, 0, 4, Bytes::new());
+        let original = bb("abcd");
+        rebuffer_tail(&mut cache, &mut cache_size, 0, 4, &original, Bytes::new());
         assert_eq!(cache_size, 4);
         assert_accounted(&cache, cache_size);
     }

@@ -113,6 +113,9 @@ impl<P: Pusher> CacheMergePusher<P> {
                 let end = start + total_len as u64;
                 let range = start..end;
                 self.cache_size -= total_len;
+                // Keep the merged run so a contract-violating remainder can be
+                // replaced with the original bytes instead of being trusted.
+                let original = chunk.clone();
                 if let Err((e, ret_bytes)) = self.inner.push(&range, chunk) {
                     err = Some(e);
                     rebuffer_tail(
@@ -120,6 +123,7 @@ impl<P: Pusher> CacheMergePusher<P> {
                         &mut self.cache_size,
                         start,
                         total_len,
+                        &original,
                         ret_bytes,
                     );
                 }
@@ -142,8 +146,8 @@ impl<P: Pusher> Pusher for CacheMergePusher<P> {
 
     fn push(&mut self, range: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
         debug_assert_eq!(
-            bytes.len() as u64,
-            range.end - range.start,
+            Some(bytes.len() as u64),
+            range.end.checked_sub(range.start),
             "push content length must equal the range length"
         );
         if bytes.is_empty() {
@@ -402,5 +406,22 @@ mod tests {
         assert!(p.flush().is_err(), "the sink never accepts a full chunk");
 
         assert!(p.flush().is_err(), "the sink never accepts a full chunk");
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "push content length must equal the range length")]
+    fn push_rejects_a_length_mismatch() {
+        let mut p = CacheMergePusher::new(RecordingSink::new(), 100, 0);
+        let _ = p.push(&(0..2), bb("abc"));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "push content length must equal the range length")]
+    fn push_rejects_a_reversed_range_without_overflowing() {
+        let mut p = CacheMergePusher::new(RecordingSink::new(), 100, 0);
+        let range = ProgressEntry { start: 5, end: 3 };
+        let _ = p.push(&range, bb("ab"));
     }
 }

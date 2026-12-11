@@ -126,9 +126,6 @@ impl Pusher for StdFilePusher {
     }
 
     fn push(&mut self, range: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
-        if bytes.is_empty() {
-            return Ok(());
-        }
         let start = range.start;
         // Mirror `MmapFilePusher`: a range past a known size or whose length
         // disagrees with the payload is a caller contract violation. The engine
@@ -151,6 +148,13 @@ impl Pusher for StdFilePusher {
                 ),
                 bytes,
             ));
+        }
+        // A zero-length push is a no-op, like it is for every sink, but only
+        // after the range check: an empty payload must not make an invalid
+        // (reversed or out-of-file) range acceptable. `MemPusher` checks first
+        // too.
+        if bytes.is_empty() {
+            return Ok(());
         }
         if let Err(e) = self.write_at(start, &bytes) {
             let written_len = match self.p {
@@ -255,6 +259,17 @@ mod tests {
             .await
             .unwrap();
         pusher.push(&(0..0), Bytes::new()).unwrap();
+        // An empty payload must not bypass the range check: a reversed or
+        // mismatched range is still a contract violation.
+        let reversed = ProgressEntry { start: 5, end: 3 };
+        assert!(
+            pusher.push(&reversed, Bytes::new()).is_err(),
+            "a reversed range must be refused even with an empty payload"
+        );
+        assert!(
+            pusher.push(&(0..5), Bytes::new()).is_err(),
+            "an empty payload for a non-empty range must be refused"
+        );
     }
 
     #[tokio::test]

@@ -81,8 +81,18 @@ impl<P: Pusher> CacheDirectPusher<P> {
                 self.cache_size -= len;
                 total_len -= len;
                 let range = start..start + len as u64;
+                // Keep the chunk so a contract-violating remainder can be
+                // replaced with the original bytes instead of being trusted.
+                let original = chunk.clone();
                 if let Err((e, ret_bytes)) = self.inner.push(&range, chunk) {
-                    rebuffer_tail(&mut self.cache, &mut self.cache_size, start, len, ret_bytes);
+                    rebuffer_tail(
+                        &mut self.cache,
+                        &mut self.cache_size,
+                        start,
+                        len,
+                        &original,
+                        ret_bytes,
+                    );
                     return Err(e);
                 }
                 start += len as u64;
@@ -104,8 +114,8 @@ impl<P: Pusher> Pusher for CacheDirectPusher<P> {
 
     fn push(&mut self, range: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
         debug_assert_eq!(
-            bytes.len() as u64,
-            range.end - range.start,
+            Some(bytes.len() as u64),
+            range.end.checked_sub(range.start),
             "push content length must equal the range length"
         );
         if bytes.is_empty() {
@@ -357,5 +367,22 @@ mod tests {
         assert!(p.flush().is_err(), "the sink never accepts a full chunk");
 
         assert!(p.flush().is_err(), "the sink never accepts a full chunk");
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "push content length must equal the range length")]
+    fn push_rejects_a_length_mismatch() {
+        let mut p = CacheDirectPusher::new(RecordingSink::new(), 100, 0);
+        let _ = p.push(&(0..2), bb("abc"));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "push content length must equal the range length")]
+    fn push_rejects_a_reversed_range_without_overflowing() {
+        let mut p = CacheDirectPusher::new(RecordingSink::new(), 100, 0);
+        let range = ProgressEntry { start: 5, end: 3 };
+        let _ = p.push(&range, bb("ab"));
     }
 }

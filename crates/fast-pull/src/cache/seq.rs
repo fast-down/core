@@ -71,8 +71,18 @@ impl<P: Pusher> CacheSeqPusher<P> {
             let chunk_len = chunk.len();
             let next_pos = start + chunk_len as u64;
             self.cache_size -= chunk_len;
+            // Keep the chunk so a contract-violating remainder can be replaced
+            // with the original bytes instead of being trusted.
+            let original = chunk.clone();
             if let Err((e, ret)) = self.inner.push(&(start..next_pos), chunk) {
-                rebuffer_tail(&mut self.cache, &mut self.cache_size, start, chunk_len, ret);
+                rebuffer_tail(
+                    &mut self.cache,
+                    &mut self.cache_size,
+                    start,
+                    chunk_len,
+                    &original,
+                    ret,
+                );
                 return Err(e);
             }
             expected = Some(next_pos);
@@ -90,8 +100,8 @@ impl<P: Pusher> Pusher for CacheSeqPusher<P> {
 
     fn push(&mut self, range: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
         debug_assert_eq!(
-            bytes.len() as u64,
-            range.end - range.start,
+            Some(bytes.len() as u64),
+            range.end.checked_sub(range.start),
             "push content length must equal the range length"
         );
         if bytes.is_empty() {
@@ -257,10 +267,11 @@ mod tests {
     #[test]
     fn overlong_remainder_is_clipped_instead_of_overwriting_the_neighbour() {
         // A sink that returns a remainder longer than the chunk it was pushed
-        // with is outside the contract, but the decorator must not answer by
-        // letting the bogus tail cover the next cached chunk: `flush` evicts
-        // [0..10), the sink hands back 14 bytes, and the cache may only keep the
-        // 10 bytes that chunk accounts for. [10..20) has to survive untouched.
+        // with is outside the contract. The decorator must not let the bogus
+        // tail cover the next cached chunk: `flush` evicts [0..10), the sink
+        // hands back 14 bytes, and the cache may only keep the 10 bytes that
+        // chunk accounts for — the original chunk itself, because a remainder
+        // that is not a suffix cannot describe what was written.
         let mut p = CacheSeqPusher::new(OverlongRemainderSink, 1024, 0);
         p.push(&(0..10), bb(&"A".repeat(10))).unwrap();
         p.push(&(10..20), bb(&"B".repeat(10))).unwrap();
@@ -279,6 +290,11 @@ mod tests {
             p.cache[&0].len(),
             10,
             "the tail must be clipped to the retried chunk's length"
+        );
+        assert_eq!(
+            &p.cache[&0][..],
+            &[b'A'; 10][..],
+            "the original chunk must be kept, not the bogus remainder"
         );
         assert_eq!(
             &p.cache[&10][..],
@@ -395,5 +411,22 @@ mod tests {
         let (_, ret) = p.push(&(30..40), bb(&"B".repeat(10))).unwrap_err();
         assert_eq!(ret.len(), 10, "the next chunk must not be buffered");
         assert_eq!(p.cache_size, 30, "only the retained chunk is buffered");
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "push content length must equal the range length")]
+    fn push_rejects_a_length_mismatch() {
+        let mut p = CacheSeqPusher::new(RecordingSink::new(), 100, 0);
+        let _ = p.push(&(0..2), bb("abc"));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "push content length must equal the range length")]
+    fn push_rejects_a_reversed_range_without_overflowing() {
+        let mut p = CacheSeqPusher::new(RecordingSink::new(), 100, 0);
+        let range = ProgressEntry { start: 5, end: 3 };
+        let _ = p.push(&range, bb("ab"));
     }
 }

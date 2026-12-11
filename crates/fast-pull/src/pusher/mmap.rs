@@ -93,9 +93,6 @@ impl Pusher for MmapFilePusher {
     }
 
     fn push(&mut self, range: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
-        if bytes.is_empty() {
-            return Ok(());
-        }
         // Convert once, then let `get_mut` answer the bounds question: a range
         // past `usize` (a 32-bit target), reversed, or past the mapping is all
         // `None`. The payload length is the one check left.
@@ -116,6 +113,12 @@ impl Pusher for MmapFilePusher {
                 bytes,
             ));
         };
+        // A zero-length push is a no-op, like it is for every sink, but only
+        // after the range check: an empty payload must not make an invalid
+        // range acceptable. `MemPusher` checks first too.
+        if bytes.is_empty() {
+            return Ok(());
+        }
         slice.copy_from_slice(&bytes);
         if let Some(l) = &mut self.listener {
             l(range.clone());
@@ -219,6 +222,24 @@ mod tests {
 
         // A range whose length disagrees with the payload is refused too.
         assert!(pusher.push(&(0..2), Bytes::from_static(b"abc")).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_empty_push_is_a_noop_but_validates_the_range() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut pusher = MmapFilePusher::new(temp_file.reopen().unwrap().into(), 10, false)
+            .await
+            .unwrap();
+        pusher.push(&(0..0), Bytes::new()).unwrap();
+        let reversed = ProgressEntry { start: 5, end: 3 };
+        assert!(
+            pusher.push(&reversed, Bytes::new()).is_err(),
+            "a reversed range must be refused even with an empty payload"
+        );
+        assert!(
+            pusher.push(&(0..5), Bytes::new()).is_err(),
+            "an empty payload for a non-empty range must be refused"
+        );
     }
 
     #[tokio::test]

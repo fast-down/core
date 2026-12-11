@@ -174,7 +174,10 @@ impl Pusher for PartialSink {
             .unwrap()
             .push((range.clone(), bytes.clone()));
         if !self.partial.swap(true, Ordering::SeqCst) {
-            let rem = bytes.slice(2..);
+            // A chunk shorter than two bytes still has a valid "written" prefix
+            // (possibly empty); slicing at 2 unconditionally would panic in the
+            // helper and look like a failure of the code under test.
+            let rem = bytes.slice(2.min(bytes.len())..);
             return Err((std::io::Error::other("partial"), rem));
         }
         Ok(())
