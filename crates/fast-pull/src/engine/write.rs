@@ -344,9 +344,15 @@ where
                     // window has run out too, but the end was the caller's
                     // decision: reporting `Stalled` here would claim the engine
                     // gave up on its own, exactly the distinction the event is
-                    // for. The check at the top of the loop cannot see that
-                    // abort because it happened after that check.
+                    // for. `DownloadResult::abort` also claims the guard before
+                    // cancelling the token, which closes the narrower race; this
+                    // check covers a token cancelled directly by the sink (the
+                    // shape tests use) and any engine-side cancel.
                     if self.token.is_cancelled() {
+                        self.guard.abort();
+                        return;
+                    }
+                    if !self.guard.stall_after_flush() {
                         return;
                     }
                     // Same report the watchdog makes, and for the same reason:

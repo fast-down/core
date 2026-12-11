@@ -211,9 +211,13 @@ pub enum Event {
     /// Two phases can raise it, with different meanings for "no progress": the
     /// pull side stopped delivering (no accepted chunk and no completed push for
     /// the window), or every chunk had already arrived and the final flush
-    /// persisted nothing for the window (a full disk, a dead device). A caller's
-    /// [`abort`](crate::RunHandle::abort) never produces it, even when it
-    /// lands inside a blocking flush.
+    /// persisted nothing for the window (a full disk, a dead device).
+    ///
+    /// A caller's [`abort`](crate::RunHandle::abort) does not itself produce it:
+    /// the abort claims the session's end-of-run decision before cancelling, so
+    /// a flush that was about to report `Stalled` sees the claim and returns
+    /// without reporting. An abort that races a decision the engine has already
+    /// taken may observe that `Stalled`, but the abort did not produce it.
     ///
     /// Bytes the sink already accepted stay in the `.part`, so a later resume
     /// continues from the recorded progress; bytes that were only buffered and

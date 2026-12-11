@@ -23,14 +23,20 @@ use tokio_util::sync::CancellationToken;
 /// writer already began flushing.
 ///
 /// A single atomic phase closes that window. Every transition is a
-/// compare-and-swap out of [`RUNNING`](Self::RUNNING), so exactly one side wins:
+/// compare-and-swap out of [`RUNNING`](Self::RUNNING) (or, for a caller's abort,
+/// out of the phase it finds), so exactly one side wins:
 ///
 /// * [`begin_flush`](Self::begin_flush) (`running` → `flushing`) — the writer
 ///   owns the sink; the watchdog must leave the session alone.
 /// * [`stall`](Self::stall) (`running` → `stalled`) — the watchdog cancels the
 ///   session; the writer must not flush bytes nobody will finalise.
+/// * [`stall_after_flush`](Self::stall_after_flush) (`flushing` → `stalled`) —
+///   the flush gave up on its own window; it may report `Stalled`.
+/// * [`abort`](Self::abort) (`running` or `flushing` → `aborted`) — a caller's
+///   `abort()` claimed the end of the session; neither the watchdog nor the
+///   flush may report it as an engine stall.
 ///
-/// The state is never reset: both decisions are final for one session.
+/// The state is never reset: every decision is final for one session.
 #[derive(Debug)]
 pub struct FlushGuard {
     state: AtomicU8,
@@ -41,8 +47,10 @@ impl FlushGuard {
     pub const RUNNING: u8 = 0;
     /// The write driver entered the final flush.
     pub const FLUSHING: u8 = 1;
-    /// The watchdog judged the session stalled and cancels it.
+    /// The engine judged the session stalled and cancels it.
     pub const STALLED: u8 = 2;
+    /// A caller called [`abort`](crate::DownloadResult::abort).
+    pub const ABORTED: u8 = 3;
 
     /// Start with no decision taken.
     #[must_use]
@@ -55,10 +63,10 @@ impl FlushGuard {
     /// Claim the final flush for the write driver.
     ///
     /// Returns `false` when the decision already went the other way: the
-    /// watchdog stalled the session, so the buffered bytes are being discarded
-    /// and there is nothing left to finalise. A successful claim makes every
-    /// later [`stall`](Self::stall) fail, so the watchdog cannot cancel a flush
-    /// that is already running.
+    /// watchdog stalled the session, or the caller aborted, so the buffered
+    /// bytes are being discarded and there is nothing left to finalise. A
+    /// successful claim makes every later [`stall`](Self::stall) fail, so the
+    /// watchdog cannot cancel a flush that is already running.
     pub fn begin_flush(&self) -> bool {
         self.state
             .compare_exchange(
@@ -74,7 +82,8 @@ impl FlushGuard {
     ///
     /// Returns `false` when the write driver already entered the final flush
     /// (the pull side is done and only the sink's own flush is left, which the
-    /// guard must not cut short) or when this watchdog already fired.
+    /// guard must not cut short), when a caller aborted, or when this watchdog
+    /// already fired.
     pub fn stall(&self) -> bool {
         self.state
             .compare_exchange(
@@ -84,6 +93,49 @@ impl FlushGuard {
                 Ordering::Acquire,
             )
             .is_ok()
+    }
+
+    /// Claim the stall for a flush that gave up on its own window.
+    ///
+    /// Only succeeds while this flush owns the session (`flushing`): a caller
+    /// abort that landed first turned the phase into `aborted`, and the flush
+    /// must then return without reporting `Stalled`. The watchdog's own
+    /// [`stall`](Self::stall) cannot race this claim because it only fires from
+    /// `running`.
+    pub fn stall_after_flush(&self) -> bool {
+        self.state
+            .compare_exchange(
+                Self::FLUSHING,
+                Self::STALLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Record a caller's `abort()`.
+    ///
+    /// This claims the end of the session before the caller cancels the token,
+    /// so a flush or watchdog that is about to report `Stalled` loses the claim
+    /// and stays silent. A stall the engine already decided is left alone: the
+    /// abort did not cause that end.
+    pub fn abort(&self) {
+        let _ = self
+            .state
+            .compare_exchange(
+                Self::RUNNING,
+                Self::ABORTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .or_else(|_| {
+                self.state.compare_exchange(
+                    Self::FLUSHING,
+                    Self::ABORTED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+            });
     }
 
     /// The current phase, for tests.
@@ -219,6 +271,34 @@ mod tests {
             "the watchdog must not cancel a session whose final flush is running"
         );
         assert_eq!(guard.state(), FlushGuard::FLUSHING);
+    }
+
+    #[tokio::test]
+    async fn a_caller_abort_wins_over_the_watchdog() {
+        // The caller claims the end of the session before cancelling the token.
+        // A watchdog that wakes with an idle clock afterwards must not report
+        // `Stalled`: the engine did not decide this end.
+        let guard = Arc::new(FlushGuard::new());
+        guard.abort();
+        let fired = run_watchdog(guard.clone(), CancellationToken::new()).await;
+        assert!(!fired, "a caller abort must not be reported as a stall");
+        assert_eq!(guard.state(), FlushGuard::ABORTED);
+    }
+
+    #[tokio::test]
+    async fn an_abort_after_the_flush_claim_blocks_the_flush_stall() {
+        // The flush already owns the session; the caller aborts while the sink
+        // is inside `flush()`. The flush's own stall claim must fail, so it
+        // cannot report the end as an engine timeout.
+        let guard = FlushGuard::new();
+        assert!(guard.begin_flush(), "the writer claims a fresh session");
+        guard.abort();
+        assert_eq!(guard.state(), FlushGuard::ABORTED);
+        assert!(
+            !guard.stall_after_flush(),
+            "a caller abort must suppress the flush's `Stalled`"
+        );
+        assert!(!guard.stall(), "the watchdog must lose to the abort too");
     }
 
     #[tokio::test]

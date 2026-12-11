@@ -363,9 +363,9 @@ pub fn download_single<R: Puller, W: Pusher>(
         watch_stop,
         clock,
         options.stall_timeout,
-        flush_guard,
+        flush_guard.clone(),
     );
-    DownloadResult::new(event_chain, None, token, None)
+    DownloadResult::with_guard(event_chain, None, token, None, flush_guard)
 }
 
 #[cfg(test)]

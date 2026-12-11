@@ -119,7 +119,12 @@ pub enum Event<RE, WE> {
     /// progress": the stall watchdog, when no chunk was accepted and no push
     /// completed for the whole window, and the final flush, when every chunk had
     /// been pulled but the sink persisted nothing for the window (a full disk, a
-    /// dead device). A caller's [`abort`](crate::DownloadResult::abort) never
-    /// emits it, even when it lands inside a blocking `Pusher::flush`.
+    /// dead device).
+    ///
+    /// A caller's [`abort`](crate::DownloadResult::abort) does not itself emit
+    /// it: the abort claims the session's end-of-run decision before cancelling,
+    /// so a flush that was about to report `Stalled` sees the claim and returns
+    /// without reporting. An abort that races a decision the engine has already
+    /// taken may observe that `Stalled`, but the abort did not produce it.
     Stalled(core::time::Duration),
 }

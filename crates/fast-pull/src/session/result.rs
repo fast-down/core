@@ -1,6 +1,7 @@
 //! The cheaply cloneable session handle and the shared state it points at.
 
 use crate::Event;
+use crate::session::watch::FlushGuard;
 use crate::utils::ForceSend;
 use crossfire::{MAsyncRx, mpmc};
 use fast_steal::{Executor, TaskQueue};
@@ -50,6 +51,12 @@ where
     /// notify per handle. Cancellation is terminal: once cancelled it never
     /// clears, so `is_aborted` stays `true` for the rest of the session.
     abort_token: CancellationToken,
+    /// The flush/stall decision shared with the session's watchdog and write
+    /// driver. [`abort`](Self::abort) claims it before cancelling the token, so
+    /// a flush or watchdog that is about to report `Stalled` loses the claim
+    /// instead of attributing the end to the engine. `None` for a handle built
+    /// by the test-only [`DownloadResult::new_for_tests`], which spawns no tasks.
+    flush_guard: Option<Arc<FlushGuard>>,
 }
 
 impl<E, RE, WE> fmt::Debug for DownloadResultInner<E, RE, WE>
@@ -79,7 +86,14 @@ where
     /// Every worker, the write driver and the pull side observe it at their next
     /// cancellation point; this call does not wait for them and cannot interrupt
     /// a `push` or `flush` already in progress.
+    ///
+    /// The flush/stall decision is claimed first, so a flush or stall watchdog
+    /// that is about to report [`Event::Stalled`] sees the caller's abort and
+    /// stays silent: the engine did not decide this end.
     pub fn abort(&self) {
+        if let Some(guard) = &self.flush_guard {
+            guard.abort();
+        }
         self.abort_token.cancel();
     }
 
@@ -214,6 +228,26 @@ where
                 task_queue,
                 min_chunk_size,
                 abort_token,
+                flush_guard: None,
+            })),
+        }
+    }
+
+    /// Construct a handle that shares the session's flush/stall decision.
+    pub(crate) fn with_guard(
+        event_chain: MAsyncRx<mpmc::List<Event<RE, WE>>>,
+        task_queue: Option<(E, TaskQueue<E::Handle>)>,
+        abort_token: CancellationToken,
+        min_chunk_size: Option<Arc<AtomicU64>>,
+        flush_guard: Arc<FlushGuard>,
+    ) -> Self {
+        Self {
+            inner: ForceSend::new(Arc::new(DownloadResultInner {
+                event_chain,
+                task_queue,
+                min_chunk_size,
+                abort_token,
+                flush_guard: Some(flush_guard),
             })),
         }
     }
@@ -255,6 +289,10 @@ where
     /// cancellation point. This does not wait for them: a `push` or `flush`
     /// already in progress runs to completion (and its listener may still fire),
     /// and the sink is dropped once the driver observes the signal.
+    ///
+    /// The abort is also recorded in the session's flush/stall decision, so a
+    /// flush or stall watchdog that is about to report [`Event::Stalled`] sees
+    /// it and stays silent: the engine did not decide this end.
     ///
     /// Safe to call multiple times and safe to call while other clones of the
     /// owning [`DownloadResult`] are still alive. The implicit drop-based

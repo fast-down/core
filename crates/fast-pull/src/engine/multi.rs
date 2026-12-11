@@ -446,14 +446,15 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
         watch_stop,
         clock,
         options.stall_timeout,
-        flush_guard,
+        flush_guard.clone(),
     );
 
-    DownloadResult::new(
+    DownloadResult::with_guard(
         event_chain,
         Some((executor, task_queue)),
         token,
         Some(min_chunk_size),
+        flush_guard,
     )
 }
 
