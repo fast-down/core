@@ -52,11 +52,13 @@ pub trait Executor {
     ///   [`StealOutcome::Unregistered`](crate::StealOutcome::Unregistered).
     /// - **Do not panic.** `set_threads` calls this *while holding the queue
     ///   lock*, once for each range it has just claimed — either taken out of
-    ///   `waiting` or split off the fattest running task. An unwind drops that
-    ///   one range on the floor (it is no longer in `waiting` and was never
-    ///   registered) and leaves a partially grown `running` behind, so the loss
-    ///   is silent and unrecoverable, and the panic escapes a queue operation
-    ///   whose callers have no reason to expect it to be fallible.
+    ///   `waiting` or split off the fattest running task. An unwind is contained:
+    ///   the queue's unwind guard puts the range's still-unclaimed remainder back
+    ///   into `waiting`, so only what this method claimed before panicking is
+    ///   lost (past the cursor, unrecoverable exactly as it is with a cooperative
+    ///   abort). The pool is left partially grown — every spawn that completed
+    ///   stays registered — and the panic escapes a queue operation whose callers
+    ///   have no reason to expect it to be fallible.
     /// - **A value the runtime drops inline is reclaimed by a later sweep.**
     ///   `set_threads` registers the returned handle unconditionally, so
     ///   dropping `task` inside `execute` *without running it* leaves a dead
@@ -89,8 +91,11 @@ pub trait Handle {
     /// places: the shrink branch of
     /// [`set_threads`](crate::TaskQueue::set_threads), with the surplus
     /// registrations already drained out of the running set; and
-    /// [`cancel_task`](crate::TaskQueue::cancel_task), where no range is at risk
-    /// (the twins share the caller's cursor, which the caller keeps). In the shrink
+    /// [`cancel_task`](crate::TaskQueue::cancel_task), where every twin has
+    /// already been removed from the running set and parked for the sharer count
+    /// before the first `abort` runs, so an unwind there cannot leave one
+    /// registered (and no range is at risk either: the twins share the caller's
+    /// cursor, which the caller keeps). In the shrink
     /// branch the drained tasks are still on the stack (in a local buffer and
     /// inside the `Drain` iterator) and are only pushed back onto the waiting queue
     /// after the loop, so an unwind there drops every one of them: the ranges

@@ -228,10 +228,14 @@ size, and an optional executor:
 
 - `threads` is a target and an upper bound on how many workers **that call
   registers**, not a promise. Growth drains `waiting`, then splits the fattest
-  running range, and stops as soon as both run dry; it returns `Some(())` even
-  when fewer workers were registered than requested. A call that needs to grow
-  **without** an executor returns `None`; the sweep still runs, so the next call
-  with an executor resumes the growth. Every spawn is registered,
+  running range (falling back to every other cursor when that one's snapshot has
+  gone stale), and stops as soon as both run dry; it returns `Some(())` even
+  when fewer workers were registered than requested, and a worker that dies while
+  growth runs stays counted until the next sweep, so `Some(())` does not promise
+  `threads` live workers either. A call that needs to grow **without** an
+  executor returns `None` — including the top-up after a shrink, when a kept
+  worker died during the call; the sweep still runs, so the next call with an
+  executor resumes the growth. Every spawn is registered,
   including one a dead runtime drops (it is swept later), so `Executor::execute`
   runs at most until the pool reaches `threads`. `0` is clamped to
   one, and there is no constant upper bound on the target (with

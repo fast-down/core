@@ -59,8 +59,10 @@ pub struct Task {
 /// nothing. Dropping it marks the worker dead, which is what lets the queue's
 /// liveness sweep reclaim the range that worker had not claimed.
 ///
-/// Deliberately not `Clone`: a second owner could outlive the worker and keep a
-/// dead registration looking alive. Take an observing
+/// Deliberately not `Clone`: `Drop` clears the shared alive flag
+/// unconditionally, so with two owners the first one dropped would mark a
+/// *live* worker dead -- the sweep would reclaim its unclaimed range and its next
+/// claim would come back `Exhausted`. Take an observing
 /// [`handle`](ArmedTask::handle) instead.
 pub struct ArmedTask {
     task: Task,
@@ -233,9 +235,10 @@ struct TaskInner {
     /// [`ArmedTask::safe_add_start`]), which is what keeps the packed encoding an
     /// implementation detail.
     state: Arc<AtomicU128>,
-    /// `true` while the [`ArmedTask`] that owns this identity is alive, i.e.
-    /// while a worker is registered against it; `false` for an identity that was
-    /// never registered and again once that `ArmedTask` is dropped.
+    /// `true` while the [`ArmedTask`] that owns this identity is alive,
+    /// registered or not ([`ArmedTask::new`] builds one before any queue has seen
+    /// it); `false` for a [`Task::new`] identity and again once that `ArmedTask`
+    /// is dropped.
     alive: Arc<AtomicBool>,
 }
 
@@ -347,6 +350,24 @@ impl Task {
         let range = self.get();
         range.end.saturating_sub(range.start)
     }
+    /// Answers whether a packed range is inverted, the one state the constructors
+    /// and the compare-and-swaps never produce.
+    ///
+    /// `ASSERT` is `cfg!(debug_assertions)` at both production call sites, so a
+    /// debug build asserts on the impossible state while a release build refuses
+    /// it with `None`. The tests also pass `false`, which runs the release side in
+    /// a debug build -- `cargo test` builds no release binary, so otherwise that
+    /// branch would never be exercised.
+    #[inline]
+    fn inverted<const ASSERT: bool>(range: &Range<u64>) -> bool {
+        if range.start <= range.end {
+            return false;
+        }
+        if ASSERT {
+            debug_assert!(false, "packed range is inverted");
+        }
+        true
+    }
     /// Splits the work range in half, handing `mid..end` back to the caller as a
     /// new task and keeping `start..mid` in `self`.
     ///
@@ -380,8 +401,7 @@ impl Task {
         let mut old_state = self.inner.state.load(Ordering::Acquire);
         loop {
             let range = Self::unpack(old_state);
-            if range.start > range.end {
-                debug_assert!(false, "packed range is inverted");
+            if Self::inverted::<{ cfg!(debug_assertions) }>(&range) {
                 return None;
             }
             if min_chunk_size == 0 {
@@ -415,8 +435,7 @@ impl Task {
         let mut old_state = self.inner.state.load(Ordering::Acquire);
         loop {
             let range = Self::unpack(old_state);
-            if range.start > range.end {
-                debug_assert!(false, "packed range is inverted");
+            if Self::inverted::<{ cfg!(debug_assertions) }>(&range) {
                 return None;
             }
             if range.start == range.end {
@@ -575,7 +594,9 @@ mod tests {
     /// of which keep `start <= end`, so an inverted state is unreachable through
     /// the API. The defensive branch still has to answer `None` in release builds
     /// instead of splitting a range that does not exist; debug builds assert.
-    /// This pins both sides of that `cfg`.
+    /// This pins the end-to-end behaviour; the release side of the guard also runs
+    /// in a debug build through
+    /// [`inverted_guard_pins_the_release_side_in_a_debug_build`].
     #[test]
     fn split_two_refuses_an_inverted_packed_range() {
         let task = Task::new_inverted(10, 5);
@@ -604,6 +625,30 @@ mod tests {
             assert_eq!(task.take(), None);
             let inverted = core::ops::Range { start: 10, end: 5 };
             assert_eq!(task.get(), inverted, "a refused take changes nothing");
+        }
+    }
+
+    /// The inverted-range guard has two sides: a debug build asserts, a release
+    /// build answers `None`. `cargo test` only ever builds the debug side, so the
+    /// guard is a parameterised helper and this test passes `ASSERT = false`
+    /// explicitly to run the release side in a debug build. The production call
+    /// sites pass `cfg!(debug_assertions)`, which the two tests above exercise
+    /// end-to-end.
+    #[test]
+    fn inverted_guard_pins_the_release_side_in_a_debug_build() {
+        let inverted = core::ops::Range { start: 10, end: 5 };
+        let valid = 0..10;
+        assert!(!Task::inverted::<false>(&valid));
+        assert!(!Task::inverted::<true>(&valid));
+        assert!(
+            Task::inverted::<false>(&inverted),
+            "the release side must refuse an inverted range instead of asserting"
+        );
+        if cfg!(debug_assertions) {
+            let panicked = std::panic::catch_unwind(|| Task::inverted::<true>(&inverted)).is_err();
+            assert!(panicked, "debug builds assert on the impossible range");
+        } else {
+            assert!(Task::inverted::<true>(&inverted));
         }
     }
 
