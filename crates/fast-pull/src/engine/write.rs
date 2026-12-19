@@ -84,7 +84,11 @@ where
     /// counts as progress and resets the count, exactly like it beats the
     /// progress clock. The same counter bounds a final flush that keeps failing
     /// without a listener report; that path cancels without reporting
-    /// [`Event::Stalled`], like the push bound. Both engines fill it from their
+    /// [`Event::Stalled`], like the push bound. The push give-up claims the
+    /// session's end through the [`FlushGuard`] before cancelling, and the flush
+    /// already owns that claim (it entered through `begin_flush`), so a watchdog
+    /// that races either cannot report the engine's own decision as a stall.
+    /// Both engines fill it from their
     /// own `max_unproductive_pushes`:
     /// [`multi`](crate::multi::DownloadOptions::max_unproductive_pushes) and
     /// [`single`](crate::single::DownloadOptions::max_unproductive_pushes).
@@ -163,6 +167,12 @@ where
                         let irrecoverable = err.is_irrecoverable();
                         let _ = self.tx.send(Event::PushError(id, spin.clone(), err));
                         if irrecoverable {
+                            // Claim the session's end before cancelling, exactly
+                            // like a caller's abort: a watchdog that has already
+                            // passed its `abort.cancelled()` poll could otherwise
+                            // win `FlushGuard::stall` and report `Stalled` for a
+                            // session the sink's permanent error ended.
+                            self.guard.abort();
                             self.token.cancel();
                             return;
                         }
@@ -204,6 +214,11 @@ where
                                 // nowhere to deliver (and with a zero retry gap
                                 // the events above would grow the channel at
                                 // memory speed).
+                                //
+                                // The guard is claimed first so a watchdog that
+                                // already passed its token poll cannot report
+                                // this bound's ending as `Event::Stalled`.
+                                self.guard.abort();
                                 self.token.cancel();
                                 return;
                             }
@@ -1034,8 +1049,9 @@ mod tests {
         );
         assert_eq!(
             guard.state(),
-            FlushGuard::RUNNING,
-            "a session that gave up never claims the flush"
+            FlushGuard::ABORTED,
+            "the give-up claims the session's end before cancelling, so a racing \
+             watchdog cannot report it as a stall"
         );
 
         let mut events = Vec::new();
@@ -1053,6 +1069,67 @@ mod tests {
         assert!(
             !events.iter().any(|e| matches!(e, Event::Flushing)),
             "the sink must not be flushed after giving up: {events:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_push_give_up_is_not_reported_as_a_stall() {
+        use crate::session::watch::spawn_stall_watch;
+        // The push bound ends the session itself, which is not the stall
+        // window's verdict. It claims the guard before cancelling, so a watchdog
+        // that already passed its `abort.cancelled()` poll — modelled here by a
+        // fresh abort token and an idle clock — loses the claim and stays silent.
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let guard = Arc::new(FlushGuard::new());
+        let pushes = Arc::new(AtomicUsize::new(0));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            retry_gap: Duration::ZERO,
+            stall_timeout: Duration::ZERO,
+            max_unproductive_pushes: 1,
+        };
+        let mut first = true;
+        ctx.run(DeadPush { pushes }, || {
+            if std::mem::take(&mut first) {
+                Received::Item((0, 0..10, Bytes::from_static(b"0123456789")))
+            } else {
+                Received::Closed
+            }
+        });
+        assert_eq!(guard.state(), FlushGuard::ABORTED);
+        assert!(token.is_cancelled());
+
+        // Start the watchdog after the fact with its own live abort token: it is
+        // past the poll the race would have won, so only the guard can keep it
+        // from reporting the ending as a stall.
+        spawn_stall_watch(
+            &tx,
+            CancellationToken::new(),
+            stop,
+            clock,
+            Duration::from_millis(10),
+            guard.clone(),
+        );
+        let stalled = tokio::time::timeout(Duration::from_millis(300), async {
+            loop {
+                match rx.recv().await {
+                    Ok(Event::Stalled(_)) => return true,
+                    Ok(_) => {}
+                    Err(_) => return false,
+                }
+            }
+        })
+        .await;
+        assert!(
+            !matches!(stalled, Ok(true)),
+            "a push give-up must not be reported as an engine stall"
         );
     }
 
@@ -1553,8 +1630,9 @@ mod tests {
         );
         assert_eq!(
             guard.state(),
-            FlushGuard::RUNNING,
-            "no flush may be claimed"
+            FlushGuard::ABORTED,
+            "the give-up claims the session's end before cancelling, so a racing \
+             watchdog cannot report it as a stall"
         );
 
         let mut events = Vec::new();

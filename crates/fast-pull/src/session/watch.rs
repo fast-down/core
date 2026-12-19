@@ -32,9 +32,10 @@ use tokio_util::sync::CancellationToken;
 ///   session; the writer must not flush bytes nobody will finalise.
 /// * [`stall_after_flush`](Self::stall_after_flush) (`flushing` → `stalled`) —
 ///   the flush gave up on its own window; it may report `Stalled`.
-/// * [`abort`](Self::abort) (`running` or `flushing` → `aborted`) — a caller's
-///   `abort()` claimed the end of the session; neither the watchdog nor the
-///   flush may report it as an engine stall.
+/// * [`abort`](Self::abort) (`running` or `flushing` → `aborted`) — the session
+///   was ended without a stall decision: a caller's `abort()`, or the write
+///   driver giving up on a dead sink. Neither the watchdog nor the flush may
+///   report that end as an engine stall.
 ///
 /// The state is never reset: every decision is final for one session.
 #[derive(Debug)]
@@ -113,12 +114,15 @@ impl FlushGuard {
             .is_ok()
     }
 
-    /// Record a caller's `abort()`.
+    /// Record that the session ended without a stall decision.
     ///
-    /// This claims the end of the session before the caller cancels the token,
-    /// so a flush or watchdog that is about to report `Stalled` loses the claim
-    /// and stays silent. A stall the engine already decided is left alone: the
-    /// abort did not cause that end.
+    /// Called by a caller's `abort()` and by the write driver when it gives up
+    /// on a sink (a permanent push error, or the zero-progress bound). This
+    /// claims the end of the session before the token is cancelled, so a flush
+    /// or watchdog that is about to report `Stalled` loses the claim and stays
+    /// silent: the engine's own give-up is not the stall window's verdict. A
+    /// stall the engine already decided is left alone: the abort did not cause
+    /// that end.
     pub fn abort(&self) {
         let _ = self
             .state
