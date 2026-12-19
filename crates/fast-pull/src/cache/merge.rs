@@ -452,7 +452,33 @@ mod tests {
 
         assert!(p.flush().is_err(), "the sink never accepts a full chunk");
 
+        // Each failing flush moves exactly one byte from the lowest cached run;
+        // the merged run's remaining bytes are the unwritten suffix (A tail then
+        // B) at the shifted offset.
+        assert_eq!(p.cache_size, 16);
+        assert_eq!(p.cache.keys().copied().collect::<Vec<_>>(), vec![4]);
+        assert_eq!(p.cache[&4].len(), 16);
+        let mut expected_after_first = vec![b'A'; 6];
+        expected_after_first.extend_from_slice(&[b'B'; 10]);
+        assert_eq!(&p.cache[&4][..], &expected_after_first[..]);
+        assert_eq!(
+            p.cache.values().map(Bytes::len).sum::<usize>(),
+            p.cache_size,
+            "cache_size must equal the cached bytes"
+        );
+
         assert!(p.flush().is_err(), "the sink never accepts a full chunk");
+        assert_eq!(p.cache_size, 15);
+        assert_eq!(p.cache.keys().copied().collect::<Vec<_>>(), vec![5]);
+        assert_eq!(p.cache[&5].len(), 15);
+        let mut expected_after_second = vec![b'A'; 5];
+        expected_after_second.extend_from_slice(&[b'B'; 10]);
+        assert_eq!(&p.cache[&5][..], &expected_after_second[..]);
+        assert_eq!(
+            p.cache.values().map(Bytes::len).sum::<usize>(),
+            p.cache_size,
+            "cache_size must equal the cached bytes"
+        );
     }
 
     #[test]

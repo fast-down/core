@@ -408,7 +408,29 @@ mod tests {
 
         assert!(p.flush().is_err(), "the sink never accepts a full chunk");
 
+        // Each failing flush moves exactly one byte and shifts the lowest key by
+        // one; the cache size and contents stay consistent with the unwritten
+        // suffixes.
+        assert_eq!(p.cache_size, 16);
+        assert_eq!(p.cache.keys().copied().collect::<Vec<_>>(), vec![4, 10]);
+        assert_eq!(&p.cache[&4][..], &[b'A'; 6][..]);
+        assert_eq!(&p.cache[&10][..], &[b'B'; 10][..]);
+        assert_eq!(
+            p.cache.values().map(Bytes::len).sum::<usize>(),
+            p.cache_size,
+            "cache_size must equal the cached bytes"
+        );
+
         assert!(p.flush().is_err(), "the sink never accepts a full chunk");
+        assert_eq!(p.cache_size, 15);
+        assert_eq!(p.cache.keys().copied().collect::<Vec<_>>(), vec![5, 10]);
+        assert_eq!(&p.cache[&5][..], &[b'A'; 5][..]);
+        assert_eq!(&p.cache[&10][..], &[b'B'; 10][..]);
+        assert_eq!(
+            p.cache.values().map(Bytes::len).sum::<usize>(),
+            p.cache_size,
+            "cache_size must equal the cached bytes"
+        );
     }
 
     #[test]
