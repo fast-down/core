@@ -3883,26 +3883,65 @@ mod tests {
 
     /// A caller deregistered by a shrink (but still running cooperatively) is a
     /// no-op: its registration is gone, so it cannot abort the worker meant to
-    /// drain `waiting`. Without the identity guard, every entry sharing its
-    /// cursor would be aborted.
+    /// drain `waiting`. The caller here really shares the surviving worker's
+    /// cursor, so without the identity guard every entry sharing that cursor
+    /// would be aborted.
     #[test]
     fn cancel_task_after_deregistration_is_a_noop() {
         let ex = SyncExecutor::new();
-        let q = TaskQueue::new([0..1, 100..200].into_iter());
+        // Worker 0 keeps 100..200; worker 1 starts on the 0..1 crumb.
+        let q = TaskQueue::new([100..200, 0..1].into_iter());
         q.set_threads(2, 1, Some(&ex)).unwrap();
-        // Worker 0 drains and finds nothing: `NoWork` deregisters it. The huge
-        // `min_chunk_size` refuses the split and sharing is off, so this really
-        // is a worker with nothing to take.
-        let mut t0 = ex.drained_task_of(0);
-        assert_eq!(q.steal(&mut t0, u64::MAX, 1), StealOutcome::NoWork);
-        assert_eq!(q.inner.lock().running.len(), 1);
 
-        q.cancel_task(&t0);
+        // Worker 1 drains its crumb and aliases worker 0's 100..200 cursor:
+        // `min_chunk_size = 60` refuses the split, so the share branch runs.
+        let mut t1 = ex.drained_task_of(1);
+        assert_eq!(q.steal(&mut t1, 60, 2), StealOutcome::Refilled);
+        let _ = ex.rebind(1, t1);
+        let peer = ex.task_of(0);
         assert!(
-            ex.aborted().is_empty(),
-            "a deregistered caller must not abort anyone"
+            ex.task_of(1).same_cursor(&peer),
+            "worker 1 shares the surviving worker's cursor"
         );
-        assert_eq!(q.inner.lock().running.len(), 1, "no worker deregistered");
+
+        // Shrink to one: worker 1 is deregistered (aborted cooperatively) while
+        // worker 0, the cursor's live owner, stays in `running`.
+        q.set_threads(1, 60, Some(&ex)).unwrap();
+        assert_eq!(
+            ex.aborted(),
+            [1],
+            "the shrink aborted the shared-cursor worker"
+        );
+        assert_eq!(
+            q.inner.lock().running.len(),
+            1,
+            "only the live owner stays registered"
+        );
+        assert_eq!(peer.get(), 100..200, "the shared cursor is untouched");
+
+        // The deregistered caller still holds its ArmedTask and shares worker
+        // 0's cursor. `cancel_task` must be a no-op rather than abort the owner.
+        let t1 = ex.take_value_of(1);
+        q.cancel_task(&t1);
+        assert_eq!(
+            ex.aborted(),
+            [1],
+            "a deregistered caller must not abort the surviving cursor owner"
+        );
+        let guard = q.inner.lock();
+        assert_eq!(guard.running.len(), 1, "no worker deregistered");
+        assert!(
+            guard.running[0].0.same_identity(&peer),
+            "the live owner is still registered"
+        );
+        assert_eq!(guard.running[0].0.get(), 100..200);
+        assert!(guard.cancelled.is_empty(), "no twin was parked");
+        assert_eq!(
+            guard.waiting.len(),
+            1,
+            "the parked shrink range stays queued"
+        );
+        assert!(guard.waiting[0].same_cursor(&peer));
     }
 
     /// The liveness sweep at the top of `set_threads` removes every dead entry
