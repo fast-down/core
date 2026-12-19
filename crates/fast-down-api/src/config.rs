@@ -245,12 +245,16 @@ pub struct Config {
     /// abandoned after `stall_timeout`, reporting [`Event::Stalled`](crate::Event::Stalled)
     /// like the watchdog. When this window is disabled, a flush that keeps
     /// failing without moving anything is still bounded by
-    /// [`Config::max_unproductive_pushes`]; with both disabled it retries until
-    /// the caller cancels. That case ends with
+    /// [`Config::max_unproductive_pushes`]. A flush ended by that bound ends with
     /// [`TerminationReason::Failed`](crate::TerminationReason::Failed) when
-    /// every byte was already written, and with `Incomplete` otherwise (the
-    /// unflushed tail is re-fetched on resume). The `.part`/`.fd` pair is left
-    /// on disk either way, so a later resume continues from the accepted bytes.
+    /// every byte was already written and with
+    /// [`TerminationReason::Incomplete`](crate::TerminationReason::Incomplete)
+    /// otherwise (the unflushed tail is re-fetched on resume); with both bounds
+    /// disabled only the caller's cancellation ends it, as
+    /// [`TerminationReason::Cancelled`](crate::TerminationReason::Cancelled).
+    /// The `.part`/`.fd` pair is left on disk either way, so a later resume
+    /// continues from the accepted bytes; a pair this run created that holds no
+    /// recorded progress is removed on cancellation or engine give-up.
     /// [`Duration::ZERO`] disables the guard.
     #[config(default = Duration::from_secs(60))]
     #[config(partial_attr(serde(with = "humantime_serde::option")))]
