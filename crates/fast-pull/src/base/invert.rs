@@ -9,11 +9,13 @@ use crate::ProgressEntry;
 /// such a short entry is treated as *missing* and included in a gap, so it is
 /// downloaded again in one piece instead of resuming from (and issuing a request
 /// for) every tiny fragment. Entries at or above `window` are kept as downloaded.
-/// An entry that begins exactly at the end of the confirmed prefix is kept whatever
-/// `window` says: the prefix in front of it is already downloaded, so there is no
-/// adjacent gap it could be merged into and treating it as missing would only
-/// re-fetch bytes already on disk. `window` bounds fragmentation *after* a gap, not
-/// the size of the leading run. Gaps themselves are never filtered by `window`.
+/// Any entry that begins exactly where the last kept range ends (no gap
+/// immediately before it) is kept whatever `window` says: it continues a run
+/// already on disk, there is no adjacent gap it could be merged into, and
+/// treating it as missing would only re-fetch bytes already there. `window`
+/// therefore bounds fragmentation for entries preceded by a gap, not the size of
+/// the leading run or of a contiguous continuation. Gaps themselves are never
+/// filtered by `window`.
 ///
 /// # Preconditions
 ///
@@ -149,6 +151,19 @@ mod tests {
         assert_eq!(invert_vec(&[10..14, 25..49], 50, 5), [0..25, 49..50]);
         assert_eq!(invert_vec(&[2..4, 6..8, 10..12], 15, 5), [0..15]);
         assert_eq!(invert_vec(&[0..2, 10..20], 30, 5), [2..10, 20..30]);
+    }
+
+    #[test]
+    fn a_short_entry_continuing_any_kept_run_is_kept_even_after_an_earlier_gap() {
+        // The exception is not limited to the leading prefix: any entry starting
+        // exactly where the last kept range ends has no gap immediately before it
+        // and is kept whatever the window says. `20..30` is kept (10 >= 5), the
+        // gap `10..20` is returned, and `30..32` continues the kept run even
+        // though it is shorter than the window.
+        assert_eq!(
+            invert_vec(&[0..10, 20..30, 30..32], 40, 5),
+            [10..20, 32..40]
+        );
     }
 
     #[test]

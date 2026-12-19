@@ -464,11 +464,12 @@ pub struct Config {
     /// A recorded range shorter than `chunk_window` is treated as missing and
     /// folded into the surrounding gap, so a resume re-downloads it in one piece
     /// instead of trusting (and requesting around) every tiny leftover fragment.
-    /// The exception is a short entry that continues the already-recorded prefix
-    /// (it begins exactly where the confirmed prefix ends): it is kept whatever
-    /// the window says, because treating it as missing would only re-fetch bytes
-    /// that are already on disk. Ranges at or above the window are kept as
-    /// downloaded; gaps themselves are never filtered by this value.
+    /// The exception is any short entry that starts exactly where the last kept
+    /// range ends (no gap immediately before it): it is kept whatever the window
+    /// says, because it continues a run already on disk and there is no adjacent
+    /// gap it could be merged into. The window therefore applies only to entries
+    /// preceded by a gap. Ranges at or above the window are kept as downloaded;
+    /// gaps themselves are never filtered by this value.
     #[config(default = 8 * 1024)]
     pub chunk_window: u64,
 
