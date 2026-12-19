@@ -869,31 +869,51 @@ mod tests {
     /// packed cursor. The per-operation contention tests above never mix them,
     /// so a retry branch that reused a stale snapshot after another operation
     /// committed would go unnoticed. Three threads race all three operations on
-    /// one cursor; whatever they return must be pairwise disjoint and together
-    /// tile the original range.
+    /// one cursor; a handshake guarantees each operation succeeds at least once
+    /// (the splitter contributes the high half, the claimer one unit, the taker
+    /// the remainder) before all of them drain; whatever they return must be
+    /// pairwise disjoint and together tile the original range.
     #[test]
     fn mixed_cursor_operations_partition_the_range() {
-        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use std::sync::mpsc;
 
         const END: u64 = 10_000;
         let cursor = Task::new(0..END);
         let mut claim_armed = ArmedTask::new(0..0);
         claim_armed.share_state(&cursor);
-        let progress = Arc::new(AtomicBool::new(false));
 
-        let claim_flag = progress.clone();
+        // Handshake channels: splitter -> taker, claimer -> taker, taker ->
+        // claimer. Each sender is dropped if its thread exits early (or panics),
+        // so `recv` fails instead of deadlocking.
+        let (split_done_tx, split_done_rx) = mpsc::channel();
+        let (claim_done_tx, claim_done_rx) = mpsc::channel();
+        let (take_done_tx, take_done_rx) = mpsc::channel();
+
         let claimer = thread::spawn(move || {
             let mut spans = Vec::new();
+            // Claim once and report it, then hold off until the taker has run:
+            // an un-gated claimer could drain the cursor before `take` executes.
+            loop {
+                let range = claim_armed.get();
+                if range.start >= range.end {
+                    break;
+                }
+                if let Claim::Span(span) | Claim::Last(span) =
+                    claim_armed.safe_add_start(range.start, 1)
+                {
+                    spans.push(span);
+                    break;
+                }
+            }
+            let _ = claim_done_tx.send(());
+            let _ = take_done_rx.recv();
             loop {
                 let range = claim_armed.get();
                 if range.start >= range.end {
                     break;
                 }
                 match claim_armed.safe_add_start(range.start, 1) {
-                    Claim::Span(span) | Claim::Last(span) => {
-                        claim_flag.store(true, AtomicOrdering::Release);
-                        spans.push(span);
-                    }
+                    Claim::Span(span) | Claim::Last(span) => spans.push(span),
                     Claim::Exhausted => {}
                 }
             }
@@ -901,11 +921,17 @@ mod tests {
         });
 
         let split_task = cursor.clone();
-        let split_flag = progress.clone();
         let splitter = thread::spawn(move || {
             let mut spans = Vec::new();
+            // Splitting never empties the cursor (with min 2 it leaves 2 or 3
+            // units), so the first split is guaranteed and the taker still finds
+            // work afterwards. Report the first split immediately so the taker
+            // cannot be starved by a splitter that runs ahead.
+            if let Some(high) = split_task.split_two(2) {
+                spans.push(high);
+            }
+            let _ = split_done_tx.send(());
             while let Some(high) = split_task.split_two(2) {
-                split_flag.store(true, AtomicOrdering::Release);
                 spans.push(high);
             }
             spans
@@ -913,22 +939,34 @@ mod tests {
 
         let take_task = cursor.clone();
         let taker = thread::spawn(move || {
-            while !progress.load(AtomicOrdering::Acquire) {
-                thread::yield_now();
-            }
-            let mut spans = Vec::new();
-            if let Some(whole) = take_task.take() {
-                spans.push(whole);
-            }
+            let _ = claim_done_rx.recv();
+            let _ = split_done_rx.recv();
+            let spans: Vec<_> = take_task.take().into_iter().collect();
+            let _ = take_done_tx.send(());
             spans
         });
 
-        let mut spans: Vec<_> = claimer
-            .join()
-            .unwrap()
+        let claimer_spans = claimer.join().unwrap();
+        let splitter_spans = splitter.join().unwrap();
+        let taker_spans = taker.join().unwrap();
+        assert!(
+            !claimer_spans.is_empty(),
+            "the claimer must claim at least one unit"
+        );
+        assert!(
+            splitter_spans.contains(&(END / 2..END)),
+            "the splitter must contribute a high half: {splitter_spans:?}"
+        );
+        assert_eq!(
+            taker_spans.len(),
+            1,
+            "the taker must take the remaining range: {taker_spans:?}"
+        );
+
+        let mut spans: Vec<_> = claimer_spans
             .into_iter()
-            .chain(splitter.join().unwrap())
-            .chain(taker.join().unwrap())
+            .chain(splitter_spans)
+            .chain(taker_spans)
             .collect();
         spans.sort_unstable_by_key(|span| span.start);
         let mut next = 0;
