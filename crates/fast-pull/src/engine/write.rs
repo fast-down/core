@@ -335,12 +335,20 @@ where
     /// last one can overshoot the deadline by less than that floor. The session
     /// still gives up on time when `retry_gap` is huge.
     ///
-    /// The window is only consulted between attempts: a call to
-    /// [`flush`](Pusher::flush) that is already running is never interrupted by
-    /// it (there is no cancellation point inside the sink), so an attempt that
-    /// blocks past the deadline is waited out and only its result is judged — a
-    /// returned `Ok` completes the flush normally, and a returned `Err` is
-    /// checked against the elapsed window before another attempt starts.
+    /// The window is checked both after a failed attempt and at the top of the
+    /// loop before another attempt starts: a call to [`flush`](Pusher::flush)
+    /// that is already running is never interrupted by it (there is no
+    /// cancellation point inside the sink), so an attempt that blocks past the
+    /// deadline is waited out and only its result is judged — a returned `Ok`
+    /// completes the flush normally, and a returned `Err` is checked against the
+    /// elapsed window. If the wait for the next retry reaches the deadline, the
+    /// loop reports [`Event::Stalled`] and cancels without starting another
+    /// attempt, even if that attempt would have succeeded or blocked. The
+    /// zero-progress bound is evaluated on a failed attempt's result before that
+    /// post-attempt window check, so a failure that itself crosses the window
+    /// and also exhausts the zero-progress budget ends through the bound (no
+    /// `Stalled`); an already-expired window before an attempt starts wins over
+    /// the bound the next attempt could have incremented.
     ///
     /// The window starts at the first failure after the last beat, not at the
     /// last progress itself: a call that blocks before failing starts a fresh
@@ -387,7 +395,26 @@ where
         let mut seen_push = self.clock.push_stamp();
         loop {
             if self.token.is_cancelled() {
-                return;
+                return false;
+            }
+            // The window is checked before an attempt starts: a wait that
+            // reached the deadline must not launch another `flush()` (it could
+            // succeed without `Stalled`, or block for another whole call). Check
+            // the token once more because a caller's abort can land between the
+            // loop-top check and here.
+            if !self.stall_timeout.is_zero()
+                && first_failure.is_some_and(|since| since.elapsed() >= self.stall_timeout)
+            {
+                if self.token.is_cancelled() {
+                    self.guard.abort();
+                    return false;
+                }
+                if !self.guard.stall_after_flush() {
+                    return false;
+                }
+                let _ = self.tx.send(Event::Stalled(self.stall_timeout));
+                self.token.cancel();
+                return false;
             }
             let _ = self.tx.send(Event::Flushing);
             let Err(err) = pusher.flush() else {
@@ -2684,6 +2711,89 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(2),
             "the abort must wake the indefinite wait promptly: {elapsed:?}"
+        );
+    }
+
+    /// Fails the first flush once, then sleeps and would succeed on the second.
+    struct FailOnceThenBlock {
+        flushes: Arc<AtomicUsize>,
+    }
+
+    impl Pusher for FailOnceThenBlock {
+        type Error = std::io::Error;
+
+        fn set_listener(&mut self, _: ProgressListener) {}
+
+        fn push(&mut self, _: &ProgressEntry, _: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            let attempt = self.flushes.fetch_add(1, Ordering::SeqCst) + 1;
+            if attempt == 1 {
+                return Err(std::io::Error::other("first failure"));
+            }
+            // A second attempt started after the window expired would delay the
+            // session by a whole blocking flush and then succeed un-stalled.
+            std::thread::sleep(Duration::from_millis(100));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_flush_deadline_does_not_start_another_attempt() {
+        // `retry_gap` is longer than the stall window, so the retry wait is
+        // truncated to the remaining window. When that wait reaches the
+        // deadline the loop must report the stall instead of calling `flush()`
+        // one more time, even though the second attempt would succeed.
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let stall_timeout = Duration::from_millis(50);
+        let guard = FlushGuard::new();
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            retry_gap: Duration::from_secs(10),
+            stall_timeout,
+            max_unproductive_pushes: 0,
+        };
+        let started = Instant::now();
+        ctx.run(
+            FailOnceThenBlock {
+                flushes: flushes.clone(),
+            },
+            || Received::Closed,
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(
+            flushes.load(Ordering::SeqCst),
+            1,
+            "the expired window must not start a second flush attempt"
+        );
+        assert!(token.is_cancelled());
+        assert_eq!(guard.state(), FlushGuard::STALLED);
+        assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::Flushing))
+                .count(),
+            1,
+            "only the first attempt may announce `Flushing`: {events:?}"
+        );
+        assert!(
+            matches!(events.last(), Some(Event::Stalled(t)) if *t == stall_timeout),
+            "the expired wait must end with `Stalled`: {events:?}"
         );
     }
 }
