@@ -20,6 +20,7 @@
 //! `max_unproductive_pushes` is zero too, which leaves only a caller's abort.
 
 use crate::session::clock::ProgressClock;
+use crate::session::panic::CatchUnwindDrop;
 use crate::session::watch::FlushGuard;
 use crate::{Event, ProgressEntry, PushError, Pusher, WorkerId};
 use bytes::Bytes;
@@ -188,6 +189,11 @@ where
         W: Pusher<Error = WE>,
         F: FnMut() -> Received,
     {
+        // A user `Pusher` destructor that panics while a push or flush call is
+        // already unwinding would abort the process before the driver's panic
+        // guard can cancel the session. The wrapper swallows that second panic
+        // and cancels `token` before the unwind continues.
+        let mut pusher = CatchUnwindDrop::with_token(pusher, self.token.clone());
         // Consecutive pushes that moved no byte (attempts, not distinct
         // chunks): only a push that persists something, succeeds, or reports a
         // write through the listener resets it.
@@ -302,7 +308,7 @@ where
             }
         }
         // Every pulled chunk has been handled; only the flush is left.
-        self.flush(&mut pusher);
+        self.flush(&mut *pusher)
     }
 
     /// Flush the sink, retrying until it succeeds, the session is cancelled, the
@@ -2794,6 +2800,138 @@ mod tests {
         assert!(
             matches!(events.last(), Some(Event::Stalled(t)) if *t == stall_timeout),
             "the expired wait must end with `Stalled`: {events:?}"
+        );
+    }
+
+    /// Panics in `push` or `flush` (selected by `panic_on_flush`), and also from
+    /// its destructor while the original panic is unwinding.
+    struct PanicAndDropPanic {
+        panic_on_flush: bool,
+    }
+
+    impl Pusher for PanicAndDropPanic {
+        type Error = std::io::Error;
+
+        fn set_listener(&mut self, _: ProgressListener) {}
+
+        fn push(&mut self, _: &ProgressEntry, _: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            assert!(self.panic_on_flush, "push panic");
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            assert!(!self.panic_on_flush, "flush panic");
+            Ok(())
+        }
+    }
+
+    impl Drop for PanicAndDropPanic {
+        fn drop(&mut self) {
+            panic!("pusher drop panic");
+        }
+    }
+
+    #[test]
+    fn a_pusher_drop_panic_during_a_push_or_flush_unwind_is_swallowed() {
+        // A second panic while unwinding aborts the process. `Ctx::run` wraps
+        // the pusher so its destructor's panic is swallowed, the token is
+        // cancelled, and the original push/flush panic still propagates.
+        for panic_on_flush in [false, true] {
+            let clock = Arc::new(ProgressClock::new());
+            let token = CancellationToken::new();
+            let stop = CancellationToken::new();
+            let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+            let guard = FlushGuard::new();
+            let ctx = Ctx {
+                tx: &tx,
+                clock: &clock,
+                token: &token,
+                watch_stop: &stop,
+                guard: &guard,
+                retry_gap: Duration::ZERO,
+                stall_timeout: Duration::ZERO,
+                max_unproductive_pushes: 0,
+            };
+            let mut first = !panic_on_flush;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ctx.run(PanicAndDropPanic { panic_on_flush }, || {
+                    if std::mem::take(&mut first) {
+                        Received::Item((0, 0..10, Bytes::from_static(b"0123456789")))
+                    } else {
+                        Received::Closed
+                    }
+                });
+            }));
+            let payload = result.expect_err("the original panic must still unwind");
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+            assert_eq!(
+                message,
+                Some(if panic_on_flush {
+                    "flush panic"
+                } else {
+                    "push panic"
+                })
+            );
+            assert!(token.is_cancelled(), "the session must be aborted");
+        }
+    }
+
+    /// Succeeds at every operation, but panics from its destructor.
+    struct DropPanickingPusher;
+
+    impl Pusher for DropPanickingPusher {
+        type Error = std::io::Error;
+
+        fn set_listener(&mut self, _: ProgressListener) {}
+
+        fn push(&mut self, _: &ProgressEntry, _: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    impl Drop for DropPanickingPusher {
+        fn drop(&mut self) {
+            panic!("pusher drop panic");
+        }
+    }
+
+    #[test]
+    fn a_pusher_drop_panic_on_the_normal_path_cancels_and_propagates() {
+        // The driver returned from `run` after a successful flush; dropping the
+        // pusher then panics. The guard must cancel the token before re-raising
+        // so the session is not reported as a clean completion.
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let guard = FlushGuard::new();
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            retry_gap: Duration::ZERO,
+            stall_timeout: Duration::ZERO,
+            max_unproductive_pushes: 0,
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ctx.run(DropPanickingPusher, || Received::Closed);
+        }));
+        assert!(
+            result.is_err(),
+            "a destructor panic on a normal return must still propagate"
+        );
+        assert!(
+            token.is_cancelled(),
+            "the session must be cancelled before the panic escapes"
         );
     }
 }

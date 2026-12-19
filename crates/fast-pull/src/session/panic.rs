@@ -44,8 +44,12 @@ impl Drop for PanicGuard {
 ///
 /// A panic from the wrapped value's `Drop` is re-raised when the thread was not
 /// already unwinding; while another panic is already unwinding it is swallowed
+/// (a second panic aborts the process). When a token is attached, it is
+/// cancelled before the panic escapes or is swallowed, so the session is marked
+/// aborted before any other field drops.
 pub struct CatchUnwindDrop<T> {
     value: Option<T>,
+    token: Option<CancellationToken>,
 }
 
 impl<T> CatchUnwindDrop<T> {
@@ -54,6 +58,16 @@ impl<T> CatchUnwindDrop<T> {
     pub const fn new(value: T) -> Self {
         Self {
             value: Some(value),
+            token: None,
+        }
+    }
+
+    /// Wrap `value`, cancelling `token` if its destructor panics.
+    #[must_use]
+    pub const fn with_token(value: T, token: CancellationToken) -> Self {
+        Self {
+            value: Some(value),
+            token: Some(token),
         }
     }
 
@@ -260,6 +274,34 @@ mod tests {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(guard)));
         assert!(result.is_err(), "a normal drop panic must propagate");
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn catch_unwind_drop_cancels_the_token_before_rethrowing() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let token = CancellationToken::new();
+        let guard = CatchUnwindDrop::with_token(PanickingDrop(drops), token.clone());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(guard)));
+        assert!(result.is_err(), "a normal drop panic must propagate");
+        assert!(token.is_cancelled(), "the token must be cancelled first");
+    }
+
+    #[test]
+    fn catch_unwind_drop_swallows_a_second_panic_during_unwind() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let token = CancellationToken::new();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = CatchUnwindDrop::with_token(PanickingDrop(drops.clone()), token.clone());
+            panic!("first panic");
+        }));
+        let payload = result.expect_err("the original panic must still unwind");
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+        assert_eq!(message, Some("first panic"));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(token.is_cancelled());
     }
 
     #[test]

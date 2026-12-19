@@ -325,8 +325,8 @@ pub fn download_single<R: Puller, W: Pusher>(
         // keeps the old retry-forever behaviour and leaves the stall
         // watchdog as the only bound.
         let mut mode = engine::Mode::Sequential(engine::Sequential {
-            puller,
-            prefetched,
+            puller: CatchUnwindDrop::with_token(puller, pull_token.clone()),
+            prefetched: CatchUnwindDrop::with_token(prefetched, pull_token.clone()),
             tx,
             tx_push,
             clock: pull_clock,
@@ -3328,5 +3328,63 @@ mod tests {
         }))
         .is_err();
         assert!(panicked, "calling outside a runtime must still panic");
+    }
+
+    #[derive(Clone)]
+    struct DropPanickingPuller {
+        inner: MockPuller,
+    }
+
+    impl Puller for DropPanickingPuller {
+        type Error = std::convert::Infallible;
+        type Prefetched = ();
+
+        fn pull(
+            &mut self,
+            range: Option<&ProgressEntry>,
+            prefetched: Option<Self::Prefetched>,
+        ) -> impl Future<Output = PullResult<impl PullStream<Self::Error>, Self::Error>> + Send
+        {
+            self.inner.pull(range, prefetched)
+        }
+    }
+
+    impl Drop for DropPanickingPuller {
+        fn drop(&mut self) {
+            panic!("puller drop panic");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_puller_drop_panic_on_completion_cancels_before_the_channel_closes() {
+        // The pull task completed normally, then dropping `Mode` drops the
+        // user puller. Its panicking destructor must cancel the session before
+        // the mode's event/queue senders drop, so a driver that wakes on the
+        // disconnect cannot flush and report a clean download.
+        let mock_data = build_mock_data(256);
+        let result = download_single(
+            DropPanickingPuller {
+                inner: MockPuller::new(&mock_data),
+            },
+            None,
+            MemPusher::with_capacity(mock_data.len()),
+            DownloadOptions {
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 16,
+                stall_timeout: Duration::ZERO,
+                max_unproductive_attempts: 3,
+                max_unproductive_pushes: 3,
+            },
+        );
+        let aborted_at_close = timeout(Duration::from_secs(5), async {
+            while result.event_chain().recv().await.is_ok() {}
+            result.is_aborted()
+        })
+        .await
+        .expect("a puller drop panic must not keep the session alive");
+        assert!(
+            aborted_at_close,
+            "the session must be aborted before the event channel closes"
+        );
     }
 }

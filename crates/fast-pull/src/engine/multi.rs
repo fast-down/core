@@ -644,6 +644,7 @@ where
         // drop order.
         let completion_guard = CompletionGuard::new(self.token.clone());
         let worker_guard_token = self.token.clone();
+        let session_token = self.token.clone();
         // Spawn on the session's runtime handle rather than through the
         // thread-local context: `set_threads` calls this while the caller may be
         // a plain OS thread (a GUI thread, for example), where `tokio::spawn`
@@ -651,8 +652,8 @@ where
         self.rt
             .spawn(ArmedFuture::new(completion_guard, async move {
                 let mut mode = engine::Mode::Shared(engine::Shared {
-                    puller,
-                    prefetched,
+                    puller: CatchUnwindDrop::with_token(puller, session_token.clone()),
+                    prefetched: CatchUnwindDrop::with_token(prefetched, session_token.clone()),
                     task,
                     task_queue,
                     id,
@@ -660,6 +661,7 @@ where
                     tx_push,
                     clock,
                     token: worker_token,
+                    session_token,
                     pull_timeout,
                     cfg_retry_gap,
                     min_chunk_size,
@@ -4289,5 +4291,74 @@ mod tests {
         .is_err();
         assert!(rejected, "the panicking listener must still panic");
         assert_eq!(drops.load(Ordering::SeqCst), 2);
+    }
+
+    #[derive(Clone)]
+    struct DropPanickingPuller {
+        inner: MockPuller,
+        drop_panics: Arc<AtomicBool>,
+    }
+
+    impl Drop for DropPanickingPuller {
+        fn drop(&mut self) {
+            assert!(
+                !self.drop_panics.swap(false, Ordering::SeqCst),
+                "puller drop panic"
+            );
+        }
+    }
+
+    impl crate::Puller for DropPanickingPuller {
+        type Error = std::convert::Infallible;
+        type Prefetched = ();
+
+        fn pull(
+            &mut self,
+            range: Option<&ProgressEntry>,
+            prefetched: Option<Self::Prefetched>,
+        ) -> impl Future<
+            Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
+        > + Send {
+            self.inner.pull(range, prefetched)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_puller_drop_panic_on_worker_completion_cancels_before_the_channel_closes() {
+        // The worker completed normally, then dropping its `Shared` state drops
+        // the user puller. Its panicking destructor must cancel the root session
+        // token before the state's senders drop, so the driver sees the cancel
+        // and does not flush a completed-looking download.
+        let mock_data = build_mock_data(256);
+        let len = mock_data.len();
+        let result = download_multi(
+            DropPanickingPuller {
+                inner: MockPuller::new(&mock_data),
+                drop_panics: Arc::new(AtomicBool::new(true)),
+            },
+            None,
+            MemPusher::with_capacity(len),
+            DownloadOptions {
+                concurrent: 1,
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 16,
+                download_chunks: vec![0..len as u64],
+                pull_timeout: Duration::ZERO,
+                stall_timeout: Duration::ZERO,
+                min_chunk_size: 1,
+                max_speculative: 1,
+                max_unproductive_pushes: 3,
+            },
+        );
+        let aborted_at_close = timeout(Duration::from_secs(5), async {
+            while result.event_chain().recv().await.is_ok() {}
+            result.is_aborted()
+        })
+        .await
+        .expect("a puller drop panic must not keep the session alive");
+        assert!(
+            aborted_at_close,
+            "the session must be aborted before the event channel closes"
+        );
     }
 }

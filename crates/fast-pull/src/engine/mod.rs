@@ -20,6 +20,7 @@ pub mod write;
 
 use crate::multi::TokioHandle;
 use crate::session::clock::ProgressClock;
+use crate::session::panic::CatchUnwindDrop;
 use crate::{Event, ProgressEntry, PullStream, Puller, PullerError, WorkerId};
 use bytes::Bytes;
 use core::time::Duration;
@@ -278,12 +279,13 @@ where
 /// The sequential engine: one puller, no work queue, every attempt from byte 0.
 pub struct Sequential<R: Puller, WE: Send + Unpin + 'static> {
     /// Rebuilt between attempts that failed; the source may not support Range,
-    /// so there is no cursor to resume from.
-    pub puller: R,
+    /// so there is no cursor to resume from. Wrapped so a panicking destructor
+    /// cancels the session before the senders below drop.
+    pub puller: CatchUnwindDrop<R>,
     /// The prefetched response handed to the first attempt. Every attempt of a
     /// sequential download starts at byte 0, so the first one consumes it (if
-    /// it is still there) and later attempts get `None`.
-    pub prefetched: Option<R::Prefetched>,
+    /// it is still there) and later attempts get `None`. Wrapped like `puller`.
+    pub prefetched: CatchUnwindDrop<Option<R::Prefetched>>,
     /// Session event channel.
     pub tx: MTx<mpmc::List<Event<R::Error, WE>>>,
     /// Pull → push queue.
@@ -439,7 +441,8 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
     }
 
     fn rebuild(&mut self) {
-        self.puller = self.puller.clone();
+        let puller = R::clone(&self.puller);
+        self.puller = CatchUnwindDrop::with_token(puller, self.token.clone());
     }
 }
 
@@ -450,13 +453,15 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
 /// shared a loop; only the surrounding control flow moved here.
 pub struct Shared<R: Puller, WE: Send + Unpin + 'static> {
     /// Rebuilt between attempts that failed, so a retry leaves the rejected or
-    /// wedged client and source IP behind.
-    pub puller: R,
+    /// wedged client and source IP behind. Wrapped so a panicking destructor
+    /// cancels the session before the senders below drop.
+    pub puller: CatchUnwindDrop<R>,
     /// The prefetched response, taken by the worker whose task starts at byte 0.
     /// Every worker shares it; once taken no other pull can consume it. If no
     /// task starts at 0 the session drops it before spawning anyone, and a value
-    /// kept for a task is released when the write driver exits.
-    pub prefetched: Arc<Mutex<Option<R::Prefetched>>>,
+    /// kept for a task is released when the write driver exits. Wrapped like
+    /// `puller`.
+    pub prefetched: CatchUnwindDrop<Arc<Mutex<Option<R::Prefetched>>>>,
     /// The armed task this worker fills.
     pub task: ArmedTask,
     /// Queue the completed range is deregistered from and fresh work is stolen
@@ -472,6 +477,8 @@ pub struct Shared<R: Puller, WE: Send + Unpin + 'static> {
     pub clock: Arc<ProgressClock>,
     /// Worker-local cancellation token.
     pub token: CancellationToken,
+    /// Session-wide cancellation token, used by the user-field drop guards.
+    pub session_token: CancellationToken,
     /// Maximum time to wait for the request and for each next chunk.
     pub pull_timeout: Duration,
     /// Backoff for a clean end of the stream.
@@ -593,7 +600,8 @@ impl<R: Puller, WE: Send + Unpin + 'static> Shared<R, WE> {
     }
 
     fn rebuild(&mut self) {
-        self.puller = self.puller.clone();
+        let puller = R::clone(&self.puller);
+        self.puller = CatchUnwindDrop::with_token(puller, self.session_token.clone());
     }
 }
 
@@ -901,8 +909,8 @@ mod tests {
     ) -> (Mode<DirectPuller, ()>, DirectEvents) {
         let (tx, rx) = mpmc::unbounded_async::<Event<Infallible, ()>>();
         let mode = Mode::Sequential(Sequential {
-            puller: DirectPuller { shape, reads },
-            prefetched: None,
+            puller: CatchUnwindDrop::with_token(DirectPuller { shape, reads }, token.clone()),
+            prefetched: CatchUnwindDrop::with_token(None, token.clone()),
             tx,
             tx_push,
             clock: Arc::new(ProgressClock::new()),
@@ -1072,8 +1080,8 @@ mod tests {
             "seed one tolerated unproductive attempt"
         );
         let mut mode = Mode::Sequential(Sequential {
-            puller: FailingStreamPuller,
-            prefetched: None,
+            puller: CatchUnwindDrop::with_token(FailingStreamPuller, token.clone()),
+            prefetched: CatchUnwindDrop::with_token(None, token.clone()),
             tx,
             tx_push,
             clock: Arc::new(ProgressClock::new()),
