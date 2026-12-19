@@ -51,12 +51,33 @@ impl MemPusher {
         }
     }
     /// Create an in-memory pusher with a pre-allocated buffer of `capacity` bytes.
+    ///
+    /// # Panics
+    /// Panics if the allocation fails, including a `capacity` above
+    /// `isize::MAX`. Use [`try_with_capacity`](Self::try_with_capacity) to
+    /// report that as an error instead.
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
-        Self {
-            receive: Arc::new(Mutex::new(Vec::with_capacity(capacity))),
+        Self::try_with_capacity(capacity).expect("the buffer allocation failed")
+    }
+
+    /// Create an in-memory pusher with a pre-allocated buffer, reporting an
+    /// allocation failure instead of aborting the process.
+    ///
+    /// `push` already grows with `try_reserve`; this makes the constructor
+    /// consistent with it, so a size taken from untrusted metadata cannot abort
+    /// the process before a single byte is written.
+    ///
+    /// # Errors
+    /// Returns [`std::collections::TryReserveError`] when `capacity` cannot be
+    /// allocated (including a capacity above `isize::MAX`).
+    pub fn try_with_capacity(capacity: usize) -> Result<Self, std::collections::TryReserveError> {
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(capacity)?;
+        Ok(Self {
+            receive: Arc::new(Mutex::new(buffer)),
             listener: None,
-        }
+        })
     }
 }
 impl std::fmt::Debug for MemPusher {
@@ -166,6 +187,16 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn try_with_capacity_reports_an_unallocatable_size() {
+        // `usize::MAX` is a `CapacityOverflow` on every target; the constructor
+        // must report it instead of aborting the process, consistently with
+        // `push`'s `try_reserve` growth.
+        let err = MemPusher::try_with_capacity(usize::MAX)
+            .expect_err("an unallocatable capacity must be reported");
+        let _ = err;
+    }
 
     #[test]
     fn sequential_append() {

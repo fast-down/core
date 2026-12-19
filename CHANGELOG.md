@@ -38,6 +38,9 @@ made before it was introduced.
 - **`fast-pull`**: `BufWriterPusher::try_new`, which reports an unallocatable
   buffer as an error, and `BoxPusher::from_boxed`, which composes an
   already-type-erased pusher without adding a second error box.
+- **`fast-pull`**: `MemPusher::try_with_capacity`, a fallible counterpart to
+  `with_capacity` for a size that may come from untrusted metadata. `push`
+  already grows with `try_reserve`.
 
 ### Changed
 
