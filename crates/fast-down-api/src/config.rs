@@ -863,8 +863,9 @@ mod tests {
 
     #[test]
     fn max_unproductive_pushes_defaults_when_absent_from_toml() {
-        // The field carries the same default as every other optional key, so a
-        // `.fd` or config written before the option existed still loads.
+        // The `.fd` stores a `PartialConfig`, and every key there is optional, so
+        // a `.fd` written before the option existed still loads. (A complete
+        // `Config` is a different type: it requires every field.)
         let partial: PartialConfig = toml::from_str("").unwrap();
         assert_eq!(partial.max_unproductive_pushes, None);
         assert_eq!(partial.build().max_unproductive_pushes, 3);

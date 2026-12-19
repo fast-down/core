@@ -123,8 +123,8 @@ pub enum Event {
     ///
     /// Carries the `.part` path, the `.fd` state-file path, and the resolved
     /// [`PartialConfig`] used for this run: the caller's overrides merged with
-    /// any resumed progress, then folded against the crate defaults, so a field
-    /// that is `None` is at its crate default rather than missing. Call
+    /// any resumed progress, then **reduced against** the crate defaults, so a
+    /// field that is `None` is at its crate default rather than missing. Call
     /// `build()` on it for the effective configuration.
     ///
     /// `parsed_config` is boxed: `PartialConfig` is ~400 bytes, and inlining it

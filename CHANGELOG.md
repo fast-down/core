@@ -56,8 +56,11 @@ made before it was introduced.
   or non-suffix remainder instead of forwarding it as the next payload.
 - **`fast-pull`**: `CacheFilePusher::new` rejects a write buffer that cannot be
   allocated with `InvalidInput` instead of aborting the process.
-- **`fast-down-api`**: `Config` gained `max_unproductive_pushes`. The field is
-  `#[serde(default)]`, so a `Config` serialized before it existed still loads.
+- **`fast-down-api`**: `Config` gained `max_unproductive_pushes`. The `.fd`
+  state stores a `PartialConfig`, whose keys all carry `serde(default)`, so a
+  `.fd` written before the field existed still loads and `build()` fills it with
+  the default of `3`. Deserializing a complete `Config` is unchanged: it still
+  requires every field.
 
 - **`fast-pull`**: `PullerError::is_irrecoverable` defaults to `true`. An
   implementor that leaves the default now abandons the stream after any error,
