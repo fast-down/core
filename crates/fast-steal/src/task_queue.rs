@@ -5111,18 +5111,45 @@ mod tests {
     #[test]
     fn a_shrink_that_loses_a_preserved_worker_tops_the_pool_back_up() {
         let slots = Arc::new(Mutex::new(Vec::new()));
-        let ex = KillingExecutor(Slots(slots));
+        let ex = KillingExecutor(Slots(slots.clone()));
         let q = TaskQueue::new([0..10, 20..30, 40..50].into_iter());
         q.set_threads(3, 1, Some(&ex)).unwrap();
         assert_eq!(q.inner.lock().running.len(), 3);
 
         q.set_threads(2, 1, Some(&ex)).unwrap();
 
-        let guard = q.inner.lock();
-        assert_eq!(guard.running.len(), 2);
-        assert!(
-            guard.running.iter().all(|(task, _)| task.is_alive()),
-            "the shrink kept a dead registration instead of topping the pool up"
+        {
+            let guard = q.inner.lock();
+            assert_eq!(guard.running.len(), 2);
+            assert!(
+                guard.running.iter().all(|(task, _)| task.is_alive()),
+                "the shrink kept a dead registration instead of topping the pool up"
+            );
+            let mut running: Vec<_> = guard.running.iter().map(|(task, _)| task.get()).collect();
+            running.sort_by_key(|r| r.start);
+            assert_eq!(running, [20..30, 40..50]);
+            let waiting: Vec<_> = guard.waiting.iter().map(Task::get).collect();
+            assert_eq!(
+                waiting.len(),
+                1,
+                "the reclaimed range stays queued for a survivor"
+            );
+            assert_eq!(waiting[0], 0..10);
+        }
+        assert_eq!(
+            all_ranges(&q),
+            [0..10, 20..30, 40..50],
+            "the shrink and top-up must preserve every range"
+        );
+        assert_eq!(
+            slots.lock().unwrap().len(),
+            4,
+            "the top-up spawned exactly one replacement worker"
+        );
+        assert_eq!(
+            slots.lock().unwrap()[3].as_ref().unwrap().get(),
+            40..50,
+            "the replacement worker takes the parked range"
         );
     }
 
@@ -5144,15 +5171,25 @@ mod tests {
         );
         let guard = q.inner.lock();
         assert_eq!(guard.running.len(), 1, "only one kept worker survived");
-        assert!(
-            !guard.waiting.is_empty(),
-            "the reclaimed ranges are waiting for growth"
+        assert_eq!(guard.running[0].0.get(), 20..30);
+        let mut waiting: Vec<_> = guard.waiting.iter().map(Task::get).collect();
+        waiting.sort_by_key(|r| r.start);
+        assert_eq!(
+            waiting,
+            [0..10, 40..50],
+            "both the parked and the reclaimed range wait for growth"
         );
         drop(guard);
+        assert_eq!(all_ranges(&q), [0..10, 20..30, 40..50]);
 
         // With an executor the next call tops the pool back up.
         assert!(q.set_threads(2, 1, Some(&ex)).is_some());
         assert_eq!(q.inner.lock().running.len(), 2);
+        assert_eq!(
+            all_ranges(&q),
+            [0..10, 20..30, 40..50],
+            "the top-up must preserve every range"
+        );
     }
 
     /// A healthy shrink needs no executor: the kept workers are alive, so the
