@@ -2370,10 +2370,21 @@ mod tests {
             0..5,
             "the victim keeps the lower half"
         );
+        assert!(
+            guard.running[1].0.same_identity(t.as_task()),
+            "the caller's registration is rebound to the new ArmedTask"
+        );
+        assert_eq!(guard.running[1].0.get(), t.get());
         assert_eq!(
             guard.waiting.len(),
             0,
             "the split was handed out, not queued"
+        );
+        drop(guard);
+        assert_eq!(
+            q.steal(&mut t, 1, 1),
+            StealOutcome::Refilled,
+            "the rebound registration authenticates the worker's next steal"
         );
     }
 
@@ -2660,7 +2671,18 @@ mod tests {
             let guard = q.inner.lock();
             assert_eq!(guard.running.len(), 2, "no registration was lost");
             assert!(guard.waiting.is_empty(), "the range was handed out again");
+            assert!(
+                guard.running[0].0.same_identity(&t0),
+                "the caller's registration is rebound to its fresh cursor"
+            );
+            assert_eq!(guard.running[0].0.get(), t0.get());
         }
+        let mut t0 = ex.take_value_of(0);
+        assert_eq!(
+            q.steal(&mut t0, 100, 2),
+            StealOutcome::Refilled,
+            "the rebound registration survives the worker's next steal"
+        );
     }
 
     #[test]
@@ -2677,6 +2699,19 @@ mod tests {
             ex.task_of(1).get(),
             10..14,
             "the smaller peer is left alone"
+        );
+        {
+            let guard = q.inner.lock();
+            assert!(
+                guard.running[0].0.same_identity(t.as_task()),
+                "the caller's registration is rebound to the split-off ArmedTask"
+            );
+            assert_eq!(guard.running[0].0.get(), t.get());
+        }
+        assert_eq!(
+            q.steal(&mut t, 1, 1),
+            StealOutcome::Refilled,
+            "the rebound registration authenticates the worker's next steal"
         );
     }
 
@@ -2713,6 +2748,19 @@ mod tests {
         assert!(
             t.as_task().same_cursor(&ex.task_of(1)),
             "speculation must alias, not copy"
+        );
+        {
+            let guard = q.inner.lock();
+            assert!(
+                guard.running[0].0.same_identity(t.as_task()),
+                "the sharing worker's registration is rebound to the rebuilt task"
+            );
+            assert_eq!(guard.running[0].0.get(), t.get());
+        }
+        assert_eq!(
+            q.steal(&mut t, 1, 2),
+            StealOutcome::Refilled,
+            "the rebound registration authenticates the worker's next steal"
         );
     }
 
