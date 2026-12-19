@@ -118,10 +118,11 @@ made before it was introduced.
   speculative sharer, not just the fattest one. A full cursor no longer reports
   `NoWork` while a smaller one was shareable — which deregistered the worker for
   good and shrank the pool permanently.
-- **`fast-steal`**: a spawn whose worker claimed part of its range and then
-  exited is no longer mistaken for a runtime that drops spawns. Growth goes on
-  and the unclaimed remainder is reclaimed; only a spawn whose cursor was never
-  touched stops it.
+- **`fast-steal`**: growth no longer classifies spawns: every spawn is
+  registered unconditionally, a worker that exited is skipped as a dead
+  registration and its unclaimed range is reclaimed by a later sweep, and growth
+  stops only at the target or when `waiting` is empty and no live cursor can be
+  split.
 - **`fast-pull`**: a failing flush stops when the stall window expires instead of
   sleeping a longer `retry_gap` past it.
 - **`fast-pull`**: a source that keeps delivering empty chunks no longer pins the
