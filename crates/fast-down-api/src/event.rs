@@ -230,9 +230,16 @@ pub enum Event {
     PullProgress(WorkerId, ProgressEntry),
     /// Worker `id` is handing a pulled range to the sink (writing it to `.part`).
     ///
-    /// `ProgressEntry` is the range being written.
+    /// `ProgressEntry` is the range being written for this attempt. One chunk can
+    /// produce several of these: each retry reports it again with an advancing
+    /// start, past the bytes an earlier attempt already wrote.
     Pushing(WorkerId, ProgressEntry),
     /// Worker `id` failed to write `ProgressEntry` to the sink.
+    ///
+    /// The range is the one handed to the sink for **this attempt** (already
+    /// shifted past the bytes an earlier attempt wrote); with a cache decorator
+    /// the bytes that actually failed may lie elsewhere, and the reported range
+    /// is not a statement about which bytes are bad.
     ///
     /// Usually a single failed attempt: the engine retries it. A permanent error
     /// (`fast_down::PushError::is_irrecoverable`) is reported once and ends the
