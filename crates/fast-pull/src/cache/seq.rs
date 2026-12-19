@@ -155,6 +155,7 @@ impl<P: Pusher> Pusher for CacheSeqPusher<P> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::BufWriterPusher;
     use crate::utils::testkit::{
         FailingSink, OverlongRemainderSink, PartialSink, RecordingSink, TricklingSink, bb,
         check_overlapping_repush,
@@ -408,6 +409,87 @@ mod tests {
         assert!(p.flush().is_err(), "the sink never accepts a full chunk");
 
         assert!(p.flush().is_err(), "the sink never accepts a full chunk");
+    }
+
+    #[test]
+    fn seq_and_buf_writer_layers_both_rebuffer_on_a_partial_failure() {
+        // The production stack puts `BufWriterPusher` inside `CacheSeqPusher`.
+        // With `high = 10, low = 0` and a 12-byte `BufWriter`, pushing A [0..10)
+        // evicts it into the `BufWriter` (which buffers it); pushing B [20..24)
+        // stays below the high watermark. The first flush evicts B, which makes
+        // the `BufWriter` flush A: the partial sink writes 2 bytes of A and hands
+        // back the 8-byte tail, so the `BufWriter` keeps A's tail *and* returns B
+        // untouched, which `CacheSeqPusher` re-buffers whole.
+        use crate::utils::testkit::PartialSink;
+        let sink = PartialSink::new();
+        let mut p = CacheSeqPusher::new(BufWriterPusher::new(sink.clone(), 12), 10, 0);
+        p.push(&(0..10), Bytes::from_static(b"0123456789")).unwrap();
+        p.push(&(20..24), Bytes::from_static(b"wxyz")).unwrap();
+        assert_eq!(p.cache_size, 4, "only B is still in the seq cache");
+        assert_eq!(p.cache.keys().copied().collect::<Vec<_>>(), vec![20]);
+        assert_eq!(&p.cache[&20][..], b"wxyz");
+
+        assert!(
+            p.flush().is_err(),
+            "the inner BufWriter fails while flushing A's prefix"
+        );
+        assert_eq!(
+            p.cache_size, 4,
+            "B must be re-buffered whole in the seq cache after the inner push fails"
+        );
+        assert_eq!(p.cache.keys().copied().collect::<Vec<_>>(), vec![20]);
+        assert_eq!(&p.cache[&20][..], b"wxyz");
+        assert_eq!(
+            p.cache.values().map(Bytes::len).sum::<usize>(),
+            p.cache_size,
+            "cache_size must equal the cached bytes"
+        );
+        {
+            let pushes = sink.pushes.lock().unwrap();
+            assert_eq!(pushes.len(), 1, "only A reached the partial sink so far");
+            assert_eq!(pushes[0].0, 0..10);
+        }
+
+        // Retrying lets the BufWriter flush A's retained tail [2..10), then
+        // buffer and flush B [20..24).
+        p.flush().unwrap();
+        assert_eq!(p.cache_size, 0, "the cache must be empty after the retry");
+        let pushes = sink.pushes.lock().unwrap();
+        assert_eq!(pushes.len(), 3);
+        assert_eq!(pushes[0].0, 0..10);
+        assert_eq!(&pushes[0].1[..], b"0123456789");
+        assert_eq!(
+            pushes[1].0,
+            2..10,
+            "the BufWriter must have retained A's unwritten tail"
+        );
+        assert_eq!(&pushes[1].1[..], b"23456789");
+        assert_eq!(pushes[2].0, 20..24);
+        assert_eq!(&pushes[2].1[..], b"wxyz");
+        // Reconstruct the bytes actually persisted (PartialSink wrote the first
+        // 2 bytes of A on its first call and everything else on its later calls)
+        // and check that A and B are covered exactly once.
+        let mut persisted = [0u8; 24];
+        let mut covered = [0u8; 24];
+        persisted[..2].copy_from_slice(&pushes[0].1[..2]);
+        for count in &mut covered[..2] {
+            *count += 1;
+        }
+        for push in &pushes[1..] {
+            let start = usize::try_from(push.0.start).unwrap();
+            let end = usize::try_from(push.0.end).unwrap();
+            persisted[start..end].copy_from_slice(&push.1);
+            for count in &mut covered[start..end] {
+                *count += 1;
+            }
+        }
+        drop(pushes);
+        assert_eq!(&persisted[..10], b"0123456789");
+        assert_eq!(&persisted[20..24], b"wxyz");
+        assert!(
+            covered[..10].iter().all(|&c| c == 1) && covered[20..24].iter().all(|&c| c == 1),
+            "A and B must each be persisted exactly once: {covered:?}"
+        );
     }
 
     #[test]
