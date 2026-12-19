@@ -33,7 +33,9 @@ use super::util::{insert_chunk, rebuffer_tail, runs_longest_first};
 /// run that is already one chunk is left alone. That keeps later passes cheap at
 /// the cost of one allocation and copy per not-yet-merged run left behind — so a
 /// pass that writes nothing can still allocate as much as the remaining cache.
-#[derive(Debug)]
+/// A pass that **fails** stops at the failed run: the runs after it keep their
+/// original chunks, so retrying the flush does not copy the whole remaining
+/// cache on every attempt.
 pub struct CacheMergePusher<P> {
     inner: P,
     cache: BTreeMap<u64, Bytes>,
@@ -81,7 +83,14 @@ impl<P: Pusher> CacheMergePusher<P> {
         let mut curr_buf = BytesMut::new();
         let mut err = None;
         for (start, total_len) in runs {
-            let need_push = err.is_none() && self.cache_size > target_size;
+            // Once a run has failed, leave every later run in its original chunk
+            // structure: merging it only to put it back would copy the remaining
+            // cache on every retry of the failed flush. The next `evict_until`
+            // recomputes the runs and merges then.
+            if err.is_some() {
+                break;
+            }
+            let need_push = self.cache_size > target_size;
             let first_bytes = match self.cache.entry(start) {
                 Entry::Occupied(entry) => {
                     let is_merged = entry.get().len() == total_len;
@@ -406,6 +415,48 @@ mod tests {
         assert!(p.flush().is_err(), "the sink never accepts a full chunk");
 
         assert!(p.flush().is_err(), "the sink never accepts a full chunk");
+    }
+
+    #[test]
+    fn a_failed_run_leaves_the_later_runs_unmerged_for_the_retry() {
+        // The first (longest) run fails. Every later run must stay in its
+        // original chunk structure: merging it only to put it back would copy
+        // the remaining cache on every retry of the failed flush.
+        let sink = RecordingSink::new();
+        sink.fail_next.store(true, Ordering::SeqCst);
+        let mut p = CacheMergePusher::new(sink.clone(), 200, 0);
+        p.push(&(0..50), bb(&"A".repeat(50))).unwrap();
+        p.push(&(50..100), bb(&"A".repeat(50))).unwrap();
+        p.push(&(200..230), bb(&"B".repeat(30))).unwrap();
+        p.push(&(230..260), bb(&"B".repeat(30))).unwrap();
+        // Reaches the high watermark and starts the eviction, which fails on the
+        // first (longest) run.
+        let (_, held) = p.push(&(300..340), bb(&"C".repeat(40))).unwrap_err();
+        assert!(held.is_empty(), "the buffered chunk is held internally");
+
+        assert_eq!(
+            p.cache.keys().copied().collect::<Vec<_>>(),
+            vec![0, 200, 230, 300],
+            "only the failed run may be re-merged; the later ones keep their chunks"
+        );
+        assert_eq!(p.cache_size, 200);
+        assert_eq!(
+            p.cache.values().map(Bytes::len).sum::<usize>(),
+            p.cache_size,
+            "cache_size must equal the cached bytes"
+        );
+        assert!(
+            sink.pushes.lock().unwrap().is_empty(),
+            "the failing push is not recorded by the sink"
+        );
+
+        // The retry (the sink has recovered) drains every run in order.
+        p.flush().unwrap();
+        let pushes = sink.pushes.lock().unwrap();
+        let ranges: Vec<_> = pushes.iter().map(|(range, _)| range.clone()).collect();
+        assert_eq!(ranges, vec![0..100, 200..260, 300..340]);
+        drop(pushes);
+        assert_eq!(p.cache_size, 0);
     }
 
     #[test]
