@@ -5057,9 +5057,11 @@ mod tests {
     }
 
     /// An executor that drops its `ArmedTask` inline and then panics, exactly as a
-    /// runtime that fails mid-spawn would. Later spawns run normally.
+    /// runtime that fails mid-spawn would. It panics on the `panic_on`-th call;
+    /// every other call stores the task and returns a handle normally.
     struct PanicsOnce {
         calls: Arc<Mutex<usize>>,
+        panic_on: usize,
         tasks: Arc<Mutex<Vec<ArmedTask>>>,
     }
     struct PanicAbortHandle {
@@ -5076,12 +5078,12 @@ mod tests {
     impl Executor for PanicsOnce {
         type Handle = PanicAbortHandle;
         fn execute(&self, task: ArmedTask, _q: TaskQueue<Self::Handle>) -> Self::Handle {
-            let first = {
+            let call = {
                 let mut calls = self.calls.lock().unwrap();
                 *calls += 1;
-                *calls == 1
+                *calls
             };
-            if first {
+            if call == self.panic_on {
                 // The hostile shape: the value is gone before the unwind, so the
                 // range exists nowhere but in the observer the guard keeps.
                 drop(task);
@@ -5101,6 +5103,7 @@ mod tests {
     fn set_threads_requeues_a_range_when_execute_panics() {
         let ex = PanicsOnce {
             calls: Arc::new(Mutex::new(0)),
+            panic_on: 1,
             tasks: Arc::new(Mutex::new(Vec::new())),
         };
         let q = TaskQueue::new(core::iter::once(0..100));
@@ -5136,6 +5139,75 @@ mod tests {
         assert!(guard.running[0].0.is_alive());
         assert_eq!(guard.running[0].0.get(), 0..100);
         assert!(guard.waiting.is_empty());
+    }
+
+    /// When the first spawn succeeds and a later one panics, the recovery must
+    /// keep the already-registered worker alive and intact, requeue only the
+    /// failed spawn's range, and let the next call top the pool up without
+    /// duplicating slots or losing ranges.
+    #[test]
+    fn set_threads_keeps_existing_registrations_when_a_later_execute_panics() {
+        let ex = PanicsOnce {
+            calls: Arc::new(Mutex::new(0)),
+            panic_on: 2,
+            tasks: Arc::new(Mutex::new(Vec::new())),
+        };
+        let q = TaskQueue::new([0..100, 200..300].into_iter());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            q.set_threads(3, 1, Some(&ex))
+        }))
+        .is_err();
+        assert!(panicked, "the executor's panic must escape the queue call");
+        assert_eq!(*ex.calls.lock().unwrap(), 2);
+
+        {
+            let guard = q.inner.lock();
+            assert_eq!(
+                guard.running.len(),
+                1,
+                "the first successful spawn stays registered"
+            );
+            assert!(
+                guard.running[0].0.is_alive(),
+                "the first worker is still alive"
+            );
+            assert_eq!(
+                guard.running[0].0.get(),
+                0..100,
+                "the first registration keeps its cursor"
+            );
+            let waiting: Vec<_> = guard.waiting.iter().map(Task::get).collect();
+            assert_eq!(waiting.len(), 1, "only the failed spawn's range comes back");
+            assert_eq!(waiting[0], 200..300);
+        }
+        assert_eq!(
+            ex.tasks.lock().unwrap().len(),
+            1,
+            "the executor kept only the first worker's task"
+        );
+        assert_eq!(ex.tasks.lock().unwrap()[0].get(), 0..100);
+
+        // A live executor tops the pool up on the next call.
+        let live = PanicAbortExecutor {
+            slots: Arc::new(Mutex::new(Vec::new())),
+            aborts: Arc::new(Mutex::new(0)),
+        };
+        q.set_threads(3, 1, Some(&live)).unwrap();
+        {
+            let guard = q.inner.lock();
+            assert_eq!(guard.running.len(), 3, "the pool reaches the target");
+            assert!(guard.waiting.is_empty());
+        }
+        assert_eq!(
+            live.slots.lock().unwrap().len(),
+            2,
+            "the top-up spawns only the two missing workers"
+        );
+        assert_eq!(
+            all_ranges(&q),
+            [0..100, 200..250, 250..300],
+            "the existing registration and the split waiting range must tile the work"
+        );
     }
 
     /// A `Handle::abort` panic inside `cancel_task` unwinds while the queue's lock
