@@ -2531,6 +2531,48 @@ mod tests {
         );
     }
 
+    /// A speculative twin that calls `steal` without draining its shared cursor
+    /// first: the reclaim `take`s the *shared* remainder into `waiting`, so the
+    /// peer's cursor empties too and the caller gets the range back on a fresh
+    /// cursor. A `clone` instead of a `take` would hand the same bytes to two
+    /// workers.
+    #[test]
+    fn steal_reclaims_a_twins_shared_cursor_whole() {
+        let ex = SyncExecutor::new();
+        let q = TaskQueue::new([0..1, 100..200].into_iter());
+        q.set_threads(2, 1, Some(&ex)).unwrap();
+
+        // Worker 0 drains its crumb and joins worker 1's cursor speculatively:
+        // `min_chunk_size = 100` refuses to halve 100..200.
+        let mut t0 = ex.drained_task_of(0);
+        assert_eq!(q.steal(&mut t0, 100, 2), StealOutcome::Refilled);
+        let t0 = ex.rebind(0, t0);
+        assert_eq!(t0.get(), 100..200, "worker 0 shares worker 1's cursor");
+        assert!(t0.same_cursor(&ex.task_of(1)));
+
+        // Worker 0 calls `steal` again without draining: the reclaim must take
+        // the shared remainder, emptying the peer's cursor as well.
+        let mut t0 = ex.take_value_of(0);
+        assert_eq!(q.steal(&mut t0, 100, 2), StealOutcome::Refilled);
+        assert_eq!(t0.get(), 100..200, "the reclaimed range comes back whole");
+        assert!(
+            !t0.as_task().same_cursor(&ex.task_of(1)),
+            "the refill installs a fresh cursor, so the twin no longer shares"
+        );
+        let t0 = ex.rebind(0, t0);
+        assert_eq!(
+            ex.task_of(1).get(),
+            200..200,
+            "the shared cursor was emptied, so the peer cannot re-claim the span"
+        );
+        assert_eq!(t0.get(), 100..200);
+        {
+            let guard = q.inner.lock();
+            assert_eq!(guard.running.len(), 2, "no registration was lost");
+            assert!(guard.waiting.is_empty(), "the range was handed out again");
+        }
+    }
+
     #[test]
     fn steal_splits_the_busiest_peer() {
         let ex = SyncExecutor::new();
