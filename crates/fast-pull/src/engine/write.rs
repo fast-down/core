@@ -679,9 +679,10 @@ mod tests {
             || Received::Closed,
         );
 
+        // Two attempts, both counted: 5 - 2 = 3.
         assert_eq!(
             remaining.load(Ordering::SeqCst),
-            4,
+            3,
             "`1` tolerates one zero-progress flush and gives up on the second"
         );
         assert!(token.is_cancelled());
