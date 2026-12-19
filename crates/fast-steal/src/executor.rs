@@ -52,11 +52,13 @@ pub trait Executor {
     ///   [`StealOutcome::Unregistered`](crate::StealOutcome::Unregistered).
     /// - **Do not panic.** `set_threads` calls this *while holding the queue
     ///   lock*, once for each range it has just claimed — either taken out of
-    ///   `waiting` or split off the fattest running task. An unwind is contained:
-    ///   the queue's unwind guard puts the range's still-unclaimed remainder back
-    ///   into `waiting`, so only what this method claimed before panicking is
-    ///   lost (past the cursor, unrecoverable exactly as it is with a cooperative
-    ///   abort). The pool is left partially grown — every spawn that completed
+    ///   `waiting` or split off a running task (fattest first). An unwind is
+    ///   contained: the queue's unwind guard puts the range's still-unclaimed
+    ///   remainder back into `waiting`, so a panic *before* the spawn loses
+    ///   nothing. Only a span a worker this method had already spawned claimed is
+    ///   past the cursor and can no longer be re-queued by the queue, exactly as
+    ///   it is with a cooperative abort (the worker may still publish it). The
+    ///   pool is left partially grown — every spawn that completed
     ///   stays registered — and the panic escapes a queue operation whose callers
     ///   have no reason to expect it to be fallible.
     /// - **A value the runtime drops inline is reclaimed by a later sweep.**

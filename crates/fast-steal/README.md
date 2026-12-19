@@ -34,8 +34,9 @@ The executor captures the runtime it was built on and spawns every worker
 through that handle, never through a bare `tokio::spawn`: `set_threads` may be
 called from a plain OS thread (with no runtime context), and `tokio::spawn`
 would panic there. Each worker yields at a cooperative cancellation point,
-claims one unit with `safe_add_start`, and only then does the work, so an abort
-can never drop a span that was claimed but not published.
+then claims one unit with `safe_add_start` and does the work: the only
+suspension point is before the claim, so an abort lands after the previous unit
+was published.
 
 ```rust
 use fast_steal::{ArmedTask, Claim, Executor, Handle, StealOutcome, TaskQueue};
@@ -188,8 +189,10 @@ the caller got:
 
 Always use the returned range instead of assuming `start..start + bias`: a stale
 `start` still succeeds, but the span begins at the real cursor and is shorter
-than the bias. Claim before computing or publishing, so a cancellation can never
-leave a span that no worker will ever claim again.
+than the bias. Claim before computing, so two workers never compute the same
+unit; then publish the claimed unit before the next suspension point, so a
+cancellation cannot drop it. The claim is what moves the cursor past the span,
+so an await between the claim and the publish lets an abort truncate it.
 
 ### `StealOutcome`
 
@@ -206,9 +209,10 @@ leave a span that no worker will ever claim again.
   [`TaskQueue::set_threads`] gets work moving again, and it does so by spawning a
   **new** worker through `Executor::execute`.
 - `StealOutcome::Unregistered` — no registration has the identity of the
-  `ArmedTask` passed: the worker has already left (a failed steal, a shrink, a
-  liveness sweep), or the value was never handed out. No work is handed out and
-  the caller's state is unchanged (dead registrations are still swept first).
+  `ArmedTask` passed: the worker has already left (a failed steal, a shrink,
+  `cancel_task`, a liveness sweep), or the value was never handed out. No work is
+  handed out and the caller's state is unchanged (dead registrations are still
+  swept first).
 
 Only `Refilled` means "more work". Treating `Unregistered` as a harmless
 "nothing to do" would let a worker that already left download a range the queue
@@ -235,7 +239,10 @@ size, and an optional executor:
   `threads` live workers either. A call that needs to grow **without** an
   executor returns `None` — including the top-up after a shrink, when a kept
   worker died during the call; the sweep still runs, so the next call with an
-  executor resumes the growth. Every spawn is registered,
+  executor resumes the growth. A shrink the same call performed is not rolled
+  back: the surplus workers are already aborted and their registrations parked in
+  `waiting`, so the pool is smaller even though the call reports `None`. Every
+  spawn is registered,
   including one a dead runtime drops (it is swept later), so `Executor::execute`
   runs at most until the pool reaches `threads`. `0` is clamped to
   one, and there is no constant upper bound on the target (with
