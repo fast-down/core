@@ -18,17 +18,16 @@ use tokio_util::sync::CancellationToken;
 /// [`is_aborted`](crate::DownloadResult::is_aborted) instead of a successful
 /// result.
 ///
-/// Pull and worker tasks do not use this guard: they use [`CompletionGuard`],
-/// which covers both an unwind and a drop without unwinding.
+/// Only the write driver uses this guard: pull and worker tasks use
+/// [`CompletionGuard`], which covers both an unwind and a drop without
+/// unwinding. A worker's unclaimed range is not this guard's concern; the
+/// queue's liveness sweep (`sweep_dead`, run by its operations) reclaims a dead
+/// worker's interval into `waiting`.
 ///
 /// `std::thread::panicking()` tells an unwind from every other exit — a normal
 /// return, and a future dropped by `abort` or by a runtime shutdown. It covers
 /// **only** the unwind: a dropped future does not unwind, so this guard does
-/// nothing there and a [`CompletionGuard`] is needed as well.
-///
-/// It does not hand a worker's unclaimed range back: `TaskQueue::set_threads`
-/// sweeps dead workers and takes their remaining interval into `waiting`, which
-/// covers both a panic and an exit that dropped work.
+/// nothing there and a [`CompletionGuard`] is needed for that path.
 pub struct PanicGuard(pub CancellationToken);
 
 impl Drop for PanicGuard {
@@ -137,8 +136,9 @@ impl<T> Drop for CatchUnwindDrop<T> {
 ///
 /// Declare it **after** the worker state so it drops first: the cancellation
 /// must land before the state's senders go away, or the driver can observe the
-/// disconnect while the token is still live. Inside a task body that means
-/// re-binding it as the last local (`let mut guard = guard;`).
+/// disconnect while the token is still live. Inside a task body construct it
+/// from a clone of the token and declare it after the state; the state then
+/// drops after it.
 ///
 /// For a future that may be dropped **before its first poll**, the drop order of
 /// an `async move` block's captured fields cannot be relied on — the language

@@ -2756,11 +2756,12 @@ mod tests {
         // The assertions below pin the observable contract of a panicking pull:
         // the session is aborted, no `Finished` is reported, and the sink is not
         // flushed. They do **not** prove the drop order on their own: the window
-        // between the senders dropping and `PanicGuard` cancelling is a few
-        // instructions, so the cancel wins in practice even when the guard is
-        // declared first (verified by restoring the old order). The order is
-        // therefore fixed by construction in `download_single` — the guard is
-        // declared after `Mode` — and `Flushing` only catches a grosser
+        // between the senders dropping and cancellation is a few instructions,
+        // so the cancel wins in practice even when the guard is declared first
+        // (verified by restoring the old order). The order is therefore fixed by
+        // construction in `download_single` — the body-local `CompletionGuard`
+        // is declared after `Mode`, with the outer `ArmedFuture` guard covering
+        // drops before the first poll — and `Flushing` only catches a grosser
         // regression, such as a guard that stops cancelling altogether.
         let result = download_single(
             PanickingPuller,
