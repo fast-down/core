@@ -65,8 +65,9 @@ pub fn push_queue_slots(requested: usize) -> usize {
 /// Only [`Sequential`] keeps this bound. A concurrent worker re-requests its
 /// range without an attempt limit, exactly as the session did before the two
 /// engines shared a loop; a source that delivers nothing is bounded by the
-/// queue and the stall watchdog, while a delivered prefix advances the shared
-/// cursor and the range still completes.
+/// stall watchdog (and the caller's abort) — the queue only applies
+/// backpressure — while a delivered prefix advances the shared cursor and the
+/// range still completes.
 pub struct Attempts {
     furthest: u64,
     unproductive: u32,

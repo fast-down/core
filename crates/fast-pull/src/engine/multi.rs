@@ -21,9 +21,9 @@ use tokio_util::sync::CancellationToken;
 ///
 /// Controls chunk splitting, speculation, pull timeouts, and write queue capacity.
 ///
-/// Unlike [`single::DownloadOptions`](crate::single::DownloadOptions), this
-/// struct is **not** `#[non_exhaustive]`, so adding a field is a breaking change
-/// for callers that build it literally.
+/// Like [`single::DownloadOptions`](crate::single::DownloadOptions), this struct
+/// is **not** `#[non_exhaustive]`, so adding a field is a breaking change for
+/// callers that build it literally.
 #[derive(Debug, Clone)]
 pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
     /// Initial byte ranges to download, each an independent unit of work.

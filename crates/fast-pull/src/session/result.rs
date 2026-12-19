@@ -214,9 +214,12 @@ where
     ///
     /// The session gets no shared [`FlushGuard`]; the engines use
     /// [`with_guard`](Self::with_guard) so the watchdog and the write driver
-    /// share theirs. This method is public only for the crate's own tests: it is
+    /// share theirs. This method is public only for this crate's own tests
+    /// (unit tests and the `tests/` integration tests such as `alloc.rs`): it is
     /// not part of the stable surface and may change or disappear in any
-    /// release.
+    /// release. Its signature names `crossfire` and `fast-steal` types that this
+    /// crate does not re-export, so a downstream caller cannot construct the
+    /// arguments anyway; do not depend on it.
     #[doc(hidden)]
     pub fn new_for_tests(
         event_chain: MAsyncRx<mpmc::List<Event<RE, WE>>>,

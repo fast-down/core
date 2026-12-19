@@ -196,7 +196,9 @@ pub trait Pusher: Send + 'static {
     /// [`max_unproductive_pushes`](crate::single::DownloadOptions::max_unproductive_pushes)
     /// for the sequential engine,
     /// [`max_unproductive_pushes`](crate::multi::DownloadOptions::max_unproductive_pushes)
-    /// for the concurrent one (three in both by default). Giving up cancels the
+    /// for the concurrent one (three in `fast-down-api`'s `Config` by default;
+    /// neither `DownloadOptions` type has a `Default`, so they have no default of
+    /// their own). Giving up cancels the
     /// session and skips the flush, so the download is reported as aborted rather
     /// than retried forever. A sink that keeps persisting a prefix and then
     /// failing does not hit that bound: the written prefix counts as progress
@@ -239,13 +241,17 @@ pub trait Pusher: Send + 'static {
     /// `true` is not retried at all: the session is cancelled with the error
     /// reported once.
     ///
-    /// When the stall window is disabled, a flush that keeps failing without
-    /// moving anything is still bounded by
+    /// When the stall window is disabled, a flush that keeps failing without a
+    /// **progress-listener report** (a write the engine cannot see) is still
+    /// bounded by
     /// [`max_unproductive_pushes`](crate::multi::DownloadOptions::max_unproductive_pushes):
     /// after that many consecutive failures the session is cancelled (with the
     /// same "no flush, aborted" ending as the push bound). Only with both bounds
     /// disabled (`stall_timeout == 0` and `max_unproductive_pushes == 0`) does a
-    /// failing flush retry until the caller aborts.
+    /// failing flush retry until the caller aborts. A sink that persists bytes
+    /// during a flush should therefore report them through the listener it was
+    /// given; a flush that writes without reporting is indistinguishable from
+    /// one that wrote nothing.
     ///
     /// The classification is best-effort: platform errors that cannot be mapped
     /// reliably (for example `EBADF` or `EIO` on a removed device) are left as
