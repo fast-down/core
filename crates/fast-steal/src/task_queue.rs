@@ -4116,6 +4116,104 @@ mod tests {
         assert_eq!(total, 1000, "split ranges do not cover 0..1000: {ranges:?}");
     }
 
+    /// A peer claiming units with `safe_add_start` while another registered
+    /// worker repeatedly drains its own cursor and steals/shares the peer's:
+    /// every claimed span and the queue's final (empty) remainder must tile the
+    /// original range with no loss or overlap.
+    #[test]
+    fn concurrent_steal_and_peer_claims_partition_the_range() {
+        use std::thread;
+
+        const END: u64 = 4_000;
+        const MIN_CHUNK: u64 = 8;
+
+        let ex = SyncExecutor::new();
+        let q = TaskQueue::new(core::iter::once(0..END));
+        q.set_threads(1, 1, Some(&ex)).unwrap();
+
+        // The queue's single worker owns 0..END; move its value to the peer
+        // thread. A second, manually registered worker starts on an empty cursor
+        // and plays the stealer.
+        let peer_task = ex.take_value_of(0);
+        let mut stealer_task = ArmedTask::new(0..0);
+        {
+            let mut guard = q.inner.lock();
+            assert_eq!(guard.running.len(), 1);
+            let (registered, handle) = registration(1, &stealer_task);
+            guard.running.push_back((registered, handle));
+        }
+
+        let peer = thread::spawn(move || {
+            let mut spans = Vec::new();
+            loop {
+                let range = peer_task.get();
+                if range.start >= range.end {
+                    break;
+                }
+                match peer_task.safe_add_start(range.start, 1) {
+                    Claim::Span(span) | Claim::Last(span) => spans.push(span),
+                    Claim::Exhausted => {}
+                }
+            }
+            spans
+        });
+
+        let stealer_queue = q.clone();
+        let stealer = thread::spawn(move || {
+            let mut spans = Vec::new();
+            let mut refills = 0usize;
+            let last_outcome = loop {
+                // Drain whatever this worker currently owns, then ask for more.
+                loop {
+                    let range = stealer_task.get();
+                    if range.start >= range.end {
+                        break;
+                    }
+                    match stealer_task.safe_add_start(range.start, 1) {
+                        Claim::Span(span) | Claim::Last(span) => spans.push(span),
+                        Claim::Exhausted => {}
+                    }
+                }
+                match stealer_queue.steal(&mut stealer_task, MIN_CHUNK, 2) {
+                    StealOutcome::Refilled => refills += 1,
+                    outcome => break outcome,
+                }
+            };
+            (spans, refills, last_outcome)
+        });
+
+        let mut spans = peer.join().unwrap();
+        let (stealer_spans, refills, last_outcome) = stealer.join().unwrap();
+        spans.extend(stealer_spans);
+        spans.sort_unstable_by_key(|span| span.start);
+        assert!(refills > 0, "the stealer never obtained any work");
+        assert_eq!(
+            last_outcome,
+            StealOutcome::NoWork,
+            "the stealer must leave through NoWork, not a lost registration"
+        );
+        let mut next = 0;
+        for span in spans {
+            assert_eq!(
+                span.start, next,
+                "a span was skipped or claimed twice: next expected {next}, got {span:?}"
+            );
+            assert!(span.end > span.start, "an empty span was reported");
+            next = span.end;
+        }
+        assert_eq!(next, END, "the claims must cover 0..{END}");
+        let mut guard = q.inner.lock();
+        guard.sweep_dead();
+        assert!(
+            guard.running.iter().all(|(task, _)| task.remain() == 0),
+            "no unclaimed range may remain in running"
+        );
+        assert!(
+            guard.waiting.is_empty(),
+            "no unclaimed range may remain in waiting"
+        );
+    }
+
     /// `cancel_task` is a no-op when the registered caller has no speculative
     /// twin: nothing is aborted and no worker is deregistered. This guards
     /// against the call spuriously dropping the caller from `running`.

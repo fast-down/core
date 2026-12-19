@@ -842,6 +842,92 @@ mod tests {
         assert_eq!(task.remain(), 0);
     }
 
+    /// `safe_add_start`, `split_two` and `take` all compare-and-swap the same
+    /// packed cursor. The per-operation contention tests above never mix them,
+    /// so a retry branch that reused a stale snapshot after another operation
+    /// committed would go unnoticed. Three threads race all three operations on
+    /// one cursor; whatever they return must be pairwise disjoint and together
+    /// tile the original range.
+    #[test]
+    fn mixed_cursor_operations_partition_the_range() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        const END: u64 = 10_000;
+        let cursor = Task::new(0..END);
+        let mut claim_armed = ArmedTask::new(0..0);
+        claim_armed.share_state(&cursor);
+        let progress = Arc::new(AtomicBool::new(false));
+
+        let claim_flag = progress.clone();
+        let claimer = thread::spawn(move || {
+            let mut spans = Vec::new();
+            loop {
+                let range = claim_armed.get();
+                if range.start >= range.end {
+                    break;
+                }
+                match claim_armed.safe_add_start(range.start, 1) {
+                    Claim::Span(span) | Claim::Last(span) => {
+                        claim_flag.store(true, AtomicOrdering::Release);
+                        spans.push(span);
+                    }
+                    Claim::Exhausted => {}
+                }
+            }
+            spans
+        });
+
+        let split_task = cursor.clone();
+        let split_flag = progress.clone();
+        let splitter = thread::spawn(move || {
+            let mut spans = Vec::new();
+            while let Some(high) = split_task.split_two(2) {
+                split_flag.store(true, AtomicOrdering::Release);
+                spans.push(high);
+            }
+            spans
+        });
+
+        let take_task = cursor.clone();
+        let taker = thread::spawn(move || {
+            while !progress.load(AtomicOrdering::Acquire) {
+                thread::yield_now();
+            }
+            let mut spans = Vec::new();
+            if let Some(whole) = take_task.take() {
+                spans.push(whole);
+            }
+            spans
+        });
+
+        let mut spans: Vec<_> = claimer
+            .join()
+            .unwrap()
+            .into_iter()
+            .chain(splitter.join().unwrap())
+            .chain(taker.join().unwrap())
+            .collect();
+        spans.sort_unstable_by_key(|span| span.start);
+        let mut next = 0;
+        for span in spans {
+            assert_eq!(
+                span.start, next,
+                "a span was skipped or returned twice: next expected {next}, got {span:?}"
+            );
+            assert!(
+                span.end > span.start,
+                "an empty span was reported as claimed"
+            );
+            next = span.end;
+        }
+        assert_eq!(next, END, "the mixed operations must cover 0..{END}");
+        let rest = cursor.get();
+        assert_eq!(
+            rest.start, rest.end,
+            "the cursor must be empty after every span was handed out"
+        );
+    }
+
     /// `Task::new` panics on an inverted range.
     #[test]
     #[should_panic(expected = "assertion failed")]
