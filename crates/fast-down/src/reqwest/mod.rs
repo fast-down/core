@@ -117,7 +117,9 @@ impl HttpHeaders for HeaderMap {
 /// engine sleeps for the returned gap, so the stall watchdog is the only thing
 /// left to end the session, and with `stall_timeout` disabled it never does.
 /// The wait is advisory, so it is clamped here, at the single point both the
-/// download and the prefetch read it through.
+/// download and the prefetch read it through. A parsed value is a server hint
+/// only: callers combine it with the configured retry gap using `max`, so
+/// `Retry-After: 0` cannot shorten the caller's own backoff.
 pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// Parse the `Retry-After` response header into a [`Duration`].
@@ -125,7 +127,9 @@ pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 /// Supports both the delta-seconds format (integer) and the HTTP-date format.
 /// Returns `None` if the header is missing or unparseable. The result is capped
 /// at [`MAX_RETRY_AFTER`]: the header is a hint from the server, not a bound the
-/// caller agreed to.
+/// caller agreed to. `0` (or a past date) is returned as a zero duration; the
+/// caller must take the maximum with its configured retry gap so a zero hint
+/// never removes the backoff.
 #[must_use]
 pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     let retry_after = headers.get(header::RETRY_AFTER)?;

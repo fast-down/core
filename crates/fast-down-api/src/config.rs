@@ -174,19 +174,21 @@ pub struct Config {
 
     /// Default retry interval after a request failure. Recommended: `500ms`
     ///
-    /// This gap is the caller's own choice and is used as configured whenever the
-    /// server gives no `Retry-After`. How a server-provided value is applied
-    /// depends on the phase:
+    /// This gap is the caller's own choice and is the baseline whenever the
+    /// server gives no `Retry-After`, and the minimum when it does. How a
+    /// server-provided value is applied depends on the phase:
     ///
-    /// - **Prefetch** ([`crate::State::build`]): the header takes precedence and
-    ///   is clamped to one minute. The header is untrusted, and the attempt it
-    ///   delays cannot be cancelled, so an unclamped `503 + Retry-After: 3600`
-    ///   would park the build — and, in a [`crate::Queue`], the slot — for an
-    ///   hour.
+    /// - **Prefetch** ([`crate::State::build`]): the header is clamped to one
+    ///   minute and the wait is the longer of that value and this gap. The
+    ///   header is untrusted, and the attempt it delays cannot be cancelled, so
+    ///   an unclamped `503 + Retry-After: 3600` would park the build — and, in
+    ///   a [`crate::Queue`], the slot — for an hour. A server value below this
+    ///   gap (including `Retry-After: 0`) cannot shorten the wait.
     /// - **Download** (the `fast-pull` engines): the header is clamped to the
     ///   same one-minute ceiling by the HTTP layer, and the engine sleeps the
-    ///   clamped gap. A wait longer than [`Config::stall_timeout`] is simply a
-    ///   period with no accepted chunk, so such a run ends as
+    ///   longer of that clamped value and this gap; `Retry-After: 0` therefore
+    ///   still waits this gap. A wait longer than [`Config::stall_timeout`] is
+    ///   simply a period with no accepted chunk, so such a run ends as
     ///   [`Event::Stalled`](crate::Event::Stalled) rather than sleeping
     ///   indefinitely; set `stall_timeout` (or `Duration::ZERO` to disable that
     ///   guard) with this in mind.

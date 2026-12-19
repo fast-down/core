@@ -3877,4 +3877,151 @@ mod tests {
         .expect("the driver must release the prefetched value while unwinding");
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
+
+    /// Returns one failed request carrying a server `Retry-After: 0`
+    /// (`Some(Duration::ZERO)`), then serves the requested range. Records when
+    /// each request was issued.
+    #[derive(Clone)]
+    struct ZeroRetryAfterOncePuller {
+        data: Arc<[u8]>,
+        failed: Arc<AtomicBool>,
+        calls: Arc<Mutex<Vec<Instant>>>,
+    }
+
+    impl crate::Puller for ZeroRetryAfterOncePuller {
+        type Error = RecoverableErr;
+        type Prefetched = ();
+        fn pull(
+            &mut self,
+            range: Option<&ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
+        ) -> impl Future<
+            Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
+        > + Send {
+            self.calls.lock().push(Instant::now());
+            if !self.failed.swap(true, Ordering::SeqCst) {
+                return std::future::ready(Err((RecoverableErr, Some(Duration::ZERO))));
+            }
+            let data: Vec<u8> = match range {
+                Some(r) => self.data[r.start as usize..r.end as usize].to_vec(),
+                None => self.data.to_vec(),
+            };
+            let items: Vec<PullResult<Bytes, RecoverableErr>> = data
+                .chunks(2)
+                .map(|c| Ok(Bytes::copy_from_slice(c)))
+                .collect();
+            std::future::ready(Ok(stream::iter(items)))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_zero_retry_after_still_waits_the_configured_request_gap() {
+        let mock_data = build_mock_data(64);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let puller = ZeroRetryAfterOncePuller {
+            data: Arc::from(mock_data.as_slice()),
+            failed: Arc::new(AtomicBool::new(false)),
+            calls: calls.clone(),
+        };
+        let pusher = MemPusher::with_capacity(mock_data.len());
+        let receive = pusher.receive.clone();
+        let result = download_multi(
+            puller,
+            None,
+            pusher,
+            DownloadOptions {
+                concurrent: 1,
+                retry_gap: Duration::from_millis(120),
+                push_queue_cap: 16,
+                download_chunks: vec![0..mock_data.len() as u64],
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout: Duration::ZERO,
+                min_chunk_size: 1,
+                max_speculative: 1,
+                max_unproductive_pushes: 3,
+            },
+        );
+        timeout(Duration::from_secs(5), async {
+            while result.event_chain().recv().await.is_ok() {}
+        })
+        .await
+        .expect("the retried request must complete the download");
+        assert!(!result.is_aborted());
+        assert_eq!(&**receive.lock(), mock_data);
+        let calls = calls.lock();
+        assert_eq!(calls.len(), 2, "the failed request must be retried once");
+        let waited = calls[1].duration_since(calls[0]);
+        drop(calls);
+        assert!(
+            waited >= Duration::from_millis(80),
+            "Retry-After: 0 must not shorten the configured retry_gap, waited {waited:?}"
+        );
+    }
+
+    /// Yields a recoverable stream error carrying `Retry-After: 0` and then the
+    /// requested range in the same stream.
+    #[derive(Clone)]
+    struct ZeroRetryAfterStreamErrPuller {
+        data: Arc<[u8]>,
+    }
+
+    impl crate::Puller for ZeroRetryAfterStreamErrPuller {
+        type Error = RecoverableErr;
+        type Prefetched = ();
+        fn pull(
+            &mut self,
+            range: Option<&ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
+        ) -> impl Future<
+            Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
+        > + Send {
+            let data: Vec<u8> = match range {
+                Some(r) => self.data[r.start as usize..r.end as usize].to_vec(),
+                None => self.data.to_vec(),
+            };
+            let items: Vec<PullResult<Bytes, RecoverableErr>> =
+                std::iter::once(Err((RecoverableErr, Some(Duration::ZERO))))
+                    .chain(data.chunks(2).map(|c| Ok(Bytes::copy_from_slice(c))))
+                    .collect();
+            std::future::ready(Ok(stream::iter(items)))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_zero_retry_after_still_waits_the_configured_stream_gap() {
+        let mock_data = build_mock_data(64);
+        let pusher = MemPusher::with_capacity(mock_data.len());
+        let receive = pusher.receive.clone();
+        let result = download_multi(
+            ZeroRetryAfterStreamErrPuller {
+                data: Arc::from(mock_data.as_slice()),
+            },
+            None,
+            pusher,
+            DownloadOptions {
+                concurrent: 1,
+                retry_gap: Duration::from_millis(120),
+                push_queue_cap: 16,
+                download_chunks: vec![0..mock_data.len() as u64],
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout: Duration::ZERO,
+                min_chunk_size: 1,
+                max_speculative: 1,
+                max_unproductive_pushes: 3,
+            },
+        );
+        let started = Instant::now();
+        timeout(Duration::from_secs(5), async {
+            while result.event_chain().recv().await.is_ok() {}
+        })
+        .await
+        .expect("the stream error must be retried and the download complete");
+        assert!(!result.is_aborted());
+        assert!(
+            started.elapsed() >= Duration::from_millis(80),
+            "Retry-After: 0 must not shorten the configured retry_gap, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(&**receive.lock(), mock_data);
+    }
 }

@@ -116,6 +116,15 @@ impl Attempts {
     }
 }
 
+/// Resolve the backoff before a retry.
+///
+/// A server-provided `Retry-After` may lengthen the wait, never shorten the
+/// caller's configured gap: a `Retry-After: 0` must not turn a configured
+/// backoff into a hot retry loop.
+fn resolve_retry_gap(server: Option<Duration>, configured: Duration) -> Duration {
+    server.map_or(configured, |server| server.max(configured))
+}
+
 /// What a worker asks the driver to do after a claim.
 enum Next {
     /// Issue the request the claim just selected and announced.
@@ -328,7 +337,7 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
                     return Outcome::Done;
                 }
                 return Outcome::Backoff {
-                    gap: retry_gap.unwrap_or(self.retry_gap),
+                    gap: resolve_retry_gap(retry_gap, self.retry_gap),
                     rebuild: true,
                 };
             }
@@ -399,6 +408,7 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
                 Err((e, retry_gap)) => {
                     let is_irrecoverable = e.is_irrecoverable();
                     let _ = self.tx.send(Event::PullError(SEQUENTIAL_ID, e));
+                    let gap = resolve_retry_gap(retry_gap, self.retry_gap);
                     if is_irrecoverable {
                         // The error left this stream unusable, so the attempt is
                         // abandoned: drop it and restart on a rebuilt puller
@@ -415,12 +425,12 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
                             // and the API reports the download as incomplete.
                             return Outcome::Done;
                         }
-                        tokio::time::sleep(retry_gap.unwrap_or(self.retry_gap)).await;
+                        tokio::time::sleep(gap).await;
                         return Outcome::Claim { rebuild: true };
                     }
                     // A recoverable error leaves the stream usable: keep reading
                     // it instead of requesting the source again.
-                    tokio::time::sleep(retry_gap.unwrap_or(self.retry_gap)).await;
+                    tokio::time::sleep(gap).await;
                 }
             }
         }
@@ -564,7 +574,7 @@ impl<R: Puller, WE: Send + Unpin + 'static> Shared<R, WE> {
             Some(Err((e, retry_gap))) => {
                 let _ = self.tx.send(Event::PullError(self.id, e));
                 Outcome::Backoff {
-                    gap: retry_gap.unwrap_or(self.cfg_retry_gap),
+                    gap: resolve_retry_gap(retry_gap, self.cfg_retry_gap),
                     rebuild: true,
                 }
             }
@@ -757,7 +767,7 @@ where
                 let _ = ctx.tx.send(Event::PullError(ctx.id, e));
                 tokio::select! {
                     () = ctx.worker_token.cancelled() => return StreamExit::Cancelled,
-                    () = tokio::time::sleep(retry_gap.unwrap_or(ctx.cfg_retry_gap)) => {}
+                    () = tokio::time::sleep(resolve_retry_gap(retry_gap, ctx.cfg_retry_gap)) => {}
                 };
                 if is_irrecoverable {
                     // Nothing left in this stream: the attempt is abandoned.
@@ -969,6 +979,25 @@ mod tests {
         assert!(
             !finished,
             "a driven-out session reports no `Finished`, exactly like a cancelled one"
+        );
+    }
+
+    #[test]
+    fn resolve_retry_gap_never_shortens_the_configured_gap() {
+        let configured = Duration::from_millis(50);
+        assert_eq!(resolve_retry_gap(None, configured), configured);
+        assert_eq!(
+            resolve_retry_gap(Some(Duration::ZERO), configured),
+            configured,
+            "Retry-After: 0 must not clear the configured backoff"
+        );
+        assert_eq!(
+            resolve_retry_gap(Some(Duration::from_millis(10)), configured),
+            configured
+        );
+        assert_eq!(
+            resolve_retry_gap(Some(Duration::from_secs(5)), configured),
+            Duration::from_secs(5)
         );
     }
 

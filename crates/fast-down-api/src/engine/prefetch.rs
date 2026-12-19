@@ -15,22 +15,21 @@ use url::Url;
 /// only ever stopped by dropping its future, and the queue holds the slot for
 /// the whole build. A server answering `503 + Retry-After: 3600` would park the
 /// build — and that slot — for an hour. The header is therefore honoured up to
-/// this ceiling and no further; the retry budget is
+/// this ceiling and no further, and it only extends — never shortens — the
+/// configured [`Config::retry_gap`], the caller's own knob. The retry budget is
 /// [`Config::retry_times`](crate::Config::retry_times), so a cap on the wait
 /// only makes the next attempt come sooner.
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 
 /// How long to wait before the next metadata attempt.
 ///
-/// A server-provided `Retry-After` is clamped to [`MAX_RETRY_WAIT`];
-/// [`Config::retry_gap`] is the caller's own knob and is used as configured.
+/// A server-provided `Retry-After` is clamped to [`MAX_RETRY_WAIT`] and may only
+/// lengthen the wait: it never shortens [`Config::retry_gap`], the caller's own
+/// knob, which is therefore also the lower bound when the server sends
+/// `Retry-After: 0`.
 #[must_use]
 fn retry_wait(retry_after: Option<Duration>, gap: Duration) -> Duration {
-    match retry_after {
-        Some(server) if server > MAX_RETRY_WAIT => MAX_RETRY_WAIT,
-        Some(server) => server,
-        None => gap,
-    }
+    retry_after.map_or(gap, |server| server.min(MAX_RETRY_WAIT).max(gap))
 }
 
 /// Resolve the remote file's metadata, retrying up to
@@ -381,6 +380,49 @@ mod tests {
             retry_wait(None, Duration::from_millis(500)),
             Duration::from_millis(500),
             "without the header the configured gap is used as configured"
+        );
+        assert_eq!(
+            retry_wait(Some(Duration::ZERO), Duration::from_millis(500)),
+            Duration::from_millis(500),
+            "Retry-After: 0 must not shorten the configured gap"
+        );
+        assert_eq!(
+            retry_wait(Some(Duration::from_millis(100)), Duration::from_millis(500)),
+            Duration::from_millis(500),
+            "a server value below the configured gap cannot shorten it"
+        );
+        assert_eq!(
+            retry_wait(Some(Duration::from_secs(3600)), Duration::from_secs(90)),
+            Duration::from_secs(90),
+            "the ceiling applies to the server value, not the caller's own gap"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_zero_retry_after_still_waits_the_configured_gap() {
+        // A 503 with `Retry-After: 0` must not turn the retry into a hot loop:
+        // the configured `retry_gap` is the lower bound.
+        let (addr, hits) = retry_after_server("0").await;
+        let url = Url::parse(&format!("http://{addr}/blocked")).unwrap();
+        let config = Config {
+            proxy: Proxy::No,
+            retry_times: 2,
+            retry_gap: Duration::from_millis(100),
+            ..Config::default()
+        };
+        let (tx, _rx) = create_channel();
+        let started = tokio::time::Instant::now();
+        let result = prefetch(&url, &config, &CookieStore::default(), &tx).await;
+        let waited = started.elapsed();
+        assert!(result.is_err(), "the server always answers 503");
+        assert!(
+            hits.load(Ordering::SeqCst) >= 2,
+            "the retry must reach the server: {} requests",
+            hits.load(Ordering::SeqCst)
+        );
+        assert!(
+            waited >= Duration::from_millis(70),
+            "Retry-After: 0 must not clear the configured retry_gap, waited {waited:?}"
         );
     }
 
