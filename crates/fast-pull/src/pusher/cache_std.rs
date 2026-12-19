@@ -226,6 +226,47 @@ mod tests {
         }
     }
 
+    /// Every rejected tuning value must leave an existing `.part` unchanged:
+    /// validation runs before `StdFilePusher::new` (which truncates or extends
+    /// the file to `size`). This covers the validation branches on every target,
+    /// not only the unallocatable-buffer path that needs 64-bit pointers.
+    #[tokio::test]
+    async fn rejected_tuning_leaves_an_existing_file_untouched() {
+        let cases: &[(usize, usize, usize, &str)] = &[
+            (1024, 512, 0, "zero write buffer"),
+            (1024, 512, usize::MAX, "huge write buffer"),
+            (0, 0, 1024, "zero high watermark"),
+            (usize::MAX, 0, 1024, "huge high watermark"),
+            (1024, 2048, 1024, "low above high"),
+        ];
+        for &(high, low, buffer, what) in cases {
+            let temp_file = NamedTempFile::new().unwrap();
+            let path = temp_file.path().to_path_buf();
+            std::fs::write(&path, b"existing-part").unwrap();
+            let err = CacheFilePusher::new(
+                temp_file.reopen().unwrap().into(),
+                // A zero size would empty the file if the file pusher were built.
+                0,
+                false,
+                high,
+                low,
+                buffer,
+            )
+            .await
+            .expect_err(what);
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "{what} must be rejected"
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                b"existing-part",
+                "{what} must leave the existing file untouched"
+            );
+        }
+    }
+
     /// The buffer is allocated before `StdFilePusher::new`, which truncates or
     /// extends the file to `size`. A rejected buffer must leave an existing
     /// `.part` untouched instead of emptying it with `set_len(0)`.
