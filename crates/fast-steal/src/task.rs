@@ -6,6 +6,19 @@
 //! native 128-bit atomics; `portable-atomic` falls back to a lock where they are
 //! missing (`thumbv7em-none-eabi`, for example). Because the crate is `no_std`,
 //! only `alloc` is required for the reference-counted state.
+//!
+//! # Memory ordering
+//!
+//! Reclaiming a dead worker's range relies on a hand-rolled happens-before chain:
+//! the worker's last claim is an `AcqRel` CAS on the packed cursor,
+//! [`ArmedTask`]'s `Drop` stores `false` to the alive flag with `Release`, and
+//! the queue's sweep reads that flag with `Acquire` before it `take`s the
+//! remainder. Weakening any of those orderings -- or reading the cursor before
+//! the alive flag -- can lose a claimed-but-unpublished span on a weakly ordered
+//! target such as ARM. The contention tests only check that spans never overlap;
+//! they cannot observe a missing `Release`/`Acquire` pair on x86, and `loom`
+//! cannot model `portable_atomic::AtomicU128`. Re-derive this chain by hand
+//! before changing those orderings.
 
 extern crate alloc;
 use alloc::sync::Arc;
@@ -157,8 +170,9 @@ impl ArmedTask {
     /// be a cursor value the caller actually observed via [`get`](ArmedTask::get);
     /// a `start` that runs *ahead* of the task's real cursor is refused because
     /// honouring it would skip work no worker ever executed, and a `start` that
-    /// would not move the cursor (no progress, a zero bias) is refused for the
-    /// same reason — neither is an error, the caller simply has nothing to do.
+    /// would not move the cursor (no progress, a zero bias) is refused because it
+    /// would not advance it — neither is an error, the caller simply has nothing
+    /// to do.
     /// A *stale* `start` is still accepted, but the returned span then begins at
     /// the real cursor and is shorter than `bias` — always consume the reported
     /// span, never assume `start..start + bias`.
@@ -291,11 +305,14 @@ impl Task {
     /// Builds a handle whose packed cursor is inverted (`start > end`), a state
     /// the constructors refuse to produce.
     ///
-    /// Only the defensive branches in [`split_two`](Task::split_two) and
-    /// [`take`](Task::take) can observe it: debug builds assert on the impossible
-    /// range, release builds answer `None` without touching the state. The tests
-    /// use this to pin both sides without putting an `unsafe` write in the
-    /// production path.
+    /// [`split_two`](Task::split_two) and [`take`](Task::take) are the only call
+    /// sites with a defensive branch: debug builds assert on the impossible
+    /// range, release builds answer `None` without touching the state.
+    /// [`safe_add_start`](ArmedTask::safe_add_start) also reads the packed state,
+    /// but its `start > range.start` and no-progress checks make it answer
+    /// [`Exhausted`](Claim::Exhausted) without touching the state, so it needs no
+    /// branch of its own. The tests use this to pin both sides without putting an
+    /// `unsafe` write in the production path.
     #[cfg(test)]
     fn new_inverted(start: u64, end: u64) -> Self {
         debug_assert!(start > end, "the test helper needs an inverted range");
@@ -670,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn test_partial_eq_by_ptr() {
+    fn test_same_cursor_by_ptr() {
         let a = Task::new(1..10);
         let b = a.clone();
         assert!(a.same_cursor(&b));
