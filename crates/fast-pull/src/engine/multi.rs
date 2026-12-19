@@ -1319,7 +1319,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_multi_push_error_retries() {
-        // a failing inner push is retried after `park_timeout`.
+        // A failing inner push is retried after `park_until`.
         let mock_data = build_mock_data(3 * 1024);
         let puller = MockPuller::new(&mock_data);
         let sink = FlakySink::new();
@@ -1588,7 +1588,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_multi_flush_error_retries() {
-        // a failing inner flush is retried after `park_timeout`.
+        // A failing inner flush is retried after `park_until`.
         let mock_data = build_mock_data(3 * 1024);
         let puller = MockPuller::new(&mock_data);
         let sink = FlakySink::new();

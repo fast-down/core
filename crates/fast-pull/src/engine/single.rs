@@ -995,7 +995,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_single_push_error_retries() {
-        // a failing inner push is retried after `park_timeout`.
+        // A failing inner push is retried after `park_until`.
         let mock_data = build_mock_data(3 * 1024);
         let puller = MockPuller::new(&mock_data);
         let sink = FlakySink::new();
@@ -1217,7 +1217,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_single_flush_error_retries() {
-        // a failing inner flush is retried after `park_timeout`.
+        // A failing inner flush is retried after `park_until`.
         let mock_data = build_mock_data(3 * 1024);
         let puller = MockPuller::new(&mock_data);
         let sink = FlakySink::new();
@@ -1553,10 +1553,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn abort_wakes_a_driver_parked_in_the_retry_gap() {
-        // The write driver waits out a failed push with `park_timeout`. A huge
-        // gap must not delay `abort()`: the supervisor unparks the driver, which
-        // then observes the token. Without the unpark this test would sit in the
-        // 60 s gap and time out.
+        // The write driver waits out a failed push with `park_until`, which
+        // re-checks the token at least every `PUSH_POLL` and otherwise keeps the
+        // full deadline. A huge gap must not delay `abort()`: the supervisor
+        // unparks the driver, which then observes the token without waiting for
+        // the current poll slice; the sub-`PUSH_POLL` bound below is what checks
+        // that wake-up (polling alone would only notice the cancel up to
+        // `PUSH_POLL` late).
         let mock_data = build_mock_data(1024);
         let puller = MockPuller::new(&mock_data);
         let sink = FlakySink::new();
@@ -1588,18 +1591,21 @@ mod tests {
         assert!(aborted, "the sink's first push must have failed");
         assert!(result.is_aborted());
         assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "the parked driver must wake on abort, took {:?}",
+            started.elapsed() < Duration::from_millis(500),
+            "the parked driver must wake on abort without waiting for a poll slice, took {:?}",
             started.elapsed()
         );
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn abort_wakes_a_driver_parked_in_the_flush_retry_gap() {
-        // The flush loop parks for `retry_gap` between attempts, exactly like the
-        // push loop. With a 60 s gap, no stall window and no zero-progress bound,
-        // only the supervisor's unpark can end an aborted session; without it the
-        // drain would sit in the gap and time out.
+        // The flush loop parks for `retry_gap` between attempts with
+        // `park_until`, exactly like the push loop: it re-checks the token at
+        // least every `PUSH_POLL` and keeps the deadline otherwise. With a 60 s
+        // gap, no stall window and no zero-progress bound, the supervisor's
+        // unpark wakes the driver as soon as `abort()` cancels the token instead
+        // of waiting out a poll slice; the sub-`PUSH_POLL` bound below checks
+        // that unpark.
         let mock_data = build_mock_data(64);
         let puller = MockPuller::new(&mock_data);
         let sink = FlakySink {
@@ -1634,8 +1640,8 @@ mod tests {
         assert!(aborted, "the sink's first flush must have failed");
         assert!(result.is_aborted());
         assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "the parked flush driver must wake on abort, took {:?}",
+            started.elapsed() < Duration::from_millis(500),
+            "the parked flush driver must wake on abort without waiting for a poll slice, took {:?}",
             started.elapsed()
         );
     }
@@ -2954,7 +2960,7 @@ mod tests {
                 .await
                 .expect("the sink must reject its first push");
             });
-            // Give the driver time to enter `park_timeout` after reporting the
+            // Give the driver time to enter `park_until` after reporting the
             // failed push.
             std::thread::sleep(Duration::from_millis(50));
             let started = Instant::now();

@@ -2621,6 +2621,28 @@ mod tests {
     }
 
     #[test]
+    fn an_unpark_without_cancellation_does_not_end_park_until() {
+        // An `unpark` (or a spurious wake) must only make `park_until` re-check
+        // the token: without a cancellation it recomputes the remaining time
+        // from the deadline and keeps waiting.
+        let token = CancellationToken::new();
+        let gap = Duration::from_millis(200);
+        let waiter = std::thread::spawn(move || {
+            let started = Instant::now();
+            park_until(started.checked_add(gap), &token);
+            (started.elapsed(), token.is_cancelled())
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        waiter.thread().unpark();
+        let (elapsed, cancelled) = waiter.join().unwrap();
+        assert!(
+            elapsed >= gap,
+            "an unpark without cancellation shortened the wait: {elapsed:?} < {gap:?}"
+        );
+        assert!(!cancelled);
+    }
+
+    #[test]
     fn a_duration_max_push_retry_gap_does_not_overflow_and_wakes_on_abort() {
         // `Instant::now() + Duration::MAX` overflows and panics. An
         // unrepresentable deadline means "wait indefinitely", polled in
