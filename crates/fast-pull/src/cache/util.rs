@@ -123,6 +123,11 @@ pub fn rebuffer_tail(
     original: &Bytes,
     rem: Bytes,
 ) {
+    debug_assert_eq!(
+        total_len,
+        original.len(),
+        "the chunk length must describe the chunk it is compared against"
+    );
     if rem.is_empty() {
         return;
     }

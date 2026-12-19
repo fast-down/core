@@ -382,6 +382,42 @@ mod tests {
     }
 
     #[test]
+    fn direct_evict_overlong_remainder_keeps_the_original_chunk() {
+        // The sink returns more bytes than the chunk it was pushed with (and the
+        // remainder is not a suffix). `rebuffer_tail` must keep the original
+        // chunk at its own offset instead of storing the bogus tail, or the next
+        // eviction would write bytes past the run's end.
+        use crate::utils::testkit::OverlongRemainderSink;
+        let mut p = CacheDirectPusher::new(OverlongRemainderSink, 20, 0);
+        p.push(&(0..10), bb(&"A".repeat(10))).unwrap();
+        // Reaching the watermark starts the eviction, which fails on the first
+        // chunk and keeps it internally; the second chunk stays buffered.
+        let (_, held) = p.push(&(10..20), bb(&"B".repeat(10))).unwrap_err();
+        assert!(held.is_empty(), "the buffered chunk is held internally");
+        assert!(p.flush().is_err(), "the sink never accepts a chunk");
+        assert_eq!(
+            p.cache.keys().copied().collect::<Vec<_>>(),
+            vec![0, 10],
+            "the failed chunk must stay at its own offset; the neighbour is untouched"
+        );
+        assert_eq!(
+            &p.cache[&0][..],
+            &[b'A'; 10][..],
+            "the original chunk must be kept, not the bogus remainder"
+        );
+        assert_eq!(
+            &p.cache[&10][..],
+            &[b'B'; 10][..],
+            "the neighbouring chunk must not be overwritten by the bogus tail"
+        );
+        assert_eq!(
+            p.cache.values().map(Bytes::len).sum::<usize>(),
+            p.cache_size,
+            "cache_size must equal the cached bytes"
+        );
+    }
+
+    #[test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "push content length must equal the range length")]
     fn push_rejects_a_length_mismatch() {

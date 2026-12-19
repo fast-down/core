@@ -253,6 +253,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_seq_and_buf_writer_clipping_layers_compose() {
+        // The production stack puts `BufWriterPusher` inside `CacheSeqPusher`,
+        // but each layer's remainder clipping was only tested alone. A partial
+        // write from the inner sink must be clipped by `BufWriterPusher` (it
+        // keeps the unwritten tail) and then retried at the same offset, so
+        // every byte ends up written exactly once.
+        use crate::utils::testkit::PartialSink;
+        let sink = PartialSink::new();
+        let mut p = CacheSeqPusher::new(BufWriterPusher::new(sink.clone(), 64), 1024, 0);
+        p.push(&(0..10), Bytes::from_static(b"0123456789")).unwrap();
+        // The seq layer hands the chunk to the buffered writer, which holds it
+        // until the flush. The first flush attempt persists two bytes and hands
+        // the eight-byte tail back.
+        assert!(p.flush().is_err());
+        // The retry writes exactly the tail at the shifted offset.
+        p.flush().unwrap();
+        let pushes = sink.pushes.lock().unwrap();
+        assert_eq!(pushes.len(), 2);
+        assert_eq!(pushes[0].0, 0..10);
+        assert_eq!(&pushes[0].1[..], b"0123456789");
+        assert_eq!(pushes[1].0, 2..10);
+        assert_eq!(&pushes[1].1[..], b"23456789");
+        drop(pushes);
+    }
+
     #[tokio::test]
     async fn debug_reports_the_stack_but_not_the_payload() {
         // The production stack's `Debug` must stay payload-free all the way

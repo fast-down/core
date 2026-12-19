@@ -640,6 +640,55 @@ mod tests {
         drop(l);
     }
 
+    /// Inner sink that returns a remainder of the same length as the chunk but
+    /// with different bytes (not a suffix of it).
+    #[derive(Clone)]
+    struct NonSuffixRecordingPusher {
+        log: PushLog,
+    }
+    impl Pusher for NonSuffixRecordingPusher {
+        type Error = std::io::Error;
+        fn push(
+            &mut self,
+            range: &ProgressEntry,
+            bytes: Bytes,
+        ) -> Result<(), (Self::Error, Bytes)> {
+            self.log
+                .lock()
+                .unwrap()
+                .push((range.start, range.end, bytes.to_vec()));
+            // Same length, wrong bytes: only the suffix check can reject it.
+            let mut bogus = bytes.to_vec();
+            bogus[0] ^= 0xff;
+            Err((std::io::Error::other("non-suffix"), Bytes::from(bogus)))
+        }
+    }
+
+    #[test]
+    fn a_non_suffix_remainder_keeps_the_original_run() {
+        // A length-only check accepts this remainder (it is the same length as
+        // the run), and the bogus bytes would replace the buffered run and be
+        // written over the following data on the retry. The suffix check must
+        // keep the original at its offset.
+        let mut bp = BufWriterPusher::new(
+            NonSuffixRecordingPusher {
+                log: Arc::new(Mutex::new(Vec::new())),
+            },
+            1024,
+        );
+        bp.push(&(0..4), Bytes::from_static(b"abcd")).unwrap();
+        assert!(bp.flush().is_err());
+        assert_eq!(
+            bp.run_start, 0,
+            "the retry must stay at the original offset"
+        );
+        assert_eq!(
+            &bp.buf[..],
+            b"abcd",
+            "the original run must be kept, not the bogus remainder"
+        );
+    }
+
     #[test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "push content length must equal the range length")]

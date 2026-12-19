@@ -66,6 +66,9 @@ struct VecPusher {
 impl Pusher for VecPusher {
     type Error = std::convert::Infallible;
     fn push(&mut self, range: &ProgressEntry, content: Bytes) -> Result<(), (Self::Error, Bytes)> {
+        // `Pusher::push`'s length contract: a mismatch would shift every
+        // following byte (or panic in `copy_from_slice`), so check it here.
+        assert_eq!(content.len() as u64, range.end - range.start);
         let mut g = self.data.lock().unwrap();
         if g.len() < range.end as usize {
             g.resize(range.end as usize, 0);

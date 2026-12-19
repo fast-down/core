@@ -155,10 +155,11 @@ pub trait Pusher: Send + 'static {
     ///
     /// # What a partial result promises
     ///
-    /// The engine never counts written bytes itself. On failure it derives them
-    /// as `content.len() - bytes.len()`, adds that to `range.start`, and pushes
-    /// the returned `bytes` again at the shifted offset, so an implementation
-    /// must satisfy all of:
+    /// The engine derives the written bytes itself (`content.len() - bytes.len()`)
+    /// but never trusts a remainder that is longer than, or not a suffix of, the
+    /// chunk: it counts such an attempt as zero progress. On failure it adds the
+    /// derived prefix to `range.start` and pushes the returned `bytes` again at
+    /// the shifted offset, so an implementation must satisfy all of:
     ///
     /// 1. `bytes` is a contiguous **suffix** of `content`; the leading
     ///    `content.len() - bytes.len()` bytes are taken as written.

@@ -473,6 +473,37 @@ mod tests {
     }
 
     #[test]
+    fn merge_evict_overlong_remainder_keeps_the_original_run() {
+        // The sink returns more bytes than the merged run (and the remainder is
+        // not a suffix). `rebuffer_tail` must keep the original run at its own
+        // offset instead of storing the bogus tail.
+        use crate::utils::testkit::OverlongRemainderSink;
+        let mut p = CacheMergePusher::new(OverlongRemainderSink, 20, 0);
+        p.push(&(0..10), bb(&"A".repeat(10))).unwrap();
+        // Reaching the watermark starts the eviction, which fails and keeps the
+        // merged run internally.
+        let (_, held) = p.push(&(10..20), bb(&"B".repeat(10))).unwrap_err();
+        assert!(held.is_empty(), "the merged run is held internally");
+        assert!(p.flush().is_err(), "the sink never accepts a chunk");
+        assert_eq!(
+            p.cache.keys().copied().collect::<Vec<_>>(),
+            vec![0],
+            "the retried run must stay inside its own range"
+        );
+        assert_eq!(
+            &p.cache[&0][..],
+            format!("{}{}", "A".repeat(10), "B".repeat(10)).as_bytes(),
+            "the original merged run must be kept, not the bogus remainder"
+        );
+        assert_eq!(p.cache_size, 20);
+        assert_eq!(
+            p.cache.values().map(Bytes::len).sum::<usize>(),
+            p.cache_size,
+            "cache_size must equal the cached bytes"
+        );
+    }
+
+    #[test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "push content length must equal the range length")]
     fn push_rejects_a_length_mismatch() {

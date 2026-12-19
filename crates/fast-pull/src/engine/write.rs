@@ -1400,6 +1400,93 @@ mod tests {
         assert!(token.is_cancelled(), "the bound must end the session");
     }
 
+    /// Records every push and returns the chunk's **prefix** — a remainder of a
+    /// legal length that is not a suffix of the chunk.
+    struct PrefixRemainder {
+        pushes: OverlongPushLog,
+    }
+
+    impl Pusher for PrefixRemainder {
+        type Error = std::io::Error;
+
+        fn set_listener(&mut self, _: ProgressListener) {}
+
+        fn push(
+            &mut self,
+            range: &ProgressEntry,
+            bytes: Bytes,
+        ) -> Result<(), (Self::Error, Bytes)> {
+            self.pushes
+                .lock()
+                .unwrap()
+                .push((range.start, range.end, bytes.to_vec()));
+            let rem = bytes.slice(..bytes.len() / 2);
+            Err((std::io::Error::other("prefix"), rem))
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            panic!("giving up on a contract-violating sink must not flush it");
+        }
+    }
+
+    #[test]
+    fn a_non_suffix_remainder_is_retried_as_the_original_chunk() {
+        // A remainder of a legal length but the wrong bytes (the chunk's prefix)
+        // cannot describe what the sink wrote. A length-only check would count
+        // half the chunk as written and shift the retry past bytes that are not
+        // on disk; the suffix check must keep the offset and the payload.
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let guard = FlushGuard::new();
+        let pushes = Arc::new(Mutex::new(Vec::new()));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            retry_gap: Duration::ZERO,
+            stall_timeout: Duration::ZERO,
+            max_unproductive_pushes: 1,
+        };
+        let mut first = true;
+        ctx.run(
+            PrefixRemainder {
+                pushes: pushes.clone(),
+            },
+            || {
+                if std::mem::take(&mut first) {
+                    Received::Item((0, 0..10, Bytes::from_static(b"0123456789")))
+                } else {
+                    Received::Closed
+                }
+            },
+        );
+
+        let pushes = pushes.lock().unwrap();
+        assert_eq!(
+            pushes.len(),
+            2,
+            "one tolerated attempt and the one that ends"
+        );
+        for (start, end, bytes) in pushes.iter() {
+            assert_eq!(
+                (*start, *end),
+                (0, 10),
+                "a non-suffix remainder must not shift the offset"
+            );
+            assert_eq!(
+                &bytes[..],
+                b"0123456789",
+                "the engine must retry the original chunk, not its prefix"
+            );
+        }
+        drop(pushes);
+        assert!(token.is_cancelled(), "the bound must end the session");
+    }
+
     /// Reports a listener-style write and then rejects the chunk without
     /// accepting it, cancelling the session after `quit_after` attempts.
     struct ProgressThenReject {
