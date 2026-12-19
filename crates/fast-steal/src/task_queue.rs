@@ -652,7 +652,12 @@ impl<H: Handle> TaskQueue<H> {
     ///   refill. `steal` looks that registration up by identity under the queue
     ///   lock, so an `ArmedTask` the queue never registered -- a fresh value, or
     ///   the value of a worker that has already left -- reports
-    ///   [`Unregistered`](StealOutcome::Unregistered) and changes nothing.
+    ///   [`Unregistered`](StealOutcome::Unregistered): no live registration is
+    ///   deregistered, no work is handed out, and the binding `*task` is not
+    ///   replaced. The entry sweep still runs before authentication, so a dead
+    ///   owner's shared cursor may be `take`n into `waiting`, emptying what a
+    ///   deregistered alias observes through `get()` (see the `Unregistered`
+    ///   outcome below).
     ///   There is nothing to pair against: the registration *is* the caller's
     ///   current task, so "not registered" and "registered against another task"
     ///   are the same answer. Identity is what counts (`same_identity`): sharing
@@ -854,7 +859,8 @@ impl<H: Handle> TaskQueue<H> {
                 // it passed in, and `sweep_dead` only removes dead registrations.
                 // Answering `Unregistered` here would also be wrong -- the reclaim
                 // above may already have moved this caller's remainder into
-                // `waiting`, while `Unregistered` promises `*task` was untouched.
+                // `waiting`, while `Unregistered` promises not to hand out work
+                // or replace the binding (its entry sweep still runs).
                 // Retiring by index is unsafe too: `worker_idx` may now name a
                 // shifted live entry, so report `NoWork` without touching
                 // `running`.
@@ -2358,11 +2364,15 @@ mod tests {
 
     /// An unregistered caller is reported as [`StealOutcome::Unregistered`] — not
     /// as the [`StealOutcome::NoWork`] a registered worker gets on an empty queue
-    /// — and nothing is consumed from `waiting`.
+    /// — and hands out no work; here nothing is consumed from `waiting`.
     ///
     /// The task passed here still has all its work left on purpose: every
     /// assertion runs *after* the identity lookup, so an unregistered caller must
-    /// not disturb the queue on its way out.
+    /// leave the live worker registered, the waiting work available, and its own
+    /// binding untouched. The entry sweep still runs before authentication; this
+    /// queue has no dead registrations for it to reap, so `waiting` keeps its one
+    /// task (a dead owner's shared cursor would still be `take`n into `waiting`,
+    /// emptying what a deregistered alias observes through `get()`).
     #[test]
     fn steal_rejects_an_unregistered_worker() {
         let ex = SyncExecutor::new();
@@ -2428,7 +2438,9 @@ mod tests {
     }
 
     /// The three outcomes are distinct: `NoWork` deregisters the registered worker
-    /// that found nothing, whereas `Unregistered` changes nothing at all.
+    /// that found nothing, whereas `Unregistered` deregisters no live
+    /// registration, hands out no work, and does not replace the binding (though
+    /// its entry sweep still runs; here it has no dead entries to reap).
     #[test]
     fn steal_outcome_separates_no_work_from_unregistered() {
         // Empty queue: the registered worker gets `NoWork` and is deregistered.
@@ -2443,9 +2455,9 @@ mod tests {
             "`NoWork` deregisters the worker that found nothing"
         );
 
-        // A value no registration matches: `Unregistered`, with the queue
-        // untouched -- the live worker stays registered and the waiting work
-        // stays available.
+        // A value no registration matches: `Unregistered`. No live registration
+        // is deregistered and the waiting work stays available; this queue has
+        // no dead entries for the entry sweep to reap.
         let ex = SyncExecutor::new();
         let q = TaskQueue::new(core::iter::once(0..1));
         q.set_threads(1, 1, Some(&ex)).unwrap();
