@@ -3046,8 +3046,20 @@ mod tests {
             "growth spent spawn slots on empty tasks: {ranges:?}"
         );
         // The real work is still represented, partitioned across the pool.
-        assert_eq!(ranges.first().unwrap().start, 500);
-        assert_eq!(ranges.last().unwrap().end, 510);
+        assert_eq!(
+            ranges,
+            [500..505, 505..507, 507..510],
+            "growth must partition 500..510 across the pool: {ranges:?}"
+        );
+        assert!(
+            ranges.windows(2).all(|w| w[0].end == w[1].start),
+            "the ranges must be contiguous: {ranges:?}"
+        );
+        assert_eq!(
+            ranges.iter().map(|r| r.end - r.start).sum::<u64>(),
+            10,
+            "the ranges must cover exactly 500..510: {ranges:?}"
+        );
     }
 
     /// A shrink puts aborted workers' tasks back into `waiting`, and a later
