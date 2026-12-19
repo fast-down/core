@@ -191,12 +191,18 @@ impl Pusher for MmapFilePusher {
     /// the bytes survive a crash. Without it this is a no-op, as before:
     /// writeback is left to the OS, the data is visible through the page cache
     /// either way, and a rename does not need it on disk — so the common path
-    /// stays off a per-flush syscall and keeps no descriptor open.
+    /// stays off a per-flush syscall and keeps no descriptor open. A
+    /// zero-length mapping has no pages to sync, so only `sync_all` runs.
     fn flush(&mut self) -> Result<(), Self::Error> {
         let Some(file) = &self.file else {
             return Ok(());
         };
-        self.mmap.flush()?;
+        // `msync` of zero bytes is not portable across Unix targets; an empty
+        // mapping has nothing to write back, and memmap2 already skips the view
+        // flush on Windows. The file still gets its `sync_all`.
+        if !self.mmap.is_empty() {
+            self.mmap.flush()?;
+        }
         file.sync_all()
     }
 }
@@ -306,15 +312,37 @@ mod tests {
 
     #[tokio::test]
     async fn test_mmap_pusher_zero_length_file() {
-        // An empty download (size == 0) must still construct a usable
-        // pusher. `MmapMut::map_mut` on a zero-length file returns EINVAL on Unix,
-        // so this probes whether `new(0)` is a latent break for 0-byte resources.
-        let temp_file = NamedTempFile::new().unwrap();
-        let result = MmapFilePusher::new(temp_file.reopen().unwrap().into(), 0, false).await;
-        assert!(
-            result.is_ok(),
-            "zero-length download should construct an mmap pusher, got: {result:?}"
-        );
+        // An empty download (size == 0) must construct and flush a usable
+        // pusher whether or not `sync_all` was requested: `MmapOptions::len(0)`
+        // yields an empty mapping, `flush` must succeed, the empty payload for
+        // the empty range is valid, and every other range or payload length is
+        // rejected as `InvalidInput`.
+        for sync_all in [false, true] {
+            let temp_file = NamedTempFile::new().unwrap();
+            let mut pusher = MmapFilePusher::new(temp_file.reopen().unwrap().into(), 0, sync_all)
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("zero-length pusher (sync_all={sync_all}) failed: {err}")
+                });
+            pusher.flush().unwrap_or_else(|err| {
+                panic!("zero-length flush (sync_all={sync_all}) failed: {err}")
+            });
+            pusher.push(&(0..0), Bytes::new()).unwrap();
+            let reversed = ProgressEntry { start: 1, end: 0 };
+            let (err, _) = pusher
+                .push(&reversed, Bytes::new())
+                .expect_err("a reversed range must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            let (err, _) = pusher
+                .push(&(0..1), Bytes::new())
+                .expect_err("a range past the empty mapping must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            let (err, unwritten) = pusher
+                .push(&(0..0), Bytes::from_static(b"x"))
+                .expect_err("a non-empty payload for an empty range must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(&unwritten[..], b"x");
+        }
     }
 
     #[tokio::test]
