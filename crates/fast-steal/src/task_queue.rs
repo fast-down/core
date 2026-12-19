@@ -2590,10 +2590,11 @@ mod tests {
             "the refill installs a fresh cursor, so the twin no longer shares"
         );
         let t0 = ex.rebind(0, t0);
+        // `take` empties the cursor to start..start, not end..end.
         assert_eq!(
             ex.task_of(1).get(),
-            200..200,
-            "the shared cursor was emptied, so the peer cannot re-claim the span"
+            100..100,
+            "the shared cursor was emptied to start..start, so the peer cannot re-claim the span"
         );
         assert_eq!(t0.get(), 100..200);
         {
@@ -3039,10 +3040,11 @@ mod tests {
                 "the new worker got a fresh cursor, not a share of the survivor's"
             );
         }
+        // `take` empties the cursor to start..start, not end..end.
         assert_eq!(
             survivor.get(),
-            100..100,
-            "the alias's `take` emptied the survivor's cursor"
+            0..0,
+            "the alias's `take` emptied the survivor's cursor to start..start"
         );
     }
 
