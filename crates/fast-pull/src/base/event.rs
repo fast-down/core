@@ -123,10 +123,11 @@ pub enum Event<RE, WE> {
     /// Emitted once, right before the session-wide cancellation token is
     /// triggered; every worker and the write driver then wind down on their next
     /// poll. Two sources produce it, for two different meanings of "no
-    /// progress": the stall watchdog, when no chunk was accepted and no push
-    /// completed for the whole window, and the final flush, when every chunk had
-    /// been pulled but the sink persisted nothing for the window (a full disk, a
-    /// dead device).
+    /// progress": the stall watchdog, when no progress was recorded for the
+    /// whole window (no accepted chunk, completed write, persisted prefix of a
+    /// failed write, or listener-reported write), and the final flush, when
+    /// every chunk had been pulled but the sink persisted nothing for the
+    /// window (a full disk, a dead device).
     ///
     /// A caller's [`abort`](crate::DownloadResult::abort) does not itself emit
     /// it: the abort claims the session's end-of-run decision before cancelling,
