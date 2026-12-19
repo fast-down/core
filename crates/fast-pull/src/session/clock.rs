@@ -12,9 +12,12 @@ use std::time::{Duration, Instant};
 ///
 /// A second counter records listener-reported writes. It exists because the
 /// write driver must tell "this push moved bytes" from "the pull side accepted
-/// another chunk": the pull side beats the same clock, so a plain timestamp
-/// would let a cache decorator that persists a prefix of *another* chunk look
-/// like zero progress and be counted against the sink's give-up bound.
+/// another chunk": the pull side calls [`beat`](Self::beat) on the same clock,
+/// so a plain timestamp would let a pull-side beat mask a zero-progress push
+/// and defeat the sink's
+/// [`max_unproductive_pushes`](crate::multi::DownloadOptions::max_unproductive_pushes)
+/// give-up bound. The separate counter distinguishes listener reports and is
+/// exact even when two land within the same millisecond.
 #[derive(Debug)]
 pub struct ProgressClock {
     start: Instant,
