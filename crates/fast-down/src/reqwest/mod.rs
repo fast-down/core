@@ -22,7 +22,7 @@ use crate::http::{
 use fast_pull::{ProgressEntry, PullResult};
 use httpdate::parse_http_date;
 use reqwest::{
-    Client, RequestBuilder, Response, StatusCode,
+    Client, RequestBuilder, StatusCode,
     header::{self, HeaderMap, HeaderValue},
 };
 use std::{
@@ -33,6 +33,14 @@ use url::Url;
 
 mod error;
 pub use error::*;
+
+/// The `reqwest` response type handed to callers by the high-level API's
+/// `Ready::resp()` accessor.
+///
+/// Re-exported so that return type is nameable without adding a `reqwest`
+/// dependency whose version must match this crate's exactly. Only the response
+/// is re-exported; errors stay crate-owned (see [`BuildClientError`]).
+pub use reqwest::Response;
 
 /// The `Range` header value for `range`, or `None` when the range names no byte.
 ///

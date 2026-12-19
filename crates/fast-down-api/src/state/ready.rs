@@ -72,7 +72,16 @@ pub struct Ready {
     pub info: UrlInfo,
     /// The prefetch response, handed to the download entry point so the one
     /// pull that starts at byte 0 can reuse it.
-    pub resp: Response,
+    ///
+    /// Read it through [`resp`](Self::resp). Its concrete type is
+    /// [`fast_down::reqwest::Response`]; the crate re-exports it so the
+    /// accessor's return type is nameable without adding a `reqwest`
+    /// dependency whose version must match this crate's exactly.
+    ///
+    /// `pub(super)` rather than private only so [`crate::State::build`] can
+    /// assemble the struct; it stays invisible outside this module tree and is
+    /// not part of the public API.
+    pub(super) resp: Response,
     /// What `start` would do.
     pub outcome: ResumeOutcome,
     /// The output-name fields that resolved [`final_path`](Self::final_path),
@@ -158,5 +167,16 @@ impl Ready {
             .downloaded_chunk
             .as_deref()
             .map_or(&[], |v| v)
+    }
+
+    /// The live prefetch [`Response`] for this connection.
+    ///
+    /// This is the response [`build`](crate::State::build) opened for the
+    /// probe: passing it back to [`start`](Self::start) lets the one pull that
+    /// begins at byte 0 reuse it without another round trip. It is never
+    /// persisted.
+    #[must_use]
+    pub const fn resp(&self) -> &Response {
+        &self.resp
     }
 }

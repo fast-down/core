@@ -41,13 +41,19 @@ made before it was introduced.
 - **`fast-pull`**: `MemPusher::try_with_capacity`, a fallible counterpart to
   `with_capacity` for a size that may come from untrusted metadata. `push`
   already grows with `try_reserve`.
+- **`fast-down`**: `reqwest::Response` is re-exported, so the return type of
+  `fast-down-api`'s `Ready::resp()` accessor can be named without adding a
+  `reqwest` dependency whose version must match exactly.
 
 ### Changed
 
-- **`fast-pull`**: `Pusher::Error` is now `PushError` (see Added). The cache
-  decorators keep their `debug_assert_eq!` length check; the engine itself now
-  also rejects an over-long or non-suffix remainder instead of forwarding it as
-  the next payload.
+- **`fast-down-api`**: `Ready`'s `resp` field is now private; a new `resp()`
+  accessor returns the same live prefetch `reqwest::Response`. This is a
+  breaking change for code that read or moved the field directly.
+- **`fast-pull`**: `Pusher::Error` is now bounded by `PushError` (see Added). The
+  cache decorators keep their `debug_assert_eq!` check of the content-length
+  contract (debug builds only); the engine itself now also rejects an over-long
+  or non-suffix remainder instead of forwarding it as the next payload.
 - **`fast-pull`**: `CacheFilePusher::new` rejects a write buffer that cannot be
   allocated with `InvalidInput` instead of aborting the process.
 - **`fast-down-api`**: `Config` gained `max_unproductive_pushes`. The field is

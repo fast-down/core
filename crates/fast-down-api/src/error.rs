@@ -1,10 +1,13 @@
 //! Crate-owned wrapper errors that keep third-party error types out of the
 //! public API.
 //!
-//! The engine is built on `reqwest` (and the pulled-in worker errors), but
-//! `reqwest` is not re-exported, so exposing its types would force every
-//! consumer to depend on the exact same version. [`TaskError`] holds the
-//! foreign error as a private boxed trait object and forwards
+//! The engine is built on `reqwest` (and the pulled-in worker errors). No
+//! public struct field or error type is foreign; the one `reqwest` type that
+//! stays public is [`Response`](fast_down::reqwest::Response), re-exported as
+//! the return type of the `resp` accessor on [`Ready`](crate::Ready) — exposing
+//! its *error* types would force every consumer to depend on the exact same
+//! version. [`TaskError`] holds
+//! the foreign error as a private boxed trait object and forwards
 //! [`Display`](std::fmt::Display) / [`Error::source`](std::error::Error::source),
 //! so callers can still render and inspect the cause without naming the crate.
 //! Client-construction failures use the engine's own
