@@ -127,9 +127,10 @@ pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 /// Supports both the delta-seconds format (integer) and the HTTP-date format.
 /// Returns `None` if the header is missing or unparseable. The result is capped
 /// at [`MAX_RETRY_AFTER`]: the header is a hint from the server, not a bound the
-/// caller agreed to. `0` (or a past date) is returned as a zero duration; the
-/// caller must take the maximum with its configured retry gap so a zero hint
-/// never removes the backoff.
+/// caller agreed to. `0` returns `Some(Duration::ZERO)`; a past HTTP-date is
+/// treated like a missing or unparseable header and returns `None`. The caller
+/// must take the maximum with its configured retry gap so a zero hint never
+/// removes the backoff.
 #[must_use]
 pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     let retry_after = headers.get(header::RETRY_AFTER)?;
