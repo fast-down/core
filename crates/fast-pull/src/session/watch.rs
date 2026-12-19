@@ -187,6 +187,11 @@ fn watch_tick(timeout: Duration) -> Duration {
 /// The stall decision is serialised with the final flush through `guard`: a
 /// writer that already entered the flush wins, and the watchdog then leaves the
 /// session alone instead of cancelling it mid-flush.
+///
+/// A nonzero `timeout` spawns a task driven by a `tokio::time` timer, so the
+/// runtime must have a time driver enabled (`enable_time` or `enable_all`); on
+/// a runtime without one the watchdog task panics instead of firing. A zero
+/// timeout returns before spawning anything and needs no runtime or timer.
 pub fn spawn_stall_watch<RE, WE>(
     tx: &crossfire::MTx<mpmc::List<Event<RE, WE>>>,
     abort: CancellationToken,

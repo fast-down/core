@@ -75,6 +75,11 @@ pub struct DownloadOptions {
     /// [`stall_timeout`](Self::stall_timeout) or a caller's abort. The final
     /// flush retries are floored at a millisecond, so a zero gap cannot spin
     /// there.
+    ///
+    /// A nonzero gap constructs a tokio timer when a retry waits, so the
+    /// runtime must have a time driver enabled (`enable_time` or `enable_all`).
+    /// [`Duration::ZERO`] uses no timer and works on a runtime without a time
+    /// driver.
     pub retry_gap: Duration,
     /// Maximum time for one pull attempt to produce its stream, and for each
     /// subsequent wait for the next chunk.
@@ -99,6 +104,10 @@ pub struct DownloadOptions {
     /// so a source that accepts the connection but never sends a response head
     /// has no upper bound; only [`stall_timeout`](Self::stall_timeout) or
     /// cancellation ends the session.
+    ///
+    /// A nonzero timeout constructs a tokio timer for every request and chunk
+    /// wait, so the runtime must have a time driver enabled (`enable_time` or
+    /// `enable_all`); zero works without one.
     pub pull_timeout: Duration,
     /// Capacity of the bounded pull→push queue, counted in **slots**, not bytes.
     ///
@@ -150,6 +159,10 @@ pub struct DownloadOptions {
     /// independently of this window. The same counter also bounds a final flush
     /// that keeps failing without moving anything, so disabling this window does
     /// not leave the flush unbounded unless that option is `0` too.
+    ///
+    /// A nonzero timeout arms the watchdog task's tokio timer, so the runtime
+    /// must have a time driver enabled (`enable_time` or `enable_all`); zero
+    /// spawns no watchdog and needs none.
     pub stall_timeout: Duration,
     /// Minimum size (bytes) of a range handed to a worker when stealing.
     ///
@@ -333,6 +346,14 @@ impl<T> Drop for ReleasePrefetched<T> {
 /// [`download_chunks`](DownloadOptions::download_chunks) panics while the work
 /// queue is built, before the sink is touched or any task starts. Zero-width
 /// ranges are accepted and simply carry no work.
+///
+/// Any nonzero timeout or backoff ([`retry_gap`](DownloadOptions::retry_gap),
+/// [`pull_timeout`](DownloadOptions::pull_timeout),
+/// [`stall_timeout`](DownloadOptions::stall_timeout)) uses `tokio::time`
+/// timers when it is used, which require the runtime to have a time driver
+/// enabled (`enable_time` or `enable_all`); without one the timer panics (in a
+/// worker or watchdog task). Zero values never construct a timer, so the
+/// all-zero configuration runs on a runtime without a time driver.
 #[allow(clippy::too_many_lines)]
 pub fn download_multi<R: Puller, W: Pusher>(
     puller: R,
@@ -4184,6 +4205,83 @@ mod tests {
             "dropping the runtime must not mark the completed download aborted"
         );
         assert_eq!(written.len(), 1024);
+    }
+
+    #[test]
+    fn zero_timeouts_need_no_time_driver_on_a_current_thread_runtime() {
+        // All-zero timeouts (including `pull_timeout`) must not construct a
+        // tokio timer: `select!` evaluates the guarded branch expression, so a
+        // bare `sleep(ZERO)` would panic on this runtime without `enable_time`.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a current-thread runtime without a time driver");
+        let data = build_mock_data(256);
+        let expected = data.clone();
+        let len = data.len();
+        let pusher = MemPusher::with_capacity(data.len());
+        let receive = pusher.receive.clone();
+        let result = rt.block_on(async move {
+            let result = download_multi(
+                MockPuller::new(&data),
+                None,
+                pusher,
+                DownloadOptions {
+                    concurrent: 2,
+                    retry_gap: Duration::ZERO,
+                    push_queue_cap: 16,
+                    download_chunks: vec![0..len as u64],
+                    pull_timeout: Duration::ZERO,
+                    stall_timeout: Duration::ZERO,
+                    min_chunk_size: 1,
+                    max_speculative: 1,
+                    max_unproductive_pushes: 3,
+                },
+            );
+            while result.event_chain().recv().await.is_ok() {}
+            result
+        });
+        assert!(!result.is_aborted());
+        assert_eq!(&**receive.lock(), expected);
+    }
+
+    #[test]
+    fn zero_retry_gap_error_path_needs_no_time_driver() {
+        // An error followed by a zero backoff must yield instead of
+        // constructing `sleep(ZERO)`; the worker then retries and completes.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a current-thread runtime without a time driver");
+        let data = build_mock_data(64);
+        let expected = data.clone();
+        let len = data.len();
+        let pusher = MemPusher::with_capacity(data.len());
+        let receive = pusher.receive.clone();
+        let result = rt.block_on(async move {
+            let puller = PullErrOncePuller {
+                data: Arc::from(data.as_slice()),
+                failed: Arc::new(AtomicBool::new(false)),
+            };
+            let result = download_multi(
+                puller,
+                None,
+                pusher,
+                DownloadOptions {
+                    concurrent: 1,
+                    retry_gap: Duration::ZERO,
+                    push_queue_cap: 16,
+                    download_chunks: vec![0..len as u64],
+                    pull_timeout: Duration::ZERO,
+                    stall_timeout: Duration::ZERO,
+                    min_chunk_size: 1,
+                    max_speculative: 1,
+                    max_unproductive_pushes: 3,
+                },
+            );
+            while result.event_chain().recv().await.is_ok() {}
+            result
+        });
+        assert!(!result.is_aborted());
+        assert_eq!(&**receive.lock(), expected);
     }
 
     #[test]

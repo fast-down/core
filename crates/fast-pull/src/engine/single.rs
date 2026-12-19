@@ -48,6 +48,11 @@ pub struct DownloadOptions {
     /// well. The final flush retries are floored at a millisecond, which caps
     /// their rate but not their total: with both bounds disabled they continue
     /// until the caller aborts.
+    ///
+    /// A nonzero gap constructs a tokio timer when a retry waits, so the
+    /// runtime must have a time driver enabled (`enable_time` or `enable_all`).
+    /// [`Duration::ZERO`] uses no timer and works on a runtime without a time
+    /// driver.
     pub retry_gap: Duration,
     /// Capacity of the bounded pull→push queue, counted in **slots**, not bytes.
     ///
@@ -93,7 +98,10 @@ pub struct DownloadOptions {
     /// [`max_unproductive_pushes`](Self::max_unproductive_pushes); with both
     /// disabled it retries until the caller aborts.
     ///
-    /// [`Duration::ZERO`] disables the guard.
+    /// [`Duration::ZERO`] disables the guard. A nonzero timeout arms the
+    /// watchdog task's tokio timer, so the runtime must have a time driver
+    /// enabled (`enable_time` or `enable_all`); a zero timeout spawns no
+    /// watchdog and needs none.
     pub stall_timeout: Duration,
     /// How many consecutive unproductive restarts are tolerated before the
     /// session is cancelled.
@@ -216,6 +224,13 @@ pub struct DownloadOptions {
 /// and (unless [`stall_timeout`](DownloadOptions::stall_timeout) is
 /// [`Duration::ZERO`]) the stall watchdog are `tokio::spawn`ed, and the push
 /// driver runs on `spawn_blocking`. All of those panic outside a runtime.
+///
+/// Any nonzero timeout or backoff ([`retry_gap`](DownloadOptions::retry_gap),
+/// [`stall_timeout`](DownloadOptions::stall_timeout)) uses `tokio::time`
+/// timers when it is used, which require the runtime to have a time driver
+/// enabled (`enable_time` or `enable_all`); without one the timer panics. Zero
+/// values never construct a timer, so the all-zero configuration runs on a
+/// runtime without a time driver.
 #[allow(clippy::too_many_lines)]
 pub fn download_single<R: Puller, W: Pusher>(
     puller: R,
@@ -3254,6 +3269,72 @@ mod tests {
             "dropping the runtime must not mark the completed download aborted"
         );
         assert_eq!(written.len(), 1024);
+    }
+
+    #[test]
+    fn zero_timeouts_need_no_time_driver_on_a_current_thread_runtime() {
+        // A runtime built without `enable_time` must run the all-zero
+        // configuration: no timer may be constructed for a zero timeout or gap.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a current-thread runtime without a time driver");
+        let data = build_mock_data(256);
+        let expected = data.clone();
+        let pusher = MemPusher::with_capacity(data.len());
+        let receive = pusher.receive.clone();
+        let result = rt.block_on(async move {
+            let result = download_single(
+                MockPuller::new(&data),
+                None,
+                pusher,
+                DownloadOptions {
+                    retry_gap: Duration::ZERO,
+                    push_queue_cap: 16,
+                    stall_timeout: Duration::ZERO,
+                    max_unproductive_attempts: 3,
+                    max_unproductive_pushes: 3,
+                },
+            );
+            while result.event_chain().recv().await.is_ok() {}
+            result
+        });
+        assert!(!result.is_aborted());
+        assert_eq!(&**receive.lock(), expected);
+    }
+
+    #[test]
+    fn zero_retry_gap_error_path_needs_no_time_driver() {
+        // The pull-error backoff with a zero resolved gap must yield instead of
+        // constructing `sleep(ZERO)`, which would ask for a missing time driver.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a current-thread runtime without a time driver");
+        let data = build_mock_data(64);
+        let expected = data.clone();
+        let pusher = MemPusher::with_capacity(data.len());
+        let receive = pusher.receive.clone();
+        let result = rt.block_on(async move {
+            let puller = PullErrOncePuller {
+                data: Arc::from(data.as_slice()),
+                failed: Arc::new(AtomicBool::new(false)),
+            };
+            let result = download_single(
+                puller,
+                None,
+                pusher,
+                DownloadOptions {
+                    retry_gap: Duration::ZERO,
+                    push_queue_cap: 16,
+                    stall_timeout: Duration::ZERO,
+                    max_unproductive_attempts: 3,
+                    max_unproductive_pushes: 3,
+                },
+            );
+            while result.event_chain().recv().await.is_ok() {}
+            result
+        });
+        assert!(!result.is_aborted());
+        assert_eq!(&**receive.lock(), expected);
     }
 
     #[test]

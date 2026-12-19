@@ -128,6 +128,46 @@ fn resolve_retry_gap(server: Option<Duration>, configured: Duration) -> Duration
     server.map_or(configured, |server| server.max(configured))
 }
 
+/// Sleep for `duration`, or stay pending forever when it is zero.
+///
+/// `tokio::time::sleep` asks the runtime for a time driver even when the
+/// duration is [`Duration::ZERO`], and `tokio::select!` evaluates a branch's
+/// async expression even when its `if` guard is false. A zero value means "no
+/// timeout", so it must neither construct a timer nor become an always-ready
+/// branch that wins every poll.
+async fn sleep_or_pending(duration: Duration) {
+    if duration.is_zero() {
+        std::future::pending::<()>().await;
+    } else {
+        tokio::time::sleep(duration).await;
+    }
+}
+
+/// Wait out `duration`, yielding instead of constructing a zero-long timer.
+async fn sleep_or_yield(duration: Duration) {
+    if duration.is_zero() {
+        tokio::task::yield_now().await;
+    } else {
+        tokio::time::sleep(duration).await;
+    }
+}
+
+/// Wait out `gap` while watching `token`; a zero gap yields instead of
+/// constructing a timer. Returns `true` when the token was cancelled.
+async fn wait_cancellable(token: &CancellationToken, gap: Duration) -> bool {
+    if gap.is_zero() {
+        tokio::select! {
+            () = token.cancelled() => true,
+            () = tokio::task::yield_now() => false,
+        }
+    } else {
+        tokio::select! {
+            () = token.cancelled() => true,
+            () = tokio::time::sleep(gap) => false,
+        }
+    }
+}
+
 /// What a worker asks the driver to do after a claim.
 enum Next {
     /// Issue the request the claim just selected and announced.
@@ -255,12 +295,9 @@ where
                     // fresh at the moment it is needed, rather than one that has
                     // been idle for the whole gap.
                     let cancelled = if let Some(token) = self.backoff_token() {
-                        tokio::select! {
-                            () = token.cancelled() => true,
-                            () = tokio::time::sleep(gap) => false,
-                        }
+                        wait_cancellable(token, gap).await
                     } else {
-                        tokio::time::sleep(gap).await;
+                        sleep_or_yield(gap).await;
                         false
                     };
                     if cancelled {
@@ -429,12 +466,12 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
                             // and the API reports the download as incomplete.
                             return Outcome::Done;
                         }
-                        tokio::time::sleep(gap).await;
+                        sleep_or_yield(gap).await;
                         return Outcome::Claim { rebuild: true };
                     }
                     // A recoverable error leaves the stream usable: keep reading
                     // it instead of requesting the source again.
-                    tokio::time::sleep(gap).await;
+                    sleep_or_yield(gap).await;
                 }
             }
         }
@@ -557,9 +594,9 @@ impl<R: Puller, WE: Send + Unpin + 'static> Shared<R, WE> {
         let t = tokio::select! {
             () = self.token.cancelled() => return Outcome::Done,
             // A zero timeout disables the guard instead of arming an
-            // always-ready `sleep(ZERO)` that would win every poll and flood
-            // the session with `PullTimeout`.
-            () = tokio::time::sleep(self.pull_timeout), if !self.pull_timeout.is_zero() => None,
+            // always-ready timer; `sleep_or_pending` never constructs a `Sleep`
+            // for zero (which `select!` would evaluate even behind the guard).
+            () = sleep_or_pending(self.pull_timeout), if !self.pull_timeout.is_zero() => None,
             t = self.puller.pull(Some(current), prefetched) => Some(t)
         };
         match t {
@@ -658,8 +695,9 @@ where
         let t = tokio::select! {
             () = ctx.worker_token.cancelled() => return StreamExit::Cancelled,
             // Same guard as the request: a zero timeout means "wait for the
-            // chunk indefinitely".
-            () = tokio::time::sleep(ctx.pull_timeout), if !ctx.pull_timeout.is_zero() => {
+            // chunk indefinitely", and the zero branch must not construct a
+            // timer (see `sleep_or_pending`).
+            () = sleep_or_pending(ctx.pull_timeout), if !ctx.pull_timeout.is_zero() => {
                 let _ = ctx.tx.send(Event::PullTimeout(ctx.id));
                 // The attempt is abandoned, so its client is stale: rebuild it
                 // rather than retry the wedged path on the same one.
@@ -754,16 +792,8 @@ where
                 // watchdog — and cancellation — no chance to run on a
                 // single-threaded runtime.
                 drop(stream);
-                if ctx.cfg_retry_gap.is_zero() {
-                    tokio::select! {
-                        () = ctx.worker_token.cancelled() => return StreamExit::Cancelled,
-                        () = tokio::task::yield_now() => {}
-                    }
-                } else {
-                    tokio::select! {
-                        () = ctx.worker_token.cancelled() => return StreamExit::Cancelled,
-                        () = tokio::time::sleep(ctx.cfg_retry_gap) => {}
-                    }
+                if wait_cancellable(ctx.worker_token, ctx.cfg_retry_gap).await {
+                    return StreamExit::Cancelled;
                 }
                 // A *clean* end is not a failure of the client, so the puller is
                 // kept: `pull` issues a fresh request anyway. Rebuilding here
@@ -775,10 +805,10 @@ where
             Err((e, retry_gap)) => {
                 let is_irrecoverable = e.is_irrecoverable();
                 let _ = ctx.tx.send(Event::PullError(ctx.id, e));
-                tokio::select! {
-                    () = ctx.worker_token.cancelled() => return StreamExit::Cancelled,
-                    () = tokio::time::sleep(resolve_retry_gap(retry_gap, ctx.cfg_retry_gap)) => {}
-                };
+                let gap = resolve_retry_gap(retry_gap, ctx.cfg_retry_gap);
+                if wait_cancellable(ctx.worker_token, gap).await {
+                    return StreamExit::Cancelled;
+                }
                 if is_irrecoverable {
                     // Nothing left in this stream: the attempt is abandoned.
                     // Rebuild the puller so the retry leaves the current client
