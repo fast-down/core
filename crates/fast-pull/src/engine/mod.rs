@@ -100,18 +100,20 @@ impl Attempts {
     ///
     /// The first `max` consecutive unproductive attempts are allowed to retry;
     /// the one that takes the count past `max` gives up. Cancels `token` when
-    /// that happens, so the caller only has to return.
+    /// that happens, so the caller only has to return. The bound is compared
+    /// before incrementing, so `max == u32::MAX` still gives up on the next
+    /// attempt instead of saturating and never exceeding the maximum.
     pub fn note(&mut self, downloaded: u64, token: &CancellationToken) -> bool {
         if downloaded > self.furthest {
             self.furthest = downloaded;
             self.unproductive = 0;
             return false;
         }
-        self.unproductive = self.unproductive.saturating_add(1);
-        if self.max != 0 && self.unproductive > self.max {
+        if self.max != 0 && self.unproductive >= self.max {
             token.cancel();
             return true;
         }
+        self.unproductive = self.unproductive.saturating_add(1);
         false
     }
 }
@@ -999,6 +1001,25 @@ mod tests {
             resolve_retry_gap(Some(Duration::from_secs(5)), configured),
             Duration::from_secs(5)
         );
+    }
+
+    #[test]
+    fn attempts_u32_max_gives_up_on_the_next_unproductive_attempt() {
+        let token = CancellationToken::new();
+        let mut attempts = Attempts::new(u32::MAX);
+        attempts.unproductive = u32::MAX - 1;
+        assert!(
+            !attempts.note(0, &token),
+            "the u32::MAX-th unproductive attempt is tolerated"
+        );
+        assert_eq!(attempts.unproductive, u32::MAX);
+        assert!(!token.is_cancelled());
+        assert!(
+            attempts.note(0, &token),
+            "the next unproductive attempt must give up"
+        );
+        assert!(token.is_cancelled());
+        assert_eq!(attempts.unproductive, u32::MAX);
     }
 
     #[derive(Debug)]

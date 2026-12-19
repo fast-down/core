@@ -62,6 +62,41 @@ fn park_until(deadline: Instant, token: &CancellationToken) {
 /// channel keeps growing — until the caller aborts.
 const FLUSH_RETRY_FLOOR: Duration = Duration::from_millis(1);
 
+/// Counts consecutive pushes or flush attempts that moved no byte against the
+/// configured bound.
+///
+/// The rule is "tolerate `max`, give up on the next one": a nonzero `max`
+/// allows `max` zero-progress attempts and reports the `(max + 1)`-th. `0`
+/// disables the bound. The counter is compared *before* incrementing so
+/// `max == u32::MAX` still gives up on the next attempt instead of saturating
+/// at `u32::MAX` and never exceeding it.
+struct ZeroProgress {
+    count: u32,
+    max: u32,
+}
+
+impl ZeroProgress {
+    const fn new(max: u32) -> Self {
+        Self { count: 0, max }
+    }
+
+    /// Record one zero-progress attempt; returns `true` when the session must
+    /// give up.
+    const fn note(&mut self) -> bool {
+        if self.max != 0 && self.count >= self.max {
+            return true;
+        }
+        // When `max != 0` the branch above keeps `count` at or below `max`, so
+        // this cannot overflow; with the bound disabled saturation is harmless.
+        self.count = self.count.saturating_add(1);
+        false
+    }
+
+    const fn reset(&mut self) {
+        self.count = 0;
+    }
+}
+
 /// One chunk on its way to the sink.
 pub type WriteItem = (WorkerId, ProgressEntry, Bytes);
 
@@ -146,7 +181,7 @@ where
         // Consecutive pushes that moved no byte (attempts, not distinct
         // chunks): only a push that persists something, succeeds, or reports a
         // write through the listener resets it.
-        let mut unproductive: u32 = 0;
+        let mut unproductive = ZeroProgress::new(self.max_unproductive_pushes);
         loop {
             if self.token.is_cancelled() {
                 return;
@@ -180,7 +215,7 @@ where
                         // from every sink: `set_listener` may be the default
                         // no-op.
                         self.clock.beat();
-                        unproductive = 0;
+                        unproductive.reset();
                         break;
                     }
                     Err((err, bytes)) => {
@@ -226,28 +261,22 @@ where
                         let reported = self.clock.push_stamp() != push_stamp;
                         if written > 0 || reported {
                             self.clock.beat();
-                            unproductive = 0;
-                        } else {
-                            unproductive = unproductive.saturating_add(1);
-                            if self.max_unproductive_pushes != 0
-                                && unproductive > self.max_unproductive_pushes
-                            {
-                                // Same end as a caller's `abort` as far as the
-                                // session is concerned: no flush, buffered bytes
-                                // discarded, `is_aborted()` true. The pull side
-                                // observes the token and stops; without the
-                                // cancel it would keep feeding a driver that has
-                                // nowhere to deliver (and with a zero retry gap
-                                // the events above would grow the channel at
-                                // memory speed).
-                                //
-                                // The guard is claimed first so a watchdog that
-                                // already passed its token poll cannot report
-                                // this bound's ending as `Event::Stalled`.
-                                self.guard.abort();
-                                self.token.cancel();
-                                return;
-                            }
+                            unproductive.reset();
+                        } else if unproductive.note() {
+                            // Same end as a caller's `abort` as far as the
+                            // session is concerned: no flush, buffered bytes
+                            // discarded, `is_aborted()` true. The pull side
+                            // observes the token and stops; without the cancel it
+                            // would keep feeding a driver that has nowhere to
+                            // deliver (and with a zero retry gap the events above
+                            // would grow the channel at memory speed).
+                            //
+                            // The guard is claimed first so a watchdog that
+                            // already passed its token poll cannot report this
+                            // bound's ending as `Event::Stalled`.
+                            self.guard.abort();
+                            self.token.cancel();
+                            return;
                         }
                         if data.is_empty() {
                             break;
@@ -334,7 +363,7 @@ where
         // Consecutive flush attempts that moved nothing. A listener report (a
         // leaf sink persisting bytes during the flush) resets it, exactly like a
         // push that wrote a prefix.
-        let mut unproductive: u32 = 0;
+        let mut unproductive = ZeroProgress::new(self.max_unproductive_pushes);
         // Last observed beat. A leaf sink beats the clock from its listener on
         // every partial write, so an unchanged stamp means this attempt moved
         // nothing. The separate push stamp is exact (the millisecond clock can
@@ -358,7 +387,7 @@ where
                 seen_beat = beat;
                 seen_push = push;
                 first_failure = None;
-                unproductive = 0;
+                unproductive.reset();
             }
             let _ = self.tx.send(Event::FlushError(err));
             if irrecoverable {
@@ -368,17 +397,13 @@ where
                 self.token.cancel();
                 return;
             }
-            if !moved {
+            if !moved && unproductive.note() {
                 // The same "tolerate N, end on the next one" rule as the push
                 // side. This is what ends a flush that never moves when
                 // `stall_timeout` is disabled; with the default of three the
                 // fourth consecutive failure ends the session.
-                unproductive = unproductive.saturating_add(1);
-                if self.max_unproductive_pushes != 0 && unproductive > self.max_unproductive_pushes
-                {
-                    self.token.cancel();
-                    return;
-                }
+                self.token.cancel();
+                return;
             }
             let since = *first_failure.get_or_insert_with(Instant::now);
             let mut wait = retry_gap;
@@ -2347,6 +2372,45 @@ mod tests {
             "an unclassified flush error must be retried"
         );
         assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn zero_progress_u32_max_bound_gives_up_on_the_next_attempt() {
+        // Both the push loop and the flush loop use this counter. `u32::MAX`
+        // must mean "tolerate `u32::MAX` zero-progress attempts, give up on the
+        // next one", not saturate at `u32::MAX` and never exceed it (which
+        // would silently disable the bound like `0`).
+        let mut bound = ZeroProgress::new(u32::MAX);
+        bound.count = u32::MAX - 1;
+        assert!(
+            !bound.note(),
+            "the u32::MAX-th zero-progress attempt is tolerated"
+        );
+        assert_eq!(bound.count, u32::MAX);
+        assert!(
+            bound.note(),
+            "the attempt after u32::MAX zero-progress attempts must end the session"
+        );
+        assert_eq!(
+            bound.count,
+            u32::MAX,
+            "giving up does not increment past the ceiling"
+        );
+
+        // Controls: the ordinary "tolerate N, end on N+1" rule, reset, and the
+        // disabled (`0`) bound are unchanged.
+        let mut bound = ZeroProgress::new(1);
+        assert!(!bound.note());
+        assert!(bound.note());
+        bound.reset();
+        assert!(!bound.note(), "reset starts a fresh run");
+
+        let mut disabled = ZeroProgress::new(0);
+        disabled.count = u32::MAX;
+        assert!(
+            !disabled.note(),
+            "zero disables the bound even at the counter's ceiling"
+        );
     }
 
     /// Records the instant of every push attempt and rejects the chunk without
