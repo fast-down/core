@@ -227,10 +227,12 @@ impl<F: Future> Future for ArmedFuture<F> {
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: `ArmedFuture` has no `Drop` impl, and only `inner` is
-        // projected as structurally pinned; `guard` is never moved out or
-        // pinned. `ArmedFuture` does not implement `Unpin`, so the pinning
-        // guarantee of `self` is preserved.
+        // SAFETY: `ArmedFuture` has no `Drop` impl and does not move `inner`;
+        // only `inner` is projected as structurally pinned, and `guard` is
+        // never moved out or pinned. `ArmedFuture` is `Unpin` exactly when `F`
+        // is `Unpin` (it has no `PhantomPinned` and no manual `Unpin` impl), so
+        // when `F: !Unpin` the pinning guarantee of `self` is preserved, and
+        // when `F: Unpin` the projection requires no pinning guarantee.
         let this = unsafe { self.get_unchecked_mut() };
         // SAFETY: `inner` is structurally pinned for as long as `self` is.
         let inner = unsafe { Pin::new_unchecked(&mut this.inner) };
