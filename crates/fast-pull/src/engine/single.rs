@@ -36,12 +36,17 @@ pub struct DownloadOptions {
     /// a zero [`max_unproductive_attempts`](Self::max_unproductive_attempts), a
     /// puller that fails permanently leaves the session with no terminating
     /// condition, and the unbounded event channel grows at memory speed for as
-    /// long as the caller does not drain it. A sink that rejects push after
-    /// push without accepting a byte is bounded by
+    /// long as the caller does not drain it. `max_unproductive_attempts` counts
+    /// only attempts that *end* (an irrecoverable stream error, a failed request,
+    /// or an early clean end); a stream that keeps returning a **recoverable**
+    /// error is retried on the same stream after this gap and is never counted,
+    /// so a zero gap spins there until the watchdog or the caller stops it. A
+    /// sink that rejects push after push without accepting a byte is bounded by
     /// [`max_unproductive_pushes`](Self::max_unproductive_pushes) instead;
     /// setting that to `0` too leaves a permanently failing sink unbounded as
-    /// well. The final flush retries are floored at a millisecond, so a zero gap
-    /// cannot spin there.
+    /// well. The final flush retries are floored at a millisecond, which caps
+    /// their rate but not their total: with both bounds disabled they continue
+    /// until the caller aborts.
     pub retry_gap: Duration,
     /// Capacity of the bounded pull→push queue, counted in **slots**, not bytes.
     ///
@@ -1552,6 +1557,52 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "the parked driver must wake on abort, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn abort_wakes_a_driver_parked_in_the_flush_retry_gap() {
+        // The flush loop parks for `retry_gap` between attempts, exactly like the
+        // push loop. With a 60 s gap, no stall window and no zero-progress bound,
+        // only the supervisor's unpark can end an aborted session; without it the
+        // drain would sit in the gap and time out.
+        let mock_data = build_mock_data(64);
+        let puller = MockPuller::new(&mock_data);
+        let sink = FlakySink {
+            always_fail_flush: true,
+            ..FlakySink::new()
+        };
+        let result = download_single(
+            puller,
+            None,
+            sink,
+            DownloadOptions {
+                retry_gap: Duration::from_secs(60),
+                push_queue_cap: 16,
+                // Disable both bounds: only the abort can end this flush.
+                stall_timeout: Duration::ZERO,
+                max_unproductive_attempts: 3,
+                max_unproductive_pushes: 0,
+            },
+        );
+        let started = Instant::now();
+        let mut aborted = false;
+        timeout(Duration::from_secs(5), async {
+            while let Ok(event) = result.event_chain().recv().await {
+                if matches!(event, Event::FlushError(_)) && !aborted {
+                    aborted = true;
+                    result.abort();
+                }
+            }
+        })
+        .await
+        .expect("abort must wake a driver parked in the flush retry gap");
+        assert!(aborted, "the sink's first flush must have failed");
+        assert!(result.is_aborted());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the parked flush driver must wake on abort, took {:?}",
             started.elapsed()
         );
     }

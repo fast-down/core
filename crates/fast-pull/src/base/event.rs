@@ -28,8 +28,11 @@ pub enum Event<RE, WE> {
     /// A worker's pull attempt failed.
     ///
     /// Covers both a request error and a stream error after part of the range
-    /// was already delivered: the attempt ends, and a later one may restart
-    /// from byte 0 (sequential) or re-request the range (concurrent).
+    /// was already delivered. An **irrecoverable** error ends the attempt, and a
+    /// later one may restart from byte 0 (sequential) or re-request the range
+    /// (concurrent). A **recoverable** one leaves the stream usable: both engines
+    /// sleep for the backoff and keep reading the same stream, so it does not end
+    /// the attempt and does not count against the sequential attempt bound.
     PullError(WorkerId, RE),
     /// A worker's fetch exceeded its time budget and was aborted.
     PullTimeout(WorkerId),

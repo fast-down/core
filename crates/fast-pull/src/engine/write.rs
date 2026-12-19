@@ -16,7 +16,8 @@
 //! A sink that keeps rejecting chunks without accepting a byte is bounded by
 //! [`Ctx::max_unproductive_pushes`], and so is a final flush that keeps failing
 //! without moving anything, so a permanently failing sink cannot make the
-//! driver retry forever when `retry_gap` and `stall_timeout` are zero.
+//! driver retry forever when `retry_gap` and `stall_timeout` are zero — unless
+//! `max_unproductive_pushes` is zero too, which leaves only a caller's abort.
 
 use crate::session::clock::ProgressClock;
 use crate::session::watch::FlushGuard;
@@ -32,8 +33,12 @@ pub const PUSH_POLL: Duration = Duration::from_millis(500);
 /// Lower bound on the interval between flush retries.
 ///
 /// A zero `retry_gap` means "retry as soon as possible" for pulls and pushes; in
-/// the flush loop it would spin at full speed for the whole stall window. A
-/// millisecond keeps the retry responsive while bounding that.
+/// the flush loop it would spin at full speed for the whole stall window.
+/// Flooring the wait at a millisecond caps the retry rate at about 1000
+/// attempts/s (and about 2000 events/s, `Flushing` plus `FlushError`), but it
+/// does **not** bound the total: with both `stall_timeout` and
+/// `max_unproductive_pushes` disabled the loop keeps retrying — and the event
+/// channel keeps growing — until the caller aborts.
 const FLUSH_RETRY_FLOOR: Duration = Duration::from_millis(1);
 
 /// One chunk on its way to the sink.
