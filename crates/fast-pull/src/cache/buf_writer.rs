@@ -59,7 +59,7 @@ impl<P: Pusher> std::fmt::Debug for BufWriterPusher<P> {
 
 /// Allocate an empty buffer for [`BufWriterPusher`].
 ///
-/// Split out so [`CacheFilePusher::new`](crate::CacheFilePusher::new) can fail
+/// Split out so `CacheFilePusher::new` can fail
 /// on the allocation **before** it touches the file: `StdFilePusher::new`
 /// truncates or extends it.
 pub fn try_allocate(capacity: usize) -> Result<BytesMut, std::collections::TryReserveError> {
@@ -110,7 +110,7 @@ impl<P: Pusher> BufWriterPusher<P> {
     /// representable `capacity` fails here as an error rather than inside the
     /// allocator. Only this constructor's allocation is fallible. When the inner
     /// sink does not retain the chunk handed to `push` (a leaf sink such as
-    /// [`StdFilePusher`](crate::StdFilePusher)), a failed `flush_buf` retry is
+    /// `StdFilePusher`), a failed `flush_buf` retry is
     /// the only other path that holds a shared reference to the split-off buffer
     /// while the remainder is put back, and it can fall back to `BytesMut`'s
     /// infallible `reserve`. An inner buffering decorator (another
