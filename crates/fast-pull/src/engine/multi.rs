@@ -3,7 +3,7 @@
 use crate::engine;
 use crate::engine::write::{self, PUSH_POLL, Received};
 use crate::session::clock::ProgressClock;
-use crate::session::panic::{ArmedFuture, CompletionGuard, PanicGuard};
+use crate::session::panic::{ArmedFuture, CatchUnwindDrop, CompletionGuard, PanicGuard};
 use crate::session::watch::{FlushGuard, spawn_stall_watch};
 use crate::{DownloadResult, Event, ProgressEntry, Puller, Pusher, WorkerId};
 use bytes::Bytes;
@@ -358,6 +358,13 @@ pub fn download_multi<R: Puller, W: Pusher>(
             .any(|range| range.start == 0 && range.start < range.end)
     });
     let prefetched = Arc::new(Mutex::new(prefetched));
+    // Guard the shared slot through every fallible initialization step (the
+    // work-queue build, `set_listener`, `spawn_blocking`, `set_threads`). A
+    // panic during setup would otherwise drop the last `Arc` while unwinding,
+    // and a panicking `Prefetched::drop` would abort the process. The guard
+    // holds its own strong reference until every safe owner is in place, then
+    // disarms before returning.
+    let prefetched = CatchUnwindDrop::new(prefetched);
     let task_queue = TaskQueue::new(tasks.into_iter());
 
     let token = CancellationToken::new();
@@ -395,7 +402,7 @@ pub fn download_multi<R: Puller, W: Pusher>(
         let tx = tx.clone();
         let clock = clock.clone();
         let flush_guard = flush_guard.clone();
-        let prefetched = prefetched.clone();
+        let prefetched = Arc::clone(&prefetched);
         let session_completed = session_completed.clone();
         move || {
             let _ = push_thread.set(std::thread::current());
@@ -495,7 +502,7 @@ pub fn download_multi<R: Puller, W: Pusher>(
         tx: tx.downgrade(),
         tx_push: tx_push.downgrade(),
         puller,
-        prefetched,
+        prefetched: Arc::clone(&prefetched),
         id: AtomicUsize::new(0),
         retry_gap: options.retry_gap,
         pull_timeout: options.pull_timeout,
@@ -514,6 +521,9 @@ pub fn download_multi<R: Puller, W: Pusher>(
         flush_guard.clone(),
     );
 
+    // Every safe owner (the push driver and the executor) now holds its own
+    // strong reference, so the initialization guard is no longer needed.
+    let _prefetched_slot = prefetched.disarm();
     DownloadResult::with_guard(
         event_chain,
         Some((executor, task_queue)),
@@ -4172,5 +4182,112 @@ mod tests {
             "dropping the runtime must not mark the completed download aborted"
         );
         assert_eq!(written.len(), 1024);
+    }
+
+    #[test]
+    fn a_panicking_prefetched_drop_during_multi_initialization_does_not_abort() {
+        // Run in a child process: a double panic aborts the process, which a
+        // parent test cannot catch with `catch_unwind`. Two initialization
+        // panics are covered with a panicking `Prefetched::drop`: an inverted
+        // range in `TaskQueue::new` (after the prefetched slot was built) and a
+        // panicking `set_listener` (after the queue was built).
+        struct ListenerPanickingSink;
+
+        impl Pusher for ListenerPanickingSink {
+            type Error = std::io::Error;
+
+            fn set_listener(&mut self, _: crate::ProgressListener) {
+                panic!("set_listener panic");
+            }
+
+            fn push(&mut self, _: &ProgressEntry, _: Bytes) -> Result<(), (Self::Error, Bytes)> {
+                Ok(())
+            }
+
+            fn flush(&mut self) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        const CHILD_ENV: &str = "FAST_PULL_MULTI_INIT_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("test executable");
+            let output = std::process::Command::new(exe)
+                .arg("--exact")
+                .arg(
+                    "engine::multi::tests::\
+                     a_panicking_prefetched_drop_during_multi_initialization_does_not_abort",
+                )
+                .arg("--nocapture")
+                .env(CHILD_ENV, "1")
+                .output()
+                .expect("spawn child test process");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "child test failed (a double panic would abort it) or did not run: status {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status,
+            );
+            return;
+        }
+
+        let data = build_mock_data(256);
+        let drops = Arc::new(AtomicUsize::new(0));
+
+        let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = download_multi(
+                PanickingPrefetchPuller {
+                    inner: MockPuller::new(&data),
+                },
+                Some(PanickingPrefetch {
+                    drops: drops.clone(),
+                }),
+                MemPusher::with_capacity(data.len()),
+                DownloadOptions {
+                    concurrent: 1,
+                    retry_gap: Duration::ZERO,
+                    push_queue_cap: 16,
+                    download_chunks: vec![
+                        ProgressEntry { start: 0, end: 10 },
+                        ProgressEntry { start: 5, end: 3 },
+                    ],
+                    pull_timeout: Duration::ZERO,
+                    stall_timeout: Duration::ZERO,
+                    min_chunk_size: 1,
+                    max_speculative: 1,
+                    max_unproductive_pushes: 3,
+                },
+            );
+        }))
+        .is_err();
+        assert!(rejected, "the reversed range must still panic");
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = download_multi(
+                PanickingPrefetchPuller {
+                    inner: MockPuller::new(&data),
+                },
+                Some(PanickingPrefetch {
+                    drops: drops.clone(),
+                }),
+                ListenerPanickingSink,
+                DownloadOptions {
+                    concurrent: 1,
+                    retry_gap: Duration::ZERO,
+                    push_queue_cap: 16,
+                    download_chunks: vec![0..data.len() as u64],
+                    pull_timeout: Duration::ZERO,
+                    stall_timeout: Duration::ZERO,
+                    min_chunk_size: 1,
+                    max_speculative: 1,
+                    max_unproductive_pushes: 3,
+                },
+            );
+        }))
+        .is_err();
+        assert!(rejected, "the panicking listener must still panic");
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
     }
 }

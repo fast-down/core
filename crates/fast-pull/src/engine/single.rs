@@ -13,7 +13,7 @@
 use crate::engine;
 use crate::engine::write::{self, PUSH_POLL, Received};
 use crate::session::clock::ProgressClock;
-use crate::session::panic::{ArmedFuture, CompletionGuard, PanicGuard};
+use crate::session::panic::{ArmedFuture, CatchUnwindDrop, CompletionGuard, PanicGuard};
 use crate::session::watch::{FlushGuard, spawn_stall_watch};
 use crate::{DownloadResult, Event, ProgressEntry, Puller, Pusher, multi::TokioExecutor};
 use bytes::Bytes;
@@ -224,6 +224,12 @@ pub fn download_single<R: Puller, W: Pusher>(
     options: DownloadOptions,
 ) -> DownloadResult<TokioExecutor<R, W::Error>, R::Error, W::Error> {
     const ID: usize = 0;
+    // Guard the prefetched value through every fallible initialization step:
+    // a panic (no runtime for `spawn_blocking`, a panicking sink listener)
+    // would otherwise drop the user value while unwinding, and a panicking
+    // `Prefetched::drop` would abort the process. It is disarmed when the value
+    // moves into the pull future.
+    let prefetched = CatchUnwindDrop::new(prefetched);
     let token = CancellationToken::new();
     let session_completed = Arc::new(AtomicBool::new(false));
     let (tx, event_chain) = mpmc::unbounded_async();
@@ -308,6 +314,7 @@ pub fn download_single<R: Puller, W: Pusher>(
     // `download_single` returns) then cancels the token before its captured
     // senders go away, without relying on the compiler's capture drop order.
     let pull_guard = CompletionGuard::new(token.clone());
+    let prefetched = prefetched.disarm();
     let pull_handle = tokio::spawn(ArmedFuture::new(pull_guard, async move {
         // An attempt that fails irrecoverably restarts from byte 0, so a
         // puller that always delivers the same prefix and then fails would
@@ -3247,5 +3254,79 @@ mod tests {
             "dropping the runtime must not mark the completed download aborted"
         );
         assert_eq!(written.len(), 1024);
+    }
+
+    #[test]
+    fn a_panicking_prefetched_drop_during_single_initialization_does_not_abort() {
+        // Run in a child process: a double panic aborts the process, which a
+        // parent test cannot catch with `catch_unwind`. The child calls
+        // `download_single` outside a runtime (`spawn_blocking` panics) with a
+        // prefetched value whose `Drop` also panics; the initialization guard
+        // must swallow the second panic and let the runtime panic unwind.
+        struct PanickingDrop;
+        impl Drop for PanickingDrop {
+            fn drop(&mut self) {
+                panic!("prefetched drop panic");
+            }
+        }
+
+        #[derive(Clone)]
+        struct PanickingPrefetchPuller;
+
+        impl Puller for PanickingPrefetchPuller {
+            type Error = std::convert::Infallible;
+            type Prefetched = PanickingDrop;
+
+            fn pull(
+                &mut self,
+                _range: Option<&ProgressEntry>,
+                _prefetched: Option<Self::Prefetched>,
+            ) -> impl Future<Output = PullResult<impl PullStream<Self::Error>, Self::Error>> + Send
+            {
+                std::future::ready(Ok(stream::empty::<
+                    PullResult<Bytes, std::convert::Infallible>,
+                >()))
+            }
+        }
+
+        const CHILD_ENV: &str = "FAST_PULL_SINGLE_INIT_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("test executable");
+            let output = std::process::Command::new(exe)
+                .arg("--exact")
+                .arg(
+                    "engine::single::tests::\
+                     a_panicking_prefetched_drop_during_single_initialization_does_not_abort",
+                )
+                .arg("--nocapture")
+                .env(CHILD_ENV, "1")
+                .output()
+                .expect("spawn child test process");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "child test failed (a double panic would abort it) or did not run: status {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status,
+            );
+            return;
+        }
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = download_single(
+                PanickingPrefetchPuller,
+                Some(PanickingDrop),
+                MemPusher::with_capacity(3),
+                DownloadOptions {
+                    retry_gap: Duration::ZERO,
+                    push_queue_cap: 16,
+                    stall_timeout: Duration::ZERO,
+                    max_unproductive_attempts: 3,
+                    max_unproductive_pushes: 3,
+                },
+            );
+        }))
+        .is_err();
+        assert!(panicked, "calling outside a runtime must still panic");
     }
 }

@@ -1,6 +1,7 @@
 //! Cancels a session whose owning task unwinds or is dropped before finishing.
 
 use std::future::Future;
+use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +35,75 @@ impl Drop for PanicGuard {
     fn drop(&mut self) {
         if std::thread::panicking() {
             self.0.cancel();
+        }
+    }
+}
+
+/// Drops a value without letting a panicking destructor escape an existing
+/// unwind.
+///
+/// A panic from the wrapped value's `Drop` is re-raised when the thread was not
+/// already unwinding; while another panic is already unwinding it is swallowed
+pub struct CatchUnwindDrop<T> {
+    value: Option<T>,
+}
+
+impl<T> CatchUnwindDrop<T> {
+    /// Wrap `value` without a cancellation token.
+    #[must_use]
+    pub const fn new(value: T) -> Self {
+        Self {
+            value: Some(value),
+        }
+    }
+
+    /// Take the wrapped value out without running the unwind-safe destructor.
+    ///
+    /// # Panics
+    ///
+    /// Never in practice: `disarm` consumes the wrapper, so the value cannot
+    /// have been taken by `Drop` already.
+    #[must_use]
+    pub fn disarm(mut self) -> T {
+        self.value
+            .take()
+            .expect("CatchUnwindDrop is always armed until disarmed")
+    }
+}
+
+impl<T> Deref for CatchUnwindDrop<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        self.value
+            .as_ref()
+            .expect("CatchUnwindDrop is armed until dropped")
+    }
+}
+
+impl<T> DerefMut for CatchUnwindDrop<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.value
+            .as_mut()
+            .expect("CatchUnwindDrop is armed until dropped")
+    }
+}
+
+impl<T> Drop for CatchUnwindDrop<T> {
+    fn drop(&mut self) {
+        let Some(value) = self.value.take() else {
+            return;
+        };
+        let panicking = std::thread::panicking();
+        if let Err(payload) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(value)))
+        {
+            if let Some(token) = &self.token {
+                token.cancel();
+            }
+            if !panicking {
+                std::panic::resume_unwind(payload);
+            }
         }
     }
 }
@@ -164,6 +234,43 @@ impl<F: Future> Future for ArmedFuture<F> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct PanickingDrop(Arc<AtomicUsize>);
+
+    impl Drop for PanickingDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            panic!("drop panic");
+        }
+    }
+
+    struct CountedDrop(Arc<AtomicUsize>);
+
+    impl Drop for CountedDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn catch_unwind_drop_rethrows_a_normal_drop_panic() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let guard = CatchUnwindDrop::new(PanickingDrop(drops.clone()));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(guard)));
+        assert!(result.is_err(), "a normal drop panic must propagate");
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn disarm_returns_the_value_without_running_the_guard() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let guard = CatchUnwindDrop::new(CountedDrop(drops.clone()));
+        let value = guard.disarm();
+        assert_eq!(drops.load(Ordering::SeqCst), 0, "disarm must not drop");
+        drop(value);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn a_supervising_guard_leaves_a_completed_session_alone() {
