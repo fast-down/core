@@ -155,6 +155,20 @@ impl Default for FlushGuard {
     }
 }
 
+/// How often the stall watchdog checks an idle clock for a window of `timeout`.
+///
+/// A quarter of the window, clamped to `1 ms..=1 s` and never longer than the
+/// window itself, so the session ends close to `timeout` without spinning: a
+/// window at or below 1 ms ticks once per window and can fire up to one window
+/// late, while a 2–4 ms window ticks every 1 ms (and a window over 4 s ticks
+/// once per second). The old 10 ms floor made a 1 ms window fire at ~10 ms and
+/// a 30 ms one at 30–40 ms.
+fn watch_tick(timeout: Duration) -> Duration {
+    (timeout / 4)
+        .clamp(Duration::from_millis(1), Duration::from_secs(1))
+        .min(timeout)
+}
+
 /// Spawn the session's stall watchdog.
 ///
 /// Once `clock` has not been beaten for `timeout`, it reports
@@ -190,14 +204,7 @@ pub fn spawn_stall_watch<RE, WE>(
     // Hold only a weak sender: a strong one would keep the event channel open
     // and make every consumer's final drain wait forever on a finished session.
     let tx = tx.downgrade();
-    // Check several times per window so the session ends close to `timeout`
-    // without spinning: a quarter of the window, clamped to `1 ms..=1 s` and
-    // never longer than the window itself — so a window under 4 ms ticks once
-    // per window and can fire up to one window late. The old 10 ms floor made a
-    // 1 ms window fire at ~10 ms and a 30 ms one at 30–40 ms.
-    let tick = (timeout / 4)
-        .clamp(Duration::from_millis(1), Duration::from_secs(1))
-        .min(timeout);
+    let tick = watch_tick(timeout);
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -320,6 +327,39 @@ mod tests {
             "a stalled session has no flush to run"
         );
         assert!(!guard.stall(), "only one watchdog may report the stall");
+    }
+
+    #[test]
+    fn watch_tick_clamps_short_and_long_windows() {
+        // A window at or below 1 ms ticks once per window; 2–4 ms windows tick
+        // every 1 ms (the clamp floor), not once per window.
+        assert_eq!(
+            watch_tick(Duration::from_millis(1)),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            watch_tick(Duration::from_millis(2)),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            watch_tick(Duration::from_millis(3)),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            watch_tick(Duration::from_millis(4)),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            watch_tick(Duration::from_millis(8)),
+            Duration::from_millis(2)
+        );
+        assert_eq!(
+            watch_tick(Duration::from_millis(100)),
+            Duration::from_millis(25)
+        );
+        assert_eq!(watch_tick(Duration::from_secs(4)), Duration::from_secs(1));
+        assert_eq!(watch_tick(Duration::from_secs(60)), Duration::from_secs(1));
+        assert_eq!(watch_tick(Duration::ZERO), Duration::ZERO);
     }
 
     #[test]
