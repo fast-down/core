@@ -81,6 +81,12 @@ impl CacheFilePusher {
     ///    if a tuning value is unusable: `buffer_size` or `high_watermark` is
     ///    zero, either exceeds `isize::MAX`, `buffer_size` cannot be allocated,
     ///    or `low_watermark > high_watermark`.
+    ///
+    /// The buffer is allocated **before** the file is touched, so a failure in
+    /// (3) leaves an existing `.part` unchanged; `StdFilePusher::new` would
+    /// otherwise have truncated or extended it already. Only this constructor's
+    /// allocation is fallible: a later failed flush can still allocate while it
+    /// puts an unwritten remainder back (see [`BufWriterPusher::try_new`]).
     pub async fn new(
         file: tokio::fs::File,
         size: u64,
@@ -90,17 +96,20 @@ impl CacheFilePusher {
         buffer_size: usize,
     ) -> std::io::Result<Self> {
         validate_tuning(high_watermark, low_watermark, buffer_size)?;
-        let file_pusher = StdFilePusher::new(file, size, sync_all).await?;
-        // Allocate the buffer before wrapping it: `BytesMut::with_capacity`
-        // would abort the process on a large but representable value, so the
-        // fallible constructor is what turns a mistyped `write_buffer_size` into
-        // the documented `BuildPusherError`.
-        let file_pusher = BufWriterPusher::try_new(file_pusher, buffer_size).map_err(|e| {
+        // Allocate the buffer before wrapping the file: `StdFilePusher::new`
+        // truncates or extends the file to `size`, so a `write_buffer_size` that
+        // cannot be allocated must fail without resizing a `.part` (`size == 0`
+        // would empty an existing one). `BytesMut::with_capacity` would abort the
+        // process on a large but representable value, so the fallible allocation
+        // is what turns a mistyped `write_buffer_size` into `InvalidInput`.
+        let buffer = crate::cache::buf_writer::try_allocate(buffer_size).map_err(|e| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("the write buffer size {buffer_size} cannot be allocated: {e}"),
             )
         })?;
+        let file_pusher = StdFilePusher::new(file, size, sync_all).await?;
+        let file_pusher = BufWriterPusher::with_buffer(file_pusher, buffer, buffer_size);
         let inner = CacheSeqPusher::new(file_pusher, high_watermark, low_watermark);
         Ok(Self { inner })
     }
@@ -173,12 +182,6 @@ mod tests {
         let cases: &[(usize, usize, usize, &str)] = &[
             (1024, 512, 0, "zero write buffer"),
             (1024, 512, usize::MAX, "huge write buffer"),
-            (
-                1024,
-                512,
-                usize::MAX / 2,
-                "representable but unallocatable write buffer",
-            ),
             (0, 0, 1024, "zero high watermark"),
             (usize::MAX, 0, 1024, "huge high watermark"),
             (1024, 2048, 1024, "low above high"),
@@ -201,6 +204,55 @@ mod tests {
                 "{what} must be rejected"
             );
         }
+
+        // `usize::MAX / 2` is `isize::MAX` (~8 EiB) on a 64-bit target and is
+        // certainly unallocatable; on 32-bit it is 2 GiB−1, which an
+        // overcommitting allocator may grant, so the case is only portable
+        // where it is guaranteed to fail.
+        #[cfg(target_pointer_width = "64")]
+        {
+            let temp_file = NamedTempFile::new().unwrap();
+            let err = CacheFilePusher::new(
+                temp_file.reopen().unwrap().into(),
+                10,
+                false,
+                1024,
+                512,
+                usize::MAX / 2,
+            )
+            .await
+            .expect_err("representable but unallocatable write buffer");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+    }
+
+    /// The buffer is allocated before `StdFilePusher::new`, which truncates or
+    /// extends the file to `size`. A rejected buffer must leave an existing
+    /// `.part` untouched instead of emptying it with `set_len(0)`.
+    #[cfg(target_pointer_width = "64")]
+    #[tokio::test]
+    async fn an_unallocatable_buffer_does_not_resize_the_file() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let path = temp_file.path().to_path_buf();
+        std::fs::write(&path, b"0123456789").unwrap();
+        let err = CacheFilePusher::new(
+            temp_file.reopen().unwrap().into(),
+            0,
+            false,
+            1024,
+            512,
+            usize::MAX / 2,
+        )
+        .await
+        .expect_err("the unallocatable buffer must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"0123456789",
+            "a rejected buffer must leave the existing file untouched"
+        );
+    }
+
     }
 
     #[tokio::test]

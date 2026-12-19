@@ -57,6 +57,26 @@ impl<P: Pusher> std::fmt::Debug for BufWriterPusher<P> {
     }
 }
 
+/// Allocate an empty buffer for [`BufWriterPusher`].
+///
+/// Split out so [`CacheFilePusher::new`](crate::CacheFilePusher::new) can fail
+/// on the allocation **before** it touches the file: `StdFilePusher::new`
+/// truncates or extends it.
+pub fn try_allocate(capacity: usize) -> Result<BytesMut, std::collections::TryReserveError> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(capacity)?;
+    let buf = BytesMut::from(Bytes::from(buf));
+    // A release-effective check: the reuse relies on `bytes` keeping the
+    // allocation through `Vec -> Bytes -> BytesMut`. If a future version stops
+    // doing so, the "unallocatable capacity is an error" promise would silently
+    // degrade into "allocate on first use"; fail loudly instead.
+    assert!(
+        buf.capacity() >= capacity,
+        "the fallible allocation must survive the BytesMut conversion"
+    );
+    Ok(buf)
+}
+
 impl<P: Pusher> BufWriterPusher<P> {
     /// Build a buffered pusher with the given inner sink and buffer capacity.
     ///
@@ -88,26 +108,29 @@ impl<P: Pusher> BufWriterPusher<P> {
     /// The buffer is allocated with [`Vec::try_reserve_exact`] and handed to
     /// `BytesMut` through `Bytes`, which reuses that allocation, so a large but
     /// representable `capacity` fails here as an error rather than inside the
-    /// allocator. (Only the small `Shared` header around the buffer is allocated
-    /// infallibly; the buffer itself never is.)
+    /// allocator. Only this constructor's allocation is fallible: a failed
+    /// `flush_buf` retry still holds a shared reference to the split-off buffer
+    /// while the remainder is put back, so that path can fall back to
+    /// `BytesMut`'s infallible `reserve`. A flush error can therefore allocate;
+    /// turning that into an error would mean giving up `split()`'s zero-copy
+    /// handoff.
     ///
     /// # Errors
     /// Returns [`std::collections::TryReserveError`] when `capacity` cannot be
     /// allocated (including a capacity above `isize::MAX`).
     pub fn try_new(inner: P, capacity: usize) -> Result<Self, std::collections::TryReserveError> {
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(capacity)?;
-        let buf = BytesMut::from(Bytes::from(buf));
-        debug_assert!(
-            buf.capacity() >= capacity,
-            "the fallible allocation must survive the BytesMut conversion"
-        );
-        Ok(Self {
+        let buf = try_allocate(capacity)?;
+        Ok(Self::with_buffer(inner, buf, capacity))
+    }
+
+    /// Build from a buffer returned by [`try_allocate`].
+    pub(crate) const fn with_buffer(inner: P, buf: BytesMut, capacity: usize) -> Self {
+        Self {
             inner,
             buf,
             capacity,
             run_start: 0,
-        })
+        }
     }
 
     /// Flush the currently buffered run to the inner pusher, if any.
@@ -125,10 +148,14 @@ impl<P: Pusher> BufWriterPusher<P> {
         let len = self.buf.len();
         // `BytesMut::split()` yields the filled prefix as a `Bytes` (O(1)) and
         // advances `self.buf` past it, so `self.buf` is left empty with
-        // `capacity - len` bytes of tail capacity. Only a run that stopped
-        // short of `capacity` leaves anything for the next run to reuse; a run
-        // that filled the buffer exactly leaves no capacity, and the next run's
-        // first `extend_from_slice` must allocate a fresh buffer.
+        // `capacity - len` bytes of tail capacity. On the success path the
+        // split-off `Bytes` is dropped once the inner push returns, so the
+        // buffer is unique again and the next `extend_from_slice` can reuse the
+        // shared allocation (possibly after a zero-length memmove); only a run
+        // that filled the buffer exactly has no room left. The error path keeps
+        // `original` (and often `rem`) alive while the remainder is put back, so
+        // the allocation stays shared and `reserve` falls back to a fresh
+        // allocation there.
         let chunk: Bytes = self.buf.split().freeze();
         // Keep the run itself so a bogus remainder can be replaced instead of
         // trusted. `Bytes` is reference-counted, so this is a refcount bump.
