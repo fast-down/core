@@ -69,9 +69,10 @@ pub struct DownloadOptions {
     /// long as the caller does not drain it. A sink that rejects push after push
     /// without accepting a byte is bounded separately by
     /// [`max_unproductive_pushes`](Self::max_unproductive_pushes): the write
-    /// driver tolerates that many consecutive zero-progress pushes (three by
-    /// default) and gives up on the next, cancels the session and skips the
-    /// flush. Setting it to `0` removes that bound and leaves only
+    /// driver tolerates that many consecutive zero-progress pushes (three in
+    /// `fast-down-api`'s `Config` by default; this type has no `Default`) and
+    /// gives up on the next, cancels the session and skips the flush. Setting
+    /// it to `0` removes that bound and leaves only
     /// [`stall_timeout`](Self::stall_timeout) or a caller's abort. The final
     /// flush retries are floored at a millisecond, so a zero gap cannot spin
     /// there.
@@ -155,7 +156,8 @@ pub struct DownloadOptions {
     /// [`Duration::ZERO`] disables the guard. A sink that keeps rejecting whole
     /// pushes still ends the session: the write driver tolerates
     /// [`max_unproductive_pushes`](Self::max_unproductive_pushes) consecutive
-    /// pushes that accept no byte (three by default) and gives up on the next,
+    /// pushes that accept no byte (three in `fast-down-api`'s `Config` by
+    /// default; this type has no `Default`) and gives up on the next,
     /// independently of this window. The same counter also bounds a final flush
     /// that keeps failing without moving anything, so disabling this window does
     /// not leave the flush unbounded unless that option is `0` too.
