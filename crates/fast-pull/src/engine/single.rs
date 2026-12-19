@@ -2169,8 +2169,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_single_stream_error_irrecoverable_retries() {
-        // a stream error whose `is_irrecoverable` is true triggers a
-        // `continue 'redownload` and a re-pull, which then succeeds.
+        // A stream error whose `is_irrecoverable` is true abandons the attempt
+        // and re-pulls after the configured `retry_gap` (the server's
+        // `Retry-After: 0` must not shorten it); the second attempt succeeds.
         let mock_data = build_mock_data(3 * 1024);
         let puller = StreamErrOncePuller {
             data: Arc::from(mock_data.as_slice()),
@@ -2178,12 +2179,13 @@ mod tests {
         };
         let pusher = MemPusher::with_capacity(mock_data.len());
         let receive = pusher.receive.clone();
+        let started = Instant::now();
         let result = download_single(
             puller,
             None,
             pusher,
             DownloadOptions {
-                retry_gap: Duration::ZERO,
+                retry_gap: Duration::from_millis(120),
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 3,
@@ -2191,7 +2193,13 @@ mod tests {
             },
         );
         while result.event_chain().recv().await.is_ok() {}
+        let elapsed = started.elapsed();
+        assert!(!result.is_aborted());
         assert_eq!(&**receive.lock(), mock_data);
+        assert!(
+            elapsed >= Duration::from_millis(80),
+            "the tolerated irrecoverable error did not wait the configured retry_gap: {elapsed:?}"
+        );
     }
 
     #[tokio::test]
@@ -2339,8 +2347,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_single_pull_error_without_retry_gap_uses_options_default() {
-        // a `pull` error carrying `None` as the retry gap must fall
-        // back to `options.retry_gap` rather than panicking or stalling.
+        // A `pull` error carrying `None` as the retry gap must fall back to
+        // `options.retry_gap` and actually wait it out, rather than panicking,
+        // stalling, or treating a missing server hint as zero.
         let mock_data = build_mock_data(3 * 1024);
         let puller = PullErrNoGapPuller {
             data: Arc::from(mock_data.as_slice()),
@@ -2348,12 +2357,13 @@ mod tests {
         };
         let pusher = MemPusher::with_capacity(mock_data.len());
         let receive = pusher.receive.clone();
+        let started = Instant::now();
         let result = download_single(
             puller,
             None,
             pusher,
             DownloadOptions {
-                retry_gap: Duration::ZERO,
+                retry_gap: Duration::from_millis(120),
                 push_queue_cap: 1024,
                 stall_timeout: Duration::from_secs(60),
                 max_unproductive_attempts: 3,
@@ -2361,7 +2371,13 @@ mod tests {
             },
         );
         while result.event_chain().recv().await.is_ok() {}
+        let elapsed = started.elapsed();
+        assert!(!result.is_aborted());
         assert_eq!(&**receive.lock(), mock_data);
+        assert!(
+            elapsed >= Duration::from_millis(80),
+            "the `None` gap did not fall back to the configured options gap: {elapsed:?}"
+        );
     }
 
     // -------------------------------------------------------------------------

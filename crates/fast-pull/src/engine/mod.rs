@@ -1134,4 +1134,40 @@ mod tests {
             started.elapsed()
         );
     }
+
+    #[tokio::test]
+    async fn an_irrecoverable_stream_error_below_the_attempt_bound_sleeps_the_gap() {
+        // Control for the test above: the first irrecoverable stream error is
+        // tolerated, so the loop really waits out the configured retry gap
+        // before re-requesting; only the second error (which takes the count
+        // past `max = 1`) ends the session without sleeping.
+        let token = CancellationToken::new();
+        let (tx, _rx) = mpmc::unbounded_async::<Event<FatalStreamError, ()>>();
+        let (tx_push, _rx_push) = spsc::bounded_async_blocking::<(ProgressEntry, Bytes)>(4);
+        let attempts = Attempts::new(1);
+        let mut mode = Mode::Sequential(Sequential {
+            puller: CatchUnwindDrop::with_token(FailingStreamPuller, token.clone()),
+            prefetched: CatchUnwindDrop::with_token(None, token.clone()),
+            tx,
+            tx_push,
+            clock: Arc::new(ProgressClock::new()),
+            token: token.clone(),
+            retry_gap: Duration::from_millis(120),
+            attempts,
+            downloaded: 0,
+        });
+        let started = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(2), mode.drive())
+            .await
+            .expect("the tolerated retry must sleep the gap and then give up at the bound");
+        let elapsed = started.elapsed();
+        assert!(
+            token.is_cancelled(),
+            "the second unproductive attempt cancels the session"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(80),
+            "the tolerated irrecoverable error did not sleep the retry gap: {elapsed:?}"
+        );
+    }
 }
