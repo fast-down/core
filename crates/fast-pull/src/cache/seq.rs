@@ -15,10 +15,10 @@ use super::util::{insert_chunk, rebuffer_tail};
 /// then keeps going through the contiguous run it is already writing. A run is
 /// never cut, so the pass can take the buffer below `low_watermark`; a sequential
 /// download buffers one contiguous run, so hitting the high watermark empties the
-/// cache. The continuation position is local to a pass, though: a later pass
-/// starts
-/// over from the lowest buffered offset, so a run that survives across passes can
-/// still be split at a pass boundary. `flush` drains the whole buffer.
+/// cache. The continuation position is local to a pass: a run left behind a gap
+/// is untouched and the next pass starts again at its lowest offset, writing the
+/// whole run, and only a partial write failure can leave a smaller tail as the
+/// new lowest buffered chunk. `flush` drains the whole buffer.
 ///
 /// While the buffered size is at or above the high watermark, a failed eviction
 /// is retried before the next chunk is accepted: that chunk is handed back to

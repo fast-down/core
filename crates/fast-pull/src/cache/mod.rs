@@ -20,7 +20,10 @@
 //! the buffered size can end up below it. `CacheSeqPusher` is offset-based
 //! instead: each pass starts at the lowest buffered offset, writes chunks in
 //! ascending order (crossing gaps while the buffered size is still above the low
-//! watermark), and a run can be split at a pass boundary. In every case a
+//! watermark), and also finishes the contiguous run it is on. No pass cuts a
+//! run: a run left behind a gap is untouched and the next pass starts again at
+//! its lowest offset, writing the whole run; only a partial write failure can
+//! leave a smaller tail as the new lowest buffered chunk. In every case a
 //! sequential download is one contiguous run, so reaching the high watermark
 //! empties the cache.
 //!
