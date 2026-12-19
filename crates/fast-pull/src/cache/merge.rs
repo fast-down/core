@@ -519,6 +519,28 @@ mod tests {
         let range = ProgressEntry { start: 5, end: 3 };
         let _ = p.push(&range, bb("ab"));
     }
+
+    #[test]
+    fn a_low_watermark_above_the_high_one_acts_as_the_only_watermark() {
+        // Documented for a `low_watermark > high_watermark`: eviction does
+        // nothing until the cache passes `low`, which then acts as the sole
+        // watermark.
+        let sink = RecordingSink::new();
+        let mut p = CacheMergePusher::new(sink.clone(), 10, 30);
+        p.push(&(0..30), bb(&"A".repeat(30))).unwrap();
+        assert!(
+            sink.pushes.lock().unwrap().is_empty(),
+            "nothing may be evicted while the cache is at the low watermark"
+        );
+        p.push(&(30..31), bb("B")).unwrap();
+        let pushes = sink.pushes.lock().unwrap();
+        assert_eq!(pushes.len(), 1, "the run is merged into one push");
+        assert_eq!(pushes[0].0, 0..31);
+        assert_eq!(&pushes[0].1[..], format!("{}B", "A".repeat(30)).as_bytes());
+        drop(pushes);
+        assert_eq!(p.cache_size, 0, "the pass drains the whole run");
+    }
+
     #[test]
     fn debug_reports_the_watermarks_and_size_but_not_the_payload() {
         let mut p = CacheMergePusher::new(RecordingSink::new(), 100, 0);
