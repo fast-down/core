@@ -128,9 +128,11 @@ pub struct Config {
 
     /// Write buffer size in bytes. Recommended: `16 * 1024 * 1024`
     ///
-    /// - Only effective for [`WriteMethod::Std`]. Reduces the number of `write` syscalls
+    /// - Only effective for [`WriteMethod::Std`], and also used and validated
+    ///   when [`WriteMethod::Mmap`] is configured but falls back to `Std` (a
+    ///   non-ranged or unknown-size download, or a 32-bit target). Ignored only
+    ///   when `Mmap` is actually chosen. Reduces the number of `write` syscalls
     ///   by batching small writes into larger ones via `BufWriter`.
-    /// - Not used for [`WriteMethod::Mmap`], as the buffer is managed by the OS.
     /// - Must be at least `1`; an unusable value fails the build with
     ///   [`crate::Event::BuildPusherError`] instead of silently disabling buffering.
     #[config(default = 16 * 1024 * 1024)]
@@ -141,8 +143,10 @@ pub struct Config {
     /// When the byte merge buffer reaches this size, a merge flush is triggered
     /// to reduce the buffer to `cache_low_watermark` or below.
     ///
-    /// - Only effective for [`WriteMethod::Std`].
-    /// - Not used for [`WriteMethod::Mmap`].
+    /// - Only effective for [`WriteMethod::Std`], and also used and validated
+    ///   when [`WriteMethod::Mmap`] is configured but falls back to `Std` (a
+    ///   non-ranged or unknown-size download, or a 32-bit target). Ignored only
+    ///   when `Mmap` is actually chosen.
     /// - Must be at least `1` and no smaller than `cache_low_watermark`; an
     ///   unusable value fails the build instead of silently disabling eviction.
     #[config(default = 16 * 1024 * 1024)]
@@ -152,8 +156,10 @@ pub struct Config {
     ///
     /// After a merge flush, the byte merge buffer size is reduced to this level or below.
     ///
-    /// - Only effective for [`WriteMethod::Std`].
-    /// - Not used for [`WriteMethod::Mmap`].
+    /// - Only effective for [`WriteMethod::Std`], and also used and validated
+    ///   when [`WriteMethod::Mmap`] is configured but falls back to `Std` (a
+    ///   non-ranged or unknown-size download, or a 32-bit target). Ignored only
+    ///   when `Mmap` is actually chosen.
     /// - Must not exceed `cache_high_watermark`.
     #[config(default = 8 * 1024 * 1024)]
     pub cache_low_watermark: usize,
@@ -366,8 +372,9 @@ pub struct Config {
     /// Write method. Recommended: [`WriteMethod::Mmap`]
     ///
     /// - [`WriteMethod::Mmap`] is fastest — it delegates writes to the OS, but:
-    ///     1. On 32-bit systems, the maximum file size is 4 GB, so it automatically
-    ///        falls back to [`WriteMethod::Std`].
+    ///     1. On 32-bit targets it is never used: the maximum file size is 4 GB,
+    ///        so every download goes through the buffered `CacheFilePusher`
+    ///        ([`WriteMethod::Std`]) instead.
     ///     2. Mmap requires the file size to be known and byte-range support from
     ///        the server; when the `fast_download` flag (set during prefetch) is false,
     ///        it falls back to [`WriteMethod::Std`].

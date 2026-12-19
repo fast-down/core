@@ -21,7 +21,10 @@ use tokio_util::sync::CancellationToken;
 /// * `info` supplies the file identity used for range validation and selects
 ///   the writer: on 64-bit targets a resumable `info.fast_download` download
 ///   with [`WriteMethod::Mmap`] uses [`MmapFilePusher`]; otherwise
-///   [`CacheFilePusher`] (buffered + out-of-order reordering).
+///   [`CacheFilePusher`] (buffered + out-of-order reordering) is built with
+///   `config.write_buffer_size` and the cache watermarks — including when
+///   `write_method` is configured as `Mmap` but falls back to `Std` here
+///   (non-ranged or unknown-size download, or a 32-bit target).
 /// * `requested_url` is the URL the caller resolved. The request itself goes to
 ///   `info.final_url` (the redirect target), so credentials in `config.headers`
 ///   (`Authorization`, `Cookie`) are dropped when the two are on different
@@ -130,4 +133,61 @@ pub async fn build_pipeline(
             Ok::<_, Event>((puller, pusher))
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::create_channel;
+
+    #[tokio::test]
+    async fn a_configured_mmap_fallback_validates_the_std_tuning() {
+        // `info.fast_download == false` forces the buffered Std pusher even though
+        // `write_method` is Mmap, so the Std-only knobs are validated and used.
+        let dir =
+            std::env::temp_dir().join(format!("fd_pipeline_mmap_fallback_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let path = dir.join("out.part");
+        tokio::fs::write(&path, b"").await.unwrap();
+
+        let url = url::Url::parse("https://example.com/file.bin").unwrap();
+        let info = UrlInfo {
+            size: 16,
+            raw_name: "file.bin".to_string(),
+            range_probe: fast_down::RangeProbe::Unsupported,
+            fast_download: false,
+            final_url: url.clone(),
+            file_id: fast_down::FileId::default(),
+            content_type: None,
+        };
+        let config = Config {
+            write_method: WriteMethod::Mmap,
+            write_buffer_size: 0,
+            ..Config::default()
+        };
+        let (tx, _rx) = create_channel();
+        let token = CancellationToken::new();
+        let built = build_pipeline(
+            &config,
+            &info,
+            &url,
+            &path,
+            &tx,
+            &token,
+            CookieStore::default(),
+        )
+        .await;
+        let Some(Err(event)) = built else {
+            panic!("a zero write buffer must fail the fallback Std build");
+        };
+        assert!(
+            matches!(event, Event::BuildPusherError(_)),
+            "expected BuildPusherError, got {event:?}"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
 }
