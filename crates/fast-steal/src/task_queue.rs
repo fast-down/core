@@ -330,9 +330,11 @@ impl<H: Handle> TaskQueueInner<H> {
     /// would lose work a surviving worker could still do: the unclaimed remainder
     /// is `take`n into `waiting` first.
     ///
-    /// A dead speculative twin is not orphaned. Its cursor is shared with a live
-    /// peer that is still claiming from it, so the remainder is left with that
-    /// peer instead of being reclaimed.
+    /// A dead speculative twin whose cursor is still shared with a *live*
+    /// registration is not orphaned. That live peer is still claiming from the
+    /// cursor, so the remainder is left with it instead of being reclaimed. If no
+    /// live registration owns the cursor, the first dead arm's `take` reclaims it
+    /// and the rest come back empty.
     ///
     /// This is an overhead choice, not a correctness one. `take` only lowers
     /// `end` to `start`, and a worker advances `start` *before* it executes the
