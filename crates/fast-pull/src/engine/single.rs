@@ -13,7 +13,7 @@
 use crate::engine;
 use crate::engine::write::{self, PUSH_POLL, Received};
 use crate::session::clock::ProgressClock;
-use crate::session::panic::{CompletionGuard, PanicGuard};
+use crate::session::panic::{ArmedFuture, CompletionGuard, PanicGuard};
 use crate::session::watch::{FlushGuard, spawn_stall_watch};
 use crate::{DownloadResult, Event, ProgressEntry, Puller, Pusher, multi::TokioExecutor};
 use bytes::Bytes;
@@ -284,22 +284,22 @@ pub fn download_single<R: Puller, W: Pusher>(
     let pull_clock = clock.clone();
     let watch_tx = tx.clone();
     let pull_token = token.clone();
-    let panic_token = pull_token.clone();
-    // Armed before the spawn and moved into the task, so a pull future dropped
+    let inner_guard_token = pull_token.clone();
+    // The outer guard is armed before the spawn and owned by `ArmedFuture`,
+    // whose field order drops it **before** the future: a pull future dropped
     // **before its first poll** (a runtime shut down right after
-    // `download_single` returns) still owns the guard: dropping the future drops
-    // its captures. Constructed inside the body instead, it would never exist on
-    // that path and the truncated download would look complete.
-    let completion_guard = CompletionGuard::new(pull_token.clone());
-    let pull_handle = tokio::spawn(async move {
-        // An attempt that fails irrecoverably restarts from byte 0, so a puller
-        // that always delivers the same prefix and then fails would repeat
-        // forever: every delivered chunk beats the stall watchdog, which
-        // therefore never fires. `Sequential` counts the attempts that fail to
-        // get further than the best one so far and ends the session once they
-        // pile up; `max_unproductive_attempts` of `0` keeps the old
-        // retry-forever behaviour and leaves the stall watchdog as the only
-        // bound.
+    // `download_single` returns) then cancels the token before its captured
+    // senders go away, without relying on the compiler's capture drop order.
+    let pull_guard = CompletionGuard::new(token.clone());
+    let pull_handle = tokio::spawn(ArmedFuture::new(pull_guard, async move {
+        // An attempt that fails irrecoverably restarts from byte 0, so a
+        // puller that always delivers the same prefix and then fails would
+        // repeat forever: every delivered chunk beats the stall watchdog,
+        // which therefore never fires. `Sequential` counts the attempts
+        // that fail to get further than the best one so far and ends the
+        // session once they pile up; `max_unproductive_attempts` of `0`
+        // keeps the old retry-forever behaviour and leaves the stall
+        // watchdog as the only bound.
         let mut mode = engine::Mode::Sequential(engine::Sequential {
             puller,
             prefetched,
@@ -311,40 +311,32 @@ pub fn download_single<R: Puller, W: Pusher>(
             attempts: engine::Attempts::new(options.max_unproductive_attempts),
             downloaded: 0,
         });
-        // Re-bind the captured guard as a local declared after `mode`: locals
-        // drop in reverse order, so it still cancels before the mode drops its
-        // queue senders, while the capture covers the never-polled future.
-        let mut completion_guard = completion_guard;
-        // `PanicGuard` covers an unwind. `CompletionGuard` covers the other way
-        // a worker can vanish: a future dropped *without* unwinding, which is
-        // what a runtime shutdown does to every spawned task. There
-        // `std::thread::panicking()` is false, so the panic guard alone lets the
-        // senders go away as if the pull had finished. A plain `let _ = ...`
-        // would bind nothing and drop at once; these bindings live to the end of
-        // the task. On a normal exit `complete` makes the completion guard's
-        // drop a no-op, and the panic guard only cancels while panicking.
-        let _panic_guard = PanicGuard(panic_token);
+        // A body-local guard declared after `mode` cancels before the mode
+        // drops its senders on a panic/unwind after polling; the outer
+        // `ArmedFuture` guard covers drops before the first poll and while
+        // pending. On a normal exit `complete` makes both drops no-ops.
+        let mut completion_guard = CompletionGuard::new(inner_guard_token);
         mode.drive().await;
         completion_guard.complete();
-    });
+    }));
 
     tokio::spawn({
         let token = token.clone();
         let supervisor_guard = CompletionGuard::new(token.clone());
-        async move {
-            let mut supervisor_guard = supervisor_guard;
+        ArmedFuture::new(supervisor_guard, async move {
             let mut pull_handle = pull_handle;
             let mut push_handle = push_handle;
             let mut pull_done = false;
             let mut push_done = false;
             // Watch both sides. The push driver is the only sink for pulled
-            // bytes, and a panicking pull task drops its queue sender on the way
-            // out: the driver would then flush and report a clean end for a
-            // download that never finished. Either death must cancel the session
-            // instead, which `is_aborted()` exposes to the caller. The loop keeps
-            // waiting for the push side after a clean pull so a later push panic
-            // is still caught; `biased` reports a simultaneous pull panic before
-            // the driver's clean return can mask it.
+            // bytes, and a panicking pull task drops its queue sender on the
+            // way out: the driver would then flush and report a clean end for
+            // a download that never finished. Either death must cancel the
+            // session instead, which `is_aborted()` exposes to the caller.
+            // The loop keeps waiting for the push side after a clean pull so
+            // a later push panic is still caught; `biased` reports a
+            // simultaneous pull panic before the driver's clean return can
+            // mask it.
             let failed = loop {
                 tokio::select! {
                     biased;
@@ -369,17 +361,16 @@ pub fn download_single<R: Puller, W: Pusher>(
             if failed {
                 token.cancel();
             }
-            // Always drop the pull task. The push driver may win the race above
-            // by returning as soon as it sees the cancelled token, and the pull
-            // task owns the event sender: leaving it detached would keep the
-            // stream open and hang the caller's drain loop. Aborting an already
-            // finished task is a no-op.
+            // Always drop the pull task. The push driver may win the race
+            // above by returning as soon as it sees the cancelled token, and
+            // the pull task owns the event sender: leaving it detached would
+            // keep the stream open and hang the caller's drain loop. Aborting
+            // an already finished task is a no-op.
             pull_handle.abort();
             if let Some(t) = push_thread.get() {
                 t.unpark();
             }
-            supervisor_guard.complete();
-        }
+        })
     });
     spawn_stall_watch(
         &watch_tx,
@@ -2936,6 +2927,71 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(5),
             "dropping the runtime waited in the flush retry loop: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_pull_future_dropped_before_its_first_poll_cancels_before_the_channel_closes() {
+        // `block_on` returns the handle without yielding, so the current-thread
+        // runtime never polls the pull task; dropping the runtime drops an
+        // unpolled future. The wrapper guard must cancel the token before the
+        // future's senders go away, so a concurrent drain observes
+        // `is_aborted() == true` at the exact moment the event channel closes.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a test runtime");
+            let result = rt.block_on(async {
+                download_single(
+                    StallPuller,
+                    None,
+                    MemPusher::with_capacity(0),
+                    DownloadOptions {
+                        retry_gap: Duration::from_secs(1),
+                        push_queue_cap: 16,
+                        stall_timeout: Duration::ZERO,
+                        max_unproductive_attempts: 3,
+                        max_unproductive_pushes: 3,
+                    },
+                )
+            });
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let drain_result = result.clone();
+            let drain = std::thread::spawn(move || {
+                let drain_rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a drain runtime");
+                drain_rt.block_on(async {
+                    started_tx.send(()).expect("the main thread is waiting");
+                    while drain_result.event_chain().recv().await.is_ok() {}
+                    drain_result.is_aborted()
+                })
+            });
+            started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the drain thread must start");
+            // Let the drain park on the event receiver before the channel closes.
+            std::thread::sleep(Duration::from_millis(50));
+            let started = Instant::now();
+            drop(rt);
+            let elapsed = started.elapsed();
+            let aborted_at_close = drain.join().expect("the drain must not panic");
+            let _ = done_tx.send((aborted_at_close, elapsed, result.is_aborted()));
+        });
+        let (aborted_at_close, elapsed, aborted) = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("dropping the runtime must not hang");
+        assert!(
+            aborted_at_close,
+            "the session must already be aborted when the event channel closes"
+        );
+        assert!(aborted);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "dropping the runtime waited too long: {elapsed:?}"
         );
     }
 }

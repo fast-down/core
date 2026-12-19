@@ -3,7 +3,7 @@
 use crate::engine;
 use crate::engine::write::{self, PUSH_POLL, Received};
 use crate::session::clock::ProgressClock;
-use crate::session::panic::{CompletionGuard, PanicGuard};
+use crate::session::panic::{ArmedFuture, CompletionGuard, PanicGuard};
 use crate::session::watch::{FlushGuard, spawn_stall_watch};
 use crate::{DownloadResult, Event, ProgressEntry, Puller, Pusher, WorkerId};
 use bytes::Bytes;
@@ -410,8 +410,7 @@ pub fn download_multi<R: Puller, W: Pusher>(
     tokio::spawn({
         let token = token.clone();
         let supervisor_guard = CompletionGuard::new(token.clone());
-        async move {
-            let mut supervisor_guard = supervisor_guard;
+        ArmedFuture::new(supervisor_guard, async move {
             tokio::select! {
                 res = push_handle => {
                     // The push driver is the only writer. If it panicked, nothing
@@ -436,8 +435,7 @@ pub fn download_multi<R: Puller, W: Pusher>(
             if let Some(t) = push_thread.get() {
                 t.unpark();
             }
-            supervisor_guard.complete();
-        }
+        })
     });
 
     let min_chunk_size = Arc::new(AtomicU64::new(options.min_chunk_size.max(1)));
@@ -580,41 +578,44 @@ where
         // missing range had been downloaded. This covers both an unwind and a
         // future dropped without one (a shutdown runtime).
         //
-        // Armed before the spawn and moved into the task, so a future dropped
-        // **before its first poll** still owns the guard: dropping the future
-        // drops its captures. Constructed inside the body instead, the guard
-        // would never exist on that path.
+        // The outer guard is armed before the spawn and owned by `ArmedFuture`,
+        // whose field order drops it **before** the future: a worker future
+        // dropped **before its first poll** then cancels the token before its
+        // captured senders go away, without relying on the compiler's capture
+        // drop order.
         let completion_guard = CompletionGuard::new(self.token.clone());
+        let worker_guard_token = self.token.clone();
         // Spawn on the session's runtime handle rather than through the
         // thread-local context: `set_threads` calls this while the caller may be
         // a plain OS thread (a GUI thread, for example), where `tokio::spawn`
         // would panic *after* the queue already took the range out of `waiting`.
-        self.rt.spawn(async move {
-            let mut mode = engine::Mode::Shared(engine::Shared {
-                puller,
-                prefetched,
-                task,
-                task_queue,
-                id,
-                tx,
-                tx_push,
-                clock,
-                token: worker_token,
-                pull_timeout,
-                cfg_retry_gap,
-                min_chunk_size,
-                max_speculative,
-                current: 0..0,
-            });
-            // Re-bind the captured guard as a local declared after `mode`:
-            // locals drop in reverse order, so it still cancels before the mode
-            // drops its queue senders. A plain `let _ = ...` would bind nothing
-            // and drop at once; this binding lives to the end of the task. On a
-            // normal exit `complete` makes the drop a no-op.
-            let mut completion_guard = completion_guard;
-            mode.drive().await;
-            completion_guard.complete();
-        });
+        self.rt
+            .spawn(ArmedFuture::new(completion_guard, async move {
+                let mut mode = engine::Mode::Shared(engine::Shared {
+                    puller,
+                    prefetched,
+                    task,
+                    task_queue,
+                    id,
+                    tx,
+                    tx_push,
+                    clock,
+                    token: worker_token,
+                    pull_timeout,
+                    cfg_retry_gap,
+                    min_chunk_size,
+                    max_speculative,
+                    current: 0..0,
+                });
+                // A body-local guard declared after `mode` cancels before the
+                // mode drops its senders on a panic/unwind after polling; the
+                // outer `ArmedFuture` guard covers drops before the first poll
+                // and while pending. On a normal exit `complete` makes both
+                // drops no-ops.
+                let mut completion_guard = CompletionGuard::new(worker_guard_token);
+                mode.drive().await;
+                completion_guard.complete();
+            }));
         TokioHandle { token }
     }
 }
@@ -3474,6 +3475,74 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(5),
             "dropping the runtime waited in the flush retry loop: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_worker_future_dropped_before_its_first_poll_cancels_before_the_channel_closes() {
+        // A current-thread runtime never polls the spawned worker before
+        // `block_on` returns, so the shutdown drops an unpolled future. The
+        // wrapper guard must cancel the token before the captured senders drop,
+        // making `is_aborted()` already true when a concurrent drain sees the
+        // event channel close.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a test runtime");
+            let result = rt.block_on(async {
+                download_multi(
+                    PendingPuller,
+                    None,
+                    MemPusher::with_capacity(0),
+                    DownloadOptions {
+                        concurrent: 1,
+                        retry_gap: Duration::from_secs(1),
+                        push_queue_cap: 16,
+                        download_chunks: vec![0..10u64],
+                        pull_timeout: Duration::from_secs(60),
+                        stall_timeout: Duration::ZERO,
+                        min_chunk_size: 1,
+                        max_speculative: 1,
+                        max_unproductive_pushes: 3,
+                    },
+                )
+            });
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let drain_result = result.clone();
+            let drain = std::thread::spawn(move || {
+                let drain_rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a drain runtime");
+                drain_rt.block_on(async {
+                    started_tx.send(()).expect("the main thread is waiting");
+                    while drain_result.event_chain().recv().await.is_ok() {}
+                    drain_result.is_aborted()
+                })
+            });
+            started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the drain thread must start");
+            std::thread::sleep(Duration::from_millis(50));
+            let started = Instant::now();
+            drop(rt);
+            let elapsed = started.elapsed();
+            let aborted_at_close = drain.join().expect("the drain must not panic");
+            let _ = done_tx.send((aborted_at_close, elapsed, result.is_aborted()));
+        });
+        let (aborted_at_close, elapsed, aborted) = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("dropping the runtime must not hang");
+        assert!(
+            aborted_at_close,
+            "the session must already be aborted when the event channel closes"
+        );
+        assert!(aborted);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "dropping the runtime waited too long: {elapsed:?}"
         );
     }
 }

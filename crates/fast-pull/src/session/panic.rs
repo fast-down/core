@@ -1,16 +1,22 @@
 //! Cancels a session whose owning task unwinds or is dropped before finishing.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use tokio_util::sync::CancellationToken;
 
-/// Cancels the session when the task holding it is dropped by a panic.
+/// Cancels the session when the write driver unwinds.
 ///
-/// The task owns its queue sender — the pull task of a single-threaded session,
-/// or one worker of a multi-threaded one — so a panic would otherwise look like
-/// a finished stream to the push driver: it flushes, returns, and the session
-/// can end as a clean download with a truncated file. Running during the unwind
-/// marks the session aborted before the sender goes away, so the failure is
-/// observable as [`is_aborted`](crate::DownloadResult::is_aborted) instead of a
-/// successful result.
+/// The write driver owns the sink and, at flush time, is one of the last event
+/// senders: a panic would otherwise look like a finished stream to the event
+/// consumer, so the session could end as a clean download with a truncated file.
+/// Running during the unwind marks the session aborted before the sender goes
+/// away, so the failure is observable as
+/// [`is_aborted`](crate::DownloadResult::is_aborted) instead of a successful
+/// result.
+///
+/// Pull and worker tasks do not use this guard: they use [`CompletionGuard`],
+/// which covers both an unwind and a drop without unwinding.
 ///
 /// `std::thread::panicking()` tells an unwind from every other exit — a normal
 /// return, and a future dropped by `abort` or by a runtime shutdown. It covers
@@ -45,9 +51,16 @@ impl Drop for PanicGuard {
 ///
 /// Declare it **after** the worker state so it drops first: the cancellation
 /// must land before the state's senders go away, or the driver can observe the
-/// disconnect while the token is still live. When it is captured by the future
-/// instead of declared inside the body, re-bind it as the last local
-/// (`let mut guard = guard;`) so the drop order stays the same.
+/// disconnect while the token is still live. Inside a task body that means
+/// re-binding it as the last local (`let mut guard = guard;`).
+///
+/// For a future that may be dropped **before its first poll**, the drop order of
+/// an `async move` block's captured fields cannot be relied on — the language
+/// does not specify it, and rustc currently orders captures by first use, which
+/// puts the senders ahead of a captured guard. Wrap such a future in
+/// [`ArmedFuture`], whose guard field is declared before the future and is
+/// therefore dropped first; keep a body-local guard as well so a panic after
+/// polling still cancels before the state unwinds.
 pub struct CompletionGuard {
     token: CancellationToken,
     completed: bool,
@@ -73,6 +86,48 @@ impl Drop for CompletionGuard {
     fn drop(&mut self) {
         if !self.completed {
             self.token.cancel();
+        }
+    }
+}
+
+/// A future paired with a [`CompletionGuard`] that is armed before the future's
+/// first poll.
+///
+/// Field order is part of the contract: `guard` is declared first, so it is
+/// dropped **before** `inner` when the future is dropped without completing. That
+/// cancels the session before the captured state's senders go away, including
+/// when the future was never polled (a runtime shutdown right after the spawn).
+/// The guard is completed automatically when `inner` returns `Poll::Ready`, so
+/// dropping the finished future does not cancel anything.
+pub struct ArmedFuture<F> {
+    guard: CompletionGuard,
+    inner: F,
+}
+
+impl<F> ArmedFuture<F> {
+    /// Arm `guard` for `inner`.
+    pub const fn new(guard: CompletionGuard, inner: F) -> Self {
+        Self { guard, inner }
+    }
+}
+
+impl<F: Future> Future for ArmedFuture<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: `ArmedFuture` has no `Drop` impl, and only `inner` is
+        // projected as structurally pinned; `guard` is never moved out or
+        // pinned. `ArmedFuture` does not implement `Unpin`, so the pinning
+        // guarantee of `self` is preserved.
+        let this = unsafe { self.get_unchecked_mut() };
+        // SAFETY: `inner` is structurally pinned for as long as `self` is.
+        let inner = unsafe { Pin::new_unchecked(&mut this.inner) };
+        match inner.poll(cx) {
+            Poll::Ready(output) => {
+                this.guard.complete();
+                Poll::Ready(output)
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 }
