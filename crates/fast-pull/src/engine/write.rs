@@ -572,6 +572,116 @@ mod tests {
         );
     }
 
+    /// Fails every `flush` until `remaining` reaches zero, optionally reporting
+    /// a listener write (a persisted byte) before returning the error.
+    struct FlushReports {
+        clock: Arc<ProgressClock>,
+        remaining: Arc<AtomicUsize>,
+        report: bool,
+    }
+
+    impl Pusher for FlushReports {
+        type Error = std::io::Error;
+
+        fn set_listener(&mut self, _: ProgressListener) {}
+
+        fn push(&mut self, _: &ProgressEntry, _: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            if self.remaining.load(Ordering::SeqCst) == 0 {
+                return Ok(());
+            }
+            self.remaining.fetch_sub(1, Ordering::SeqCst);
+            if self.report {
+                self.clock.push_beat();
+            }
+            Err(std::io::Error::other("partial flush"))
+        }
+    }
+
+    #[test]
+    fn a_listener_report_during_a_flush_resets_the_zero_progress_bound() {
+        // The millisecond stamp cannot see two writes inside one millisecond, so
+        // the separate push stamp is what proves a flush is moving. Pin the
+        // millisecond stamp far ahead so `beat()` can never change it: only
+        // `push_stamp` can report progress here.
+        let clock = Arc::new(ProgressClock::new());
+        clock.last_ms.store(1_000_000, Ordering::Relaxed);
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let guard = FlushGuard::new();
+        let remaining = Arc::new(AtomicUsize::new(5));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            retry_gap: Duration::ZERO,
+            stall_timeout: Duration::ZERO,
+            // Without the listener report this ends on the second attempt.
+            max_unproductive_pushes: 1,
+        };
+        ctx.run(
+            FlushReports {
+                clock: clock.clone(),
+                remaining: remaining.clone(),
+                report: true,
+            },
+            || Received::Closed,
+        );
+
+        assert_eq!(
+            remaining.load(Ordering::SeqCst),
+            0,
+            "every failing attempt must run: each one reported a write"
+        );
+        assert!(!token.is_cancelled(), "the flush must not be abandoned");
+    }
+
+    #[test]
+    fn a_flush_without_a_listener_report_still_hits_the_zero_progress_bound() {
+        // Control for the test above: the same sink without the report counts as
+        // zero progress and is ended on the second attempt. It keeps the two
+        // signals distinct: only `push_stamp`, not elapsed time, saves a flush
+        // that cannot move the pinned millisecond clock.
+        let clock = Arc::new(ProgressClock::new());
+        clock.last_ms.store(1_000_000, Ordering::Relaxed);
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let guard = FlushGuard::new();
+        let remaining = Arc::new(AtomicUsize::new(5));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            retry_gap: Duration::ZERO,
+            stall_timeout: Duration::ZERO,
+            max_unproductive_pushes: 1,
+        };
+        ctx.run(
+            FlushReports {
+                clock: clock.clone(),
+                remaining: remaining.clone(),
+                report: false,
+            },
+            || Received::Closed,
+        );
+
+        assert_eq!(
+            remaining.load(Ordering::SeqCst),
+            4,
+            "`1` tolerates one zero-progress flush and gives up on the second"
+        );
+        assert!(token.is_cancelled());
+    }
+
     #[test]
     fn a_flush_that_never_moves_still_gives_up_within_the_window() {
         // The restart must not turn a dead sink into an endless retry: without
