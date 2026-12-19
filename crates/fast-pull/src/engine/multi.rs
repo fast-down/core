@@ -125,10 +125,16 @@ pub struct DownloadOptions {
     /// or the first request of every range is killed before it can deliver
     /// anything.
     ///
-    /// The window is only observed between attempts: a `push` or `flush` that is
-    /// already executing is never interrupted by it (there is no cancellation
-    /// point inside the sink), so the call runs to completion and only its result
-    /// is judged.
+    /// The watchdog observes this wall-clock window for the whole session,
+    /// including a `push` call that is blocked inside the sink: there is no
+    /// cancellation point inside the sink, so the call runs to completion, but a
+    /// single `push` that outlives the window is judged stalled — even if it
+    /// later returns `Ok`, the driver sees the cancelled session on its next
+    /// step and abandons it without flushing. Only the final flush is protected
+    /// from the watchdog (entering it claims the session and stops the
+    /// watchdog), and its own window is consulted only between attempts: a
+    /// `flush` that is already executing is waited out and only its result is
+    /// judged.
     ///
     /// Retrying a final flush is bounded by the same window, but the window
     /// starts at the first failure after the last beat rather than at the last
@@ -3380,6 +3386,86 @@ mod tests {
         assert!(
             aborted,
             "a worker dropped without finishing must cancel the session"
+        );
+    }
+
+    /// A listener-less sink that sleeps inside `push`, recording writes/flushes.
+    struct SlowMultiSink {
+        written: Arc<Mutex<Vec<u8>>>,
+        delay: Duration,
+        flushed: Arc<AtomicBool>,
+    }
+
+    impl Pusher for SlowMultiSink {
+        type Error = std::convert::Infallible;
+
+        fn push(
+            &mut self,
+            _range: &ProgressEntry,
+            content: Bytes,
+        ) -> Result<(), (Self::Error, Bytes)> {
+            std::thread::sleep(self.delay);
+            self.written.lock().extend_from_slice(&content);
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            self.flushed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_multi_push_that_outlives_the_window_is_stalled() {
+        // Same contract as the single engine: the watchdog observes the wall
+        // clock through a blocking `push`. A push that outlives the window is
+        // judged stalled even though it later returns `Ok`, and the driver
+        // abandons the session without flushing.
+        let mock_data = build_mock_data(16);
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let flushed = Arc::new(AtomicBool::new(false));
+        let stall_timeout = Duration::from_millis(50);
+        let result = download_multi(
+            MockPuller::new(&mock_data),
+            None,
+            SlowMultiSink {
+                written: written.clone(),
+                delay: Duration::from_millis(250),
+                flushed: flushed.clone(),
+            },
+            DownloadOptions {
+                concurrent: 1,
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 16,
+                download_chunks: vec![0..mock_data.len() as u64],
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout,
+                min_chunk_size: 1,
+                max_speculative: 1,
+                max_unproductive_pushes: 3,
+            },
+        );
+        let mut stalled = false;
+        timeout(Duration::from_secs(5), async {
+            while let Ok(event) = result.event_chain().recv().await {
+                if matches!(event, Event::Stalled(t) if t == stall_timeout) {
+                    stalled = true;
+                }
+            }
+        })
+        .await
+        .expect("a push that outlives the stall window must end the session");
+        assert!(
+            stalled,
+            "the watchdog must report `Stalled` for a single push past the window"
+        );
+        assert!(
+            result.is_aborted(),
+            "the session must be aborted even though the push eventually returned `Ok`"
+        );
+        assert!(
+            !flushed.load(Ordering::SeqCst),
+            "the driver must not flush after the watchdog cancelled the session"
         );
     }
 
