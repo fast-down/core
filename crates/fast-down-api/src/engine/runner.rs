@@ -514,9 +514,11 @@ async fn drive(
 /// Classify a session that ended without completing the file.
 ///
 /// An incomplete record is resumable: [`TerminationReason::Incomplete`]. A
-/// complete record means every byte was written and only the final flush was
-/// abandoned by the engine — a permanent flush error, or the zero-progress bound
-/// — which is [`TerminationReason::Failed`]: there is nothing left to resume.
+/// complete record means every byte was already recorded and the engine gave up
+/// — on the final flush (a permanent flush error, or the zero-progress bound),
+/// on a permanent push error or the zero-progress push bound, or because the
+/// stall watchdog fired after the record was complete — which is
+/// [`TerminationReason::Failed`]: there is nothing left to resume.
 /// `None` means the run completed normally and may be renamed.
 const fn give_up_reason(record_complete: bool, engine_aborted: bool) -> Option<TerminationReason> {
     if !record_complete {
@@ -1677,7 +1679,7 @@ mod tests {
         assert_eq!(
             give_up_reason(true, true),
             Some(TerminationReason::Failed),
-            "a complete record has nothing left to resume: only the flush failed"
+            "a complete record has nothing left to resume: the engine gave up"
         );
         assert_eq!(
             give_up_reason(false, false),
@@ -1732,7 +1734,76 @@ mod tests {
         assert_eq!(
             give_up_reason(record.is_complete(info.size), engine_aborted),
             Some(TerminationReason::Failed),
-            "a complete record whose flush was abandoned is Failed, not Incomplete"
+            "a complete record whose engine gave up is Failed, not Incomplete"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A complete record ended by the push path (a permanent push error or the
+    /// zero-progress push bound), not by the final flush, is still `Failed`:
+    /// `give_up_reason` keys on the record being complete and the engine having
+    /// given up, regardless of which engine phase gave up.
+    #[tokio::test]
+    async fn a_complete_record_after_a_push_give_up_is_failed() {
+        let dir = std::env::temp_dir().join(format!("fd_runner_pushgiveup_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let fd_path = dir.join("out.bin.fd");
+
+        let (event_tx, event_rx) = crossfire::mpmc::unbounded_async();
+        // Model the engine's push give-up: report a permanent PushError and
+        // cancel the session token while the caller's token stays live.
+        let error: Box<dyn fast_down::AnyError> = Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "permanent push failure",
+        ));
+        let _ = event_tx.send(fast_down::Event::PushError(0, 0..1, error));
+        drop(event_tx);
+        let session_token = CancellationToken::new();
+        session_token.cancel();
+        let res: Session =
+            fast_down::DownloadResult::new_for_tests(event_rx, None, session_token, None);
+
+        let (tx, rx) = create_channel();
+        let config = PartialConfig::default().build();
+        let info = one_byte_info();
+        let mut record = Record::new(download_url(), PartialConfig::default());
+        record.size = info.size;
+        record.etag = Some("e".into());
+        record.set_progress(vec![0..info.size]);
+
+        let (record, engine_aborted) = drive_session(
+            record,
+            &fd_path,
+            &info,
+            &config,
+            res,
+            &tx,
+            &CancellationToken::new(),
+        )
+        .await;
+        drop(tx);
+
+        assert!(
+            engine_aborted,
+            "a push-path give-up is engine-side, not the caller's cancel"
+        );
+        assert!(record.is_complete(info.size));
+        assert_eq!(
+            give_up_reason(record.is_complete(info.size), engine_aborted),
+            Some(TerminationReason::Failed),
+            "a complete record whose engine gave up on the push path is Failed"
+        );
+        let mut saw_push_error = false;
+        while let Ok(event) = rx.recv().await {
+            if matches!(event, Event::PushError(..)) {
+                saw_push_error = true;
+            }
+        }
+        assert!(
+            saw_push_error,
+            "the engine's PushError must be forwarded to the public channel"
         );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;

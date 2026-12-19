@@ -221,7 +221,10 @@ pub enum Event {
     ///
     /// Bytes the sink already accepted stay in the `.part`, so a later resume
     /// continues from the recorded progress; bytes that were only buffered and
-    /// never flushed are fetched again.
+    /// never flushed are fetched again. The run terminates as
+    /// [`TerminationReason::Failed`] when every byte was already recorded (there
+    /// is nothing left to resume) and as [`TerminationReason::Incomplete`]
+    /// otherwise.
     Stalled(Duration),
     /// Worker `id` pulled some bytes into memory.
     ///
@@ -243,8 +246,10 @@ pub enum Event {
     ///
     /// Usually a single failed attempt: the engine retries it. A permanent error
     /// (`fast_down::PushError::is_irrecoverable`) is reported once and ends the
-    /// run immediately, skipping the final flush; the run then terminates as
-    /// [`TerminationReason::Incomplete`].
+    /// run immediately, skipping the final flush. Like every engine give-up, the
+    /// run then terminates as [`TerminationReason::Failed`] when every byte was
+    /// already recorded (there is nothing left to resume) and as
+    /// [`TerminationReason::Incomplete`] otherwise.
     PushError(WorkerId, ProgressEntry, TaskError),
     /// A range was written to the sink.
     ///
@@ -317,9 +322,9 @@ pub enum TerminationReason {
     /// The run stopped on its own without completing the file — every worker
     /// gave up, for example because the connection kept failing, or the sink
     /// rejected more than [`crate::Config::max_unproductive_pushes`] pushes in a
-    /// row without persisting a byte. A final flush that was abandoned after
-    /// every byte had already been recorded is [`Failed`](Self::Failed) instead:
-    /// there is nothing left to resume. The `.part` and `.fd` files are left on
+    /// row without persisting a byte. An engine give-up after every byte had
+    /// already been recorded is [`Failed`](Self::Failed) instead: there is
+    /// nothing left to resume. The `.part` and `.fd` files are left on
     /// disk, so the next resolve resumes from the recorded progress; a pair this
     /// run created and never wrote a byte to is an exception and is removed.
     Incomplete,
@@ -327,10 +332,11 @@ pub enum TerminationReason {
     /// file could not be opened, the rename failed, and so on.
     ///
     /// Also the ending when every byte was already recorded but the engine gave
-    /// up on the final flush — a permanent flush error, or more than
-    /// [`crate::Config::max_unproductive_pushes`] flush attempts in a row without
-    /// a progress-listener report. The bytes are on disk, so there is nothing
-    /// left to resume; only the final sync did not happen.
+    /// up — a permanent push or flush error, more than
+    /// [`crate::Config::max_unproductive_pushes`] pushes or flush attempts in a
+    /// row without progress, or the stall watchdog firing after the record was
+    /// complete. The bytes are on disk, so there is nothing left to resume; only
+    /// finalising the file did not happen.
     Failed,
 }
 

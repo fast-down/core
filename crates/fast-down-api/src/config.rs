@@ -230,8 +230,12 @@ pub struct Config {
     /// the prefix a failed write already persisted — not from the last failure: a
     /// burst of retries inside the window keeps the download alive, while a
     /// source that has stopped producing bytes ends the run with
-    /// [`Event::Stalled`](crate::Event::Stalled) and
-    /// [`TerminationReason::Incomplete`](crate::TerminationReason::Incomplete).
+    /// [`Event::Stalled`](crate::Event::Stalled). Like every engine give-up, the
+    /// run terminates as
+    /// [`TerminationReason::Failed`](crate::TerminationReason::Failed) when every
+    /// byte was already recorded (there is nothing left to resume) and as
+    /// [`TerminationReason::Incomplete`](crate::TerminationReason::Incomplete)
+    /// otherwise.
     ///
     /// The same window also bounds retrying a final flush, but it starts at the
     /// first failure after the last beat rather than at the last progress
@@ -264,8 +268,11 @@ pub struct Config {
     /// getting past the furthest byte reached so far counts here — a failed
     /// request, an irrecoverable stream error, or a stream that ends early — and
     /// after this many pile up the run makes one more attempt; when that one also
-    /// makes no progress the run is cancelled and the download is reported as
-    /// incomplete. `1` therefore means a single retry.
+    /// makes no progress the run is cancelled, ending as
+    /// [`TerminationReason::Incomplete`](crate::TerminationReason::Incomplete)
+    /// when the record is incomplete and as
+    /// [`TerminationReason::Failed`](crate::TerminationReason::Failed) when every
+    /// byte was already recorded. `1` therefore means a single retry.
     ///
     /// Only the single-stream path uses this counter for pull restarts. A ranged
     /// (`fast_download`) download has its own sink-side bound,
@@ -287,15 +294,21 @@ pub struct Config {
     /// counts as progress and resets the count, and so does a write the sink
     /// reports through its progress listener. After this many consecutive
     /// failures the run makes one more attempt; when that one also persists
-    /// nothing it is cancelled, the final flush is skipped and the download is
-    /// reported as incomplete. The same counter also bounds a final flush that
-    /// keeps failing without a listener report, so disabling
+    /// nothing it is cancelled, the final flush is skipped and the run ends as
+    /// [`TerminationReason::Incomplete`](crate::TerminationReason::Incomplete)
+    /// when the record is incomplete and as
+    /// [`TerminationReason::Failed`](crate::TerminationReason::Failed) when every
+    /// byte was already recorded (there is nothing left to resume). The same
+    /// counter also bounds a final flush that keeps failing without a listener
+    /// report, with the same `Failed`/`Incomplete` split, so disabling
     /// [`Config::stall_timeout`] does not leave the flush unbounded unless this
     /// is `0` too.
     ///
     /// A sink can also mark an error as permanent through
     /// [`PushError::is_irrecoverable`](fast_down::PushError::is_irrecoverable); such
-    /// an error ends the run immediately without spending this budget.
+    /// an error ends the run immediately without spending this budget, and again
+    /// ends as `Failed` when every byte was already recorded and as `Incomplete`
+    /// otherwise.
     ///
     /// [`Config::max_unproductive_attempts`] is a different counter: it bounds
     /// only the sequential path's **source restarts**, not rejected pushes.
