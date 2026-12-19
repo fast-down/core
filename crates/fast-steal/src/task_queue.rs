@@ -5315,6 +5315,37 @@ mod tests {
         }
     }
 
+    /// An executor whose worker thread claims a prefix of the spawn's range,
+    /// synchronously reports it, and only then panics inside `execute`. This
+    /// models a runtime whose worker starts before `execute` unwinds: the panic
+    /// guard may requeue only the unclaimed tail.
+    struct ClaimsPrefixThenPanics {
+        claimed: Arc<Mutex<Vec<core::ops::Range<u64>>>>,
+        /// Keeps the worker's value -- and thus its alive flag -- parked.
+        worker: Arc<Mutex<Option<ArmedTask>>>,
+    }
+    impl Executor for ClaimsPrefixThenPanics {
+        type Handle = PanicAbortHandle;
+        fn execute(&self, task: ArmedTask, _q: TaskQueue<Self::Handle>) -> Self::Handle {
+            let (claimed_tx, claimed_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let range = task.get();
+                let span = match task.safe_add_start(range.start, 10) {
+                    Claim::Span(span) | Claim::Last(span) => span,
+                    Claim::Exhausted => panic!("the worker's first claim must succeed"),
+                };
+                let _ = claimed_tx.send(span);
+                task
+            });
+            let span = claimed_rx
+                .recv()
+                .expect("the worker must report its claimed prefix");
+            self.claimed.lock().unwrap().push(span);
+            *self.worker.lock().unwrap() = Some(worker.join().unwrap());
+            panic!("executor panicked after its worker claimed a prefix");
+        }
+    }
+
     /// An `Executor::execute` panic must not cost the queue the range it had
     /// already claimed for that spawn: the guard puts the unclaimed remainder back
     /// into `waiting`, the lock stays usable, and a later call dispatches it.
@@ -5426,6 +5457,104 @@ mod tests {
             all_ranges(&q),
             [0..100, 200..250, 250..300],
             "the existing registration and the split waiting range must tile the work"
+        );
+    }
+
+    /// When growth splits a running range and the split's spawn panics, the
+    /// unwind guard requeues the split-off high half while the already-registered
+    /// worker keeps its low half. This covers the split branch of `grow`, which
+    /// the waiting-drain tests above never reach.
+    #[test]
+    fn set_threads_requeues_the_split_half_when_execute_panics() {
+        let ex = PanicsOnce {
+            calls: Arc::new(Mutex::new(0)),
+            panic_on: 2,
+            tasks: Arc::new(Mutex::new(Vec::new())),
+        };
+        let q = TaskQueue::new(core::iter::once(0..100));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            q.set_threads(2, 1, Some(&ex))
+        }))
+        .is_err();
+        assert!(panicked, "the executor's panic must escape the queue call");
+        assert_eq!(*ex.calls.lock().unwrap(), 2);
+
+        {
+            let guard = q.inner.lock();
+            assert_eq!(
+                guard.running.len(),
+                1,
+                "the first worker from `waiting` stays registered"
+            );
+            assert!(guard.running[0].0.is_alive());
+            assert_eq!(
+                guard.running[0].0.get(),
+                0..50,
+                "the registered worker keeps the split's low half"
+            );
+            let waiting: Vec<_> = guard.waiting.iter().map(Task::get).collect();
+            assert_eq!(
+                waiting.len(),
+                1,
+                "the failed spawn's high half must come back to waiting"
+            );
+            assert_eq!(waiting[0], 50..100);
+        }
+        assert_eq!(ex.tasks.lock().unwrap().len(), 1);
+        assert_eq!(
+            ex.tasks.lock().unwrap()[0].get(),
+            0..50,
+            "the worker's own value shares the split cursor"
+        );
+    }
+
+    /// A spawn whose worker thread has already claimed a prefix before `execute`
+    /// panics: the unwind guard must requeue only the unclaimed tail, never the
+    /// prefix the worker may still publish.
+    #[test]
+    fn set_threads_requeues_only_the_unclaimed_tail_when_execute_panics_after_a_claim() {
+        let ex = ClaimsPrefixThenPanics {
+            claimed: Arc::new(Mutex::new(Vec::new())),
+            worker: Arc::new(Mutex::new(None)),
+        };
+        let q = TaskQueue::new(core::iter::once(0..100));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            q.set_threads(1, 1, Some(&ex))
+        }))
+        .is_err();
+        assert!(panicked, "the executor's panic must escape the queue call");
+        {
+            let claimed = ex.claimed.lock().unwrap();
+            assert_eq!(
+                claimed.len(),
+                1,
+                "the worker claimed the spawn's prefix before the panic"
+            );
+            assert_eq!(claimed[0], 0..10);
+        }
+        {
+            let guard = q.inner.lock();
+            assert!(
+                guard.running.is_empty(),
+                "the unwound spawn was never registered"
+            );
+            let waiting: Vec<_> = guard.waiting.iter().map(Task::get).collect();
+            assert_eq!(
+                waiting.len(),
+                1,
+                "only the unclaimed tail may return to waiting"
+            );
+            assert_eq!(waiting[0], 10..100);
+        }
+        assert!(
+            ex.worker
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .handle()
+                .is_alive(),
+            "the worker that claimed the prefix is still alive"
         );
     }
 
