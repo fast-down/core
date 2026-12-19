@@ -4258,6 +4258,7 @@ mod tests {
     /// original range with no loss or overlap.
     #[test]
     fn concurrent_steal_and_peer_claims_partition_the_range() {
+        use std::sync::mpsc;
         use std::thread;
 
         const END: u64 = 4_000;
@@ -4279,7 +4280,14 @@ mod tests {
             guard.running.push_back((registered, handle));
         }
 
+        // The peer holds off claiming until the stealer has completed its first
+        // refill, so the stealer cannot lose the scheduling race to a peer that
+        // drains all 4000 units before `steal` runs once. If the stealer exits
+        // early (for example with `NoWork`), its sender drops and `recv` returns
+        // an error, so the peer is released instead of hanging.
+        let (refilled_tx, refilled_rx) = mpsc::channel();
         let peer = thread::spawn(move || {
+            let _ = refilled_rx.recv();
             let mut spans = Vec::new();
             loop {
                 let range = peer_task.get();
@@ -4311,7 +4319,12 @@ mod tests {
                     }
                 }
                 match stealer_queue.steal(&mut stealer_task, MIN_CHUNK, 2) {
-                    StealOutcome::Refilled => refills += 1,
+                    StealOutcome::Refilled => {
+                        refills += 1;
+                        if refills == 1 {
+                            let _ = refilled_tx.send(());
+                        }
+                    }
                     outcome => break outcome,
                 }
             };
