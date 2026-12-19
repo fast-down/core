@@ -253,6 +253,34 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn debug_reports_the_stack_but_not_the_payload() {
+        // The production stack's `Debug` must stay payload-free all the way
+        // down; `CacheSeqPusher` and `BufWriterPusher` both hide their bytes.
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut pusher = CacheFilePusher::new(
+            temp_file.reopen().unwrap().into(),
+            32,
+            false,
+            1024,
+            512,
+            1024,
+        )
+        .await
+        .unwrap();
+        pusher
+            .push(&(0..13), Bytes::from_static(b"secretpayload"))
+            .unwrap();
+        let text = format!("{pusher:?}");
+        assert!(text.contains("CacheFilePusher"), "missing type: {text}");
+        assert!(
+            !text.contains("secretpayload"),
+            "Debug must not print the buffered payload: {text}"
+        );
+        assert!(
+            !text.contains("115, 101, 99"),
+            "Debug must not print a byte list either: {text}"
+        );
     }
 
     #[tokio::test]

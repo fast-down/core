@@ -28,13 +28,25 @@ use super::util::{insert_chunk, rebuffer_tail, runs_longest_first};
 /// push below it is accepted normally; the bound is therefore the high watermark
 /// plus one accepted chunk (a single chunk larger than the watermark is buffered
 /// whole, so it is its own bound).
-#[derive(Debug)]
 pub struct CacheDirectPusher<P> {
     inner: P,
     cache: BTreeMap<u64, Bytes>,
     cache_size: usize,
     high_watermark: usize,
     low_watermark: usize,
+}
+
+impl<P> std::fmt::Debug for CacheDirectPusher<P> {
+    /// Deliberately does not print the cached bytes: the cache holds downloaded
+    /// payload, and `Bytes`' own `Debug` would dump it into every log line.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CacheDirectPusher")
+            .field("cached", &self.cache_size)
+            .field("entries", &self.cache.len())
+            .field("high_watermark", &self.high_watermark)
+            .field("low_watermark", &self.low_watermark)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<P: Pusher> CacheDirectPusher<P> {
@@ -384,5 +396,21 @@ mod tests {
         let mut p = CacheDirectPusher::new(RecordingSink::new(), 100, 0);
         let range = ProgressEntry { start: 5, end: 3 };
         let _ = p.push(&range, bb("ab"));
+    }
+    #[test]
+    fn debug_reports_the_watermarks_and_size_but_not_the_payload() {
+        let mut p = CacheDirectPusher::new(RecordingSink::new(), 100, 0);
+        p.push(&(0..13), bb("secretpayload")).unwrap();
+        let text = format!("{p:?}");
+        assert!(text.contains("cached"), "missing cache size: {text}");
+        assert!(text.contains("13"), "missing cached length: {text}");
+        assert!(
+            !text.contains("secretpayload"),
+            "Debug must not print the cached payload: {text}"
+        );
+        assert!(
+            !text.contains("115, 101, 99"),
+            "Debug must not print a byte list either: {text}"
+        );
     }
 }
