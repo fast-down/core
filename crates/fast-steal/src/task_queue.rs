@@ -2917,6 +2917,63 @@ mod tests {
         }
     }
 
+    /// `grow` must dedupe *several* registrations that alias one cursor, not just
+    /// one: the first `take` claims the shared remainder, the rest come back empty
+    /// and are skipped instead of each spending a spawn slot. A `break` instead of
+    /// a `continue` on the empty ones would leave the later aliases in `waiting`;
+    /// spawning them anyway would put two workers on one cursor.
+    #[test]
+    fn grow_dedupes_every_alias_of_one_cursor() {
+        let ex = SyncExecutor::new();
+        let q = TaskQueue::new([0..100, 200..205, 300..305].into_iter());
+        // `min_chunk_size = 60` makes every range unsplittable, so both crumb
+        // workers can only join the fat cursor speculatively.
+        q.set_threads(3, 60, Some(&ex)).unwrap();
+        for id in [1, 2] {
+            let mut task = ex.drained_task_of(id);
+            assert_eq!(q.steal(&mut task, 60, 3), StealOutcome::Refilled);
+            ex.rebind(id, task);
+        }
+        let survivor = ex.task_of(0);
+        assert!(
+            ex.task_of(1).same_cursor(&survivor) && ex.task_of(2).same_cursor(&survivor),
+            "both crumb workers share the fat cursor"
+        );
+
+        // Shrink to one: both aliases are parked in `waiting`, still alive and
+        // still sharing the survivor's cursor.
+        q.set_threads(1, 60, Some(&ex)).unwrap();
+        assert_eq!(q.inner.lock().running.len(), 1);
+        assert_eq!(
+            q.inner.lock().waiting.len(),
+            2,
+            "both parked registrations alias one cursor"
+        );
+
+        // Grow back: the first alias's `take` claims the whole shared remainder,
+        // the second comes back empty and must be skipped, not spawned.
+        q.set_threads(3, 60, Some(&ex)).unwrap();
+        assert_eq!(
+            ex.slots.lock().unwrap().len(),
+            4,
+            "one spawn for the two aliases, not one each"
+        );
+        {
+            let guard = q.inner.lock();
+            assert!(guard.waiting.is_empty(), "the empty alias is dropped");
+            assert_eq!(guard.running.len(), 2);
+            assert!(
+                !guard.running[0].0.same_cursor(&guard.running[1].0),
+                "the new worker got a fresh cursor, not a share of the survivor's"
+            );
+        }
+        assert_eq!(
+            survivor.get(),
+            100..100,
+            "the alias's `take` emptied the survivor's cursor"
+        );
+    }
+
     /// Baseline for the next test: with no sharing, one worker owns one task, so
     /// the liveness sweep collects its slot as soon as it exits.
     #[test]
