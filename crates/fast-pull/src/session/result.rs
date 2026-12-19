@@ -488,7 +488,7 @@ mod tests {
                 concurrent: 4,
                 retry_gap: Duration::from_secs(1),
                 push_queue_cap: 1024,
-                download_chunks: download_chunks.iter().cloned(),
+                download_chunks: download_chunks.to_vec(),
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -535,6 +535,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::single_range_in_vec_init)]
     async fn a_clone_keeps_the_session_alive_after_the_original_drops() {
         // The session is cancelled only when the **last** handle goes. Dropping
         // the original while a clone is alive must not abort the download.
@@ -553,7 +554,7 @@ mod tests {
                 concurrent: 1,
                 retry_gap: Duration::from_secs(1),
                 push_queue_cap: 1024,
-                download_chunks: std::iter::once(0..mock_data.len() as u64),
+                download_chunks: vec![0..mock_data.len() as u64],
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -595,6 +596,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::single_range_in_vec_init)]
     async fn dropping_the_last_handle_cancels_the_session() {
         // Dropping the last handle is the implicit `abort()`: the worker stops,
         // the write driver returns and the sink is dropped. A puller that would
@@ -613,7 +615,7 @@ mod tests {
                 concurrent: 1,
                 retry_gap: Duration::from_secs(1),
                 push_queue_cap: 16,
-                download_chunks: std::iter::once(0..mock_data.len() as u64),
+                download_chunks: vec![0..mock_data.len() as u64],
                 pull_timeout: Duration::from_secs(60),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -654,7 +656,7 @@ mod tests {
                 concurrent: 4,
                 retry_gap: Duration::from_millis(1),
                 push_queue_cap: 1024,
-                download_chunks: download_chunks.iter().cloned(),
+                download_chunks: download_chunks.clone(),
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -678,6 +680,7 @@ mod tests {
     // latch, so `is_aborted()` cannot report a false "live" state for a cancelled
     // download.
     #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::single_range_in_vec_init)]
     async fn set_threads_does_not_unabort_an_aborted_session() {
         let mock_data = build_mock_data(1024);
         let puller = MockPuller::new(&mock_data);
@@ -690,7 +693,7 @@ mod tests {
                 concurrent: 4,
                 retry_gap: Duration::from_secs(1),
                 push_queue_cap: 1024,
-                download_chunks: std::iter::once(0..mock_data.len() as u64),
+                download_chunks: vec![0..mock_data.len() as u64],
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -731,7 +734,7 @@ mod tests {
                 concurrent: 1,
                 retry_gap: Duration::from_secs(1),
                 push_queue_cap: 1024,
-                download_chunks: download_chunks.iter().cloned(),
+                download_chunks: download_chunks.clone(),
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -782,7 +785,7 @@ mod tests {
                 concurrent: 1,
                 retry_gap: Duration::from_secs(1),
                 push_queue_cap: 1024,
-                download_chunks: download_chunks.iter().cloned(),
+                download_chunks: download_chunks.clone(),
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -823,7 +826,7 @@ mod tests {
                 concurrent: 1,
                 retry_gap: Duration::from_secs(1),
                 push_queue_cap: 1024,
-                download_chunks: download_chunks.iter().cloned(),
+                download_chunks: download_chunks.clone(),
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -873,7 +876,7 @@ mod tests {
                 concurrent: 4,
                 retry_gap: Duration::from_millis(10),
                 push_queue_cap: 1024,
-                download_chunks: download_chunks.iter().cloned(),
+                download_chunks: download_chunks.clone(),
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -964,7 +967,7 @@ mod tests {
                 concurrent: 4,
                 retry_gap: Duration::from_millis(10),
                 push_queue_cap: 1024,
-                download_chunks: download_chunks.iter().cloned(),
+                download_chunks: download_chunks.clone(),
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,

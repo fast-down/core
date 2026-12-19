@@ -889,7 +889,8 @@ fn start_session(
                     config.downloaded_chunk.iter().cloned(),
                     info.size,
                     config.chunk_window,
-                ),
+                )
+                .collect(),
                 concurrent: config.threads,
                 retry_gap: config.retry_gap,
                 pull_timeout: config.pull_timeout,

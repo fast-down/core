@@ -24,16 +24,24 @@ use tokio_util::sync::CancellationToken;
 /// Like [`single::DownloadOptions`](crate::single::DownloadOptions), this struct
 /// is **not** `#[non_exhaustive]`, so adding a field is a breaking change for
 /// callers that build it literally.
+///
+/// The initial ranges are carried as a `Vec` in
+/// [`download_chunks`](Self::download_chunks); [`download_multi`] moves that
+/// list into the work queue when the session starts.
 #[derive(Debug, Clone)]
-pub struct DownloadOptions<I: Iterator<Item = ProgressEntry>> {
+pub struct DownloadOptions {
     /// Initial byte ranges to download, each an independent unit of work.
+    ///
+    /// The ranges are supplied as a `Vec` and moved into the work queue when
+    /// the session starts, so their order is the order pending work is handed
+    /// out.
     ///
     /// Every range must satisfy `start <= end`; an inverted range (`start >
     /// end`) panics while the session is being built (see [`download_multi`]).
     /// The ranges must also be disjoint: overlapping ones are fetched and written
     /// twice (two workers may hold the same offsets), so a caller that builds
     /// them from inconsistent bookkeeping wastes a whole transfer.
-    pub download_chunks: I,
+    pub download_chunks: Vec<ProgressEntry>,
     /// Target number of concurrent workers.
     ///
     /// Each worker is one `tokio` task, not an OS thread, and the pool grows to
@@ -292,11 +300,11 @@ impl<T> Drop for ReleasePrefetched<T> {
 /// queue is built, before any worker starts. Zero-width ranges are accepted and
 /// simply carry no work.
 #[allow(clippy::too_many_lines)]
-pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
+pub fn download_multi<R: Puller, W: Pusher>(
     puller: R,
     prefetched: Option<R::Prefetched>,
     mut pusher: W,
-    options: DownloadOptions<I>,
+    options: DownloadOptions,
 ) -> DownloadResult<TokioExecutor<R, W::Error>, R::Error, W::Error> {
     let token = CancellationToken::new();
     let (tx, event_chain) = mpmc::unbounded_async();
@@ -327,11 +335,10 @@ pub fn download_multi<R: Puller, W: Pusher, I: Iterator<Item = ProgressEntry>>(
     // A prefetched response is rooted at byte 0, so only a task starting there
     // with at least one byte to fetch can consume it. Scan the whole list rather
     // than its first entry: ranges are routinely listed out of order, so a later
-    // `0..end` may be the one that can use the response. Collecting leaves the
-    // iterator untouched for the queue (inspecting must not consume a range);
-    // the list is one entry per range, so the extra memory is O(ranges), not
-    // O(bytes).
-    let tasks: Vec<ProgressEntry> = options.download_chunks.collect();
+    // `0..end` may be the one that can use the response. Inspecting must not
+    // consume a range; the list is one entry per range, so the extra memory is
+    // O(ranges), not O(bytes).
+    let tasks: Vec<ProgressEntry> = options.download_chunks;
     let prefetched = prefetched.filter(|_| {
         tasks
             .iter()
@@ -612,6 +619,7 @@ where
 #[cfg(test)]
 mod tests {
     #![allow(clippy::cast_possible_truncation)]
+    #![allow(clippy::single_range_in_vec_init)]
     use vec::Vec;
 
     use super::*;
@@ -646,7 +654,7 @@ mod tests {
                 concurrent: 32,
                 retry_gap: Duration::from_secs(1),
                 push_queue_cap: 1024,
-                download_chunks: download_chunks.iter().cloned(),
+                download_chunks: download_chunks.to_vec(),
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -702,7 +710,7 @@ mod tests {
                 concurrent: 0,
                 retry_gap: Duration::from_secs(1),
                 push_queue_cap: 1024,
-                download_chunks: std::iter::once(0..mock_data.len() as u64),
+                download_chunks: vec![0..mock_data.len() as u64],
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -735,7 +743,7 @@ mod tests {
                 concurrent: 32,
                 retry_gap: Duration::from_secs(1),
                 push_queue_cap: 1024,
-                download_chunks: download_chunks.iter().cloned(),
+                download_chunks: download_chunks.to_vec(),
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -785,7 +793,7 @@ mod tests {
                 concurrent: 1,
                 retry_gap: Duration::from_secs(1),
                 push_queue_cap: 16,
-                download_chunks: std::iter::once(0..data.len() as u64),
+                download_chunks: vec![0..data.len() as u64],
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -898,7 +906,7 @@ mod tests {
                 concurrent: 32,
                 retry_gap: Duration::from_secs(1),
                 push_queue_cap: 1024,
-                download_chunks: download_chunks.iter().cloned(),
+                download_chunks: download_chunks.to_vec(),
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -1236,7 +1244,7 @@ mod tests {
                 concurrent: 32,
                 retry_gap: Duration::ZERO,
                 push_queue_cap: 1024,
-                download_chunks: download_chunks.iter().cloned(),
+                download_chunks: download_chunks.to_vec(),
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -1265,7 +1273,7 @@ mod tests {
                 concurrent: 2,
                 retry_gap: Duration::ZERO,
                 push_queue_cap: 16,
-                download_chunks: std::iter::once(0..mock_data.len() as u64),
+                download_chunks: vec![0..mock_data.len() as u64],
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::ZERO,
                 min_chunk_size: 1,
@@ -1307,7 +1315,7 @@ mod tests {
                 concurrent: 2,
                 retry_gap: Duration::ZERO,
                 push_queue_cap: 16,
-                download_chunks: std::iter::once(0..mock_data.len() as u64),
+                download_chunks: vec![0..mock_data.len() as u64],
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::ZERO,
                 min_chunk_size: 1,
@@ -1351,7 +1359,7 @@ mod tests {
                 concurrent: 2,
                 retry_gap: Duration::from_millis(1),
                 push_queue_cap: 16,
-                download_chunks: std::iter::once(0..mock_data.len() as u64),
+                download_chunks: vec![0..mock_data.len() as u64],
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::ZERO,
                 min_chunk_size: 1,
@@ -1417,7 +1425,7 @@ mod tests {
                 concurrent: 2,
                 retry_gap: Duration::ZERO,
                 push_queue_cap: 16,
-                download_chunks: std::iter::once(0..mock_data.len() as u64),
+                download_chunks: vec![0..mock_data.len() as u64],
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::ZERO,
                 min_chunk_size: 1,
@@ -1459,7 +1467,7 @@ mod tests {
                 concurrent: 4,
                 retry_gap: Duration::ZERO,
                 push_queue_cap: 64,
-                download_chunks: download_chunks.iter().cloned(),
+                download_chunks: download_chunks.to_vec(),
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -1505,7 +1513,7 @@ mod tests {
                 concurrent: 32,
                 retry_gap: Duration::ZERO,
                 push_queue_cap: 1024,
-                download_chunks: download_chunks.iter().cloned(),
+                download_chunks: download_chunks.to_vec(),
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -1537,7 +1545,7 @@ mod tests {
                 concurrent: 32,
                 retry_gap: Duration::ZERO,
                 push_queue_cap: 1024,
-                download_chunks: download_chunks.iter().cloned(),
+                download_chunks: download_chunks.to_vec(),
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -1568,7 +1576,7 @@ mod tests {
                 concurrent: 32,
                 retry_gap: Duration::ZERO,
                 push_queue_cap: 1024,
-                download_chunks: download_chunks.iter().cloned(),
+                download_chunks: download_chunks.to_vec(),
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -1597,7 +1605,7 @@ mod tests {
                 concurrent: 1,
                 retry_gap: Duration::from_millis(20),
                 push_queue_cap: 16,
-                download_chunks: download_chunks.iter().cloned(),
+                download_chunks: download_chunks.to_vec(),
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_millis(100),
                 min_chunk_size: 1,
@@ -1655,7 +1663,7 @@ mod tests {
                 concurrent: 32,
                 retry_gap: Duration::ZERO,
                 push_queue_cap: 1024,
-                download_chunks: download_chunks.iter().cloned(),
+                download_chunks: download_chunks.to_vec(),
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -1689,7 +1697,7 @@ mod tests {
                 concurrent: 32,
                 retry_gap: Duration::ZERO,
                 push_queue_cap: 1024,
-                download_chunks: download_chunks.iter().cloned(),
+                download_chunks: download_chunks.to_vec(),
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -1866,7 +1874,7 @@ mod tests {
                 concurrent: 1,
                 retry_gap: Duration::ZERO,
                 push_queue_cap: 1024,
-                download_chunks: download_chunks.iter().cloned(),
+                download_chunks: download_chunks.to_vec(),
                 pull_timeout: Duration::from_millis(50),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -1946,7 +1954,7 @@ mod tests {
                 concurrent: 1,
                 retry_gap: Duration::ZERO,
                 push_queue_cap: 1024,
-                download_chunks: download_chunks.iter().cloned(),
+                download_chunks: download_chunks.to_vec(),
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -1991,7 +1999,7 @@ mod tests {
                 concurrent: 1,
                 retry_gap: Duration::from_millis(1),
                 push_queue_cap: 16,
-                download_chunks: download_chunks.iter().cloned(),
+                download_chunks: download_chunks.to_vec(),
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -2030,7 +2038,7 @@ mod tests {
                 concurrent: 32,
                 retry_gap: Duration::ZERO,
                 push_queue_cap: 1024,
-                download_chunks: download_chunks.iter().cloned(),
+                download_chunks: download_chunks.to_vec(),
                 pull_timeout: Duration::from_millis(50),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -2065,7 +2073,7 @@ mod tests {
                 concurrent: 4,
                 retry_gap: Duration::from_millis(1),
                 push_queue_cap: 1024,
-                download_chunks: download_chunks.iter().cloned(),
+                download_chunks: download_chunks.to_vec(),
                 pull_timeout: Duration::ZERO,
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1024,
@@ -2142,7 +2150,7 @@ mod tests {
                 concurrent: 32,
                 retry_gap: Duration::from_secs(1),
                 push_queue_cap: 1024,
-                download_chunks: std::iter::empty(),
+                download_chunks: Vec::new(),
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -2245,7 +2253,7 @@ mod tests {
                 concurrent: 2,
                 retry_gap: Duration::ZERO,
                 push_queue_cap: 1024,
-                download_chunks: download_chunks.iter().cloned(),
+                download_chunks: download_chunks.to_vec(),
                 pull_timeout: Duration::from_secs(10),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -2351,7 +2359,7 @@ mod tests {
                 concurrent: 2,
                 retry_gap: Duration::ZERO,
                 push_queue_cap: 1024,
-                download_chunks: std::iter::once(0..1024u64),
+                download_chunks: vec![0..1024u64],
                 pull_timeout: Duration::from_millis(50),
                 stall_timeout: Duration::from_millis(100),
                 min_chunk_size: 1,
@@ -2423,7 +2431,7 @@ mod tests {
                 concurrent: 2,
                 retry_gap: Duration::ZERO,
                 push_queue_cap: 16,
-                download_chunks: std::iter::once(0..1024u64),
+                download_chunks: vec![0..1024u64],
                 pull_timeout: Duration::from_secs(60),
                 stall_timeout: Duration::ZERO,
                 min_chunk_size: 1,
@@ -2480,7 +2488,7 @@ mod tests {
                 concurrent: 2,
                 retry_gap: Duration::ZERO,
                 push_queue_cap: 16,
-                download_chunks: std::iter::once(0..1024u64),
+                download_chunks: vec![0..1024u64],
                 // Neither a pull timeout nor the stall watchdog may be what ends
                 // the session; only the panic detection can.
                 pull_timeout: Duration::ZERO,
@@ -2558,7 +2566,7 @@ mod tests {
                 concurrent: 2,
                 retry_gap: Duration::ZERO,
                 push_queue_cap: 64,
-                download_chunks: chunks.iter().cloned(),
+                download_chunks: chunks.to_vec(),
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -2653,7 +2661,7 @@ mod tests {
                 concurrent: 1,
                 retry_gap: Duration::ZERO,
                 push_queue_cap: 16,
-                download_chunks: std::iter::once(0..data.len() as u64),
+                download_chunks: vec![0..data.len() as u64],
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -2754,7 +2762,7 @@ mod tests {
                 concurrent: 4,
                 retry_gap: Duration::ZERO,
                 push_queue_cap: 1024,
-                download_chunks: std::iter::once(0..mock_data.len() as u64),
+                download_chunks: vec![0..mock_data.len() as u64],
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::ZERO,
                 min_chunk_size: 1,
@@ -3025,7 +3033,7 @@ mod tests {
                 concurrent: 1,
                 retry_gap: Duration::from_millis(1),
                 push_queue_cap: 16,
-                download_chunks: [0..100u64, 50..150u64].into_iter(),
+                download_chunks: vec![0..100u64, 50..150u64],
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 min_chunk_size: 1,
@@ -3091,7 +3099,7 @@ mod tests {
                     concurrent: 2,
                     retry_gap: Duration::ZERO,
                     push_queue_cap: 64,
-                    download_chunks: chunks.iter().cloned(),
+                    download_chunks: chunks.to_vec(),
                     pull_timeout: Duration::from_secs(5),
                     stall_timeout: Duration::ZERO,
                     min_chunk_size: 1,
@@ -3162,7 +3170,7 @@ mod tests {
                 concurrent: 1,
                 retry_gap: Duration::ZERO,
                 push_queue_cap: 4,
-                download_chunks: [100..200u64, 0..150u64].into_iter(),
+                download_chunks: vec![100..200u64, 0..150u64],
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::ZERO,
                 min_chunk_size: 1,
@@ -3262,7 +3270,7 @@ mod tests {
                 concurrent: 1,
                 retry_gap: Duration::ZERO,
                 push_queue_cap: 16,
-                download_chunks: std::iter::once(0..8u64),
+                download_chunks: vec![0..8u64],
                 pull_timeout: Duration::from_secs(5),
                 stall_timeout: Duration::from_secs(60),
                 // Keep the one worker on the range; a steal would only add
@@ -3301,7 +3309,7 @@ mod tests {
                         concurrent: 1,
                         retry_gap: Duration::from_secs(1),
                         push_queue_cap: 16,
-                        download_chunks: std::iter::once(0..10u64),
+                        download_chunks: vec![0..10u64],
                         pull_timeout: Duration::from_secs(60),
                         stall_timeout: Duration::from_secs(60),
                         min_chunk_size: 1,

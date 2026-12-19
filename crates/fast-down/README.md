@@ -144,7 +144,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(response),
             pusher,
             DownloadOptions {
-                download_chunks: vec![0..info.size].into_iter(),
+                download_chunks: vec![0..info.size],
                 concurrent: 8,
                 retry_gap: Duration::from_secs(1),
                 pull_timeout: Duration::from_secs(30),

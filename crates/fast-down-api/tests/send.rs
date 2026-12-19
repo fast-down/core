@@ -25,9 +25,10 @@ use std::time::Duration;
 type Puller = fast_down::fast_puller::FastDownPuller;
 type Pusher = fast_down::BoxPusher;
 
-fn options(len: u64) -> DownloadOptions<std::iter::Once<std::ops::Range<u64>>> {
+#[allow(clippy::single_range_in_vec_init)]
+fn options(len: u64) -> DownloadOptions {
     DownloadOptions {
-        download_chunks: std::iter::once(0..len),
+        download_chunks: vec![0..len],
         concurrent: 2,
         retry_gap: Duration::from_secs(1),
         pull_timeout: Duration::from_secs(5),
