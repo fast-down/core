@@ -4833,6 +4833,85 @@ mod tests {
         assert_eq!(caller.get(), 100..110);
     }
 
+    /// The same panic with *two* twins pins the two-phase order rather than the
+    /// single-twin special case: every twin is removed from `running` and parked
+    /// in `cancelled` before the first `abort` runs, so the unwind cannot leave
+    /// the second one registered (or unparked). With one twin, "park all, then
+    /// abort" and "abort as you remove" look identical.
+    #[test]
+    fn a_panicking_abort_in_cancel_task_parks_every_twin_first() {
+        let aborts = Arc::new(Mutex::new(0));
+        let q: TaskQueue<PanicAbortHandle> = TaskQueue::new(core::iter::empty());
+        let mut caller = ArmedTask::new(0..10);
+        let mut twin_a = ArmedTask::new(0..0);
+        twin_a.share_state(caller.as_task());
+        let mut twin_b = ArmedTask::new(0..0);
+        twin_b.share_state(caller.as_task());
+        {
+            let mut guard = q.inner.lock();
+            for task in [&caller, &twin_a, &twin_b] {
+                guard.running.push_back((
+                    task.handle(),
+                    PanicAbortHandle {
+                        aborts: aborts.clone(),
+                    },
+                ));
+            }
+        }
+        assert!(q.add(Task::new(100..110)), "a live worker exists");
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            q.cancel_task(&caller);
+        }))
+        .is_err();
+        assert!(panicked, "the handle's panic must escape `cancel_task`");
+        assert_eq!(
+            *aborts.lock().unwrap(),
+            1,
+            "the first abort panicked, so exactly one was reached"
+        );
+
+        {
+            let guard = q.inner.lock();
+            assert_eq!(
+                guard.running.len(),
+                1,
+                "both twins are deregistered before the first `abort` runs"
+            );
+            assert!(
+                guard.running[0].0.same_identity(caller.as_task()),
+                "the caller's own registration must survive the unwind"
+            );
+            assert_eq!(
+                guard.cancelled.len(),
+                2,
+                "both twins are parked, not just the one the abort reached"
+            );
+            assert!(
+                guard.cancelled.iter().all(Task::is_alive),
+                "a cooperative abort has not killed either twin yet"
+            );
+            assert!(
+                guard
+                    .cancelled
+                    .iter()
+                    .all(|parked| parked.same_cursor(caller.as_task())),
+                "both parked clones share the caller's cursor"
+            );
+            assert_eq!(
+                guard.waiting.len(),
+                1,
+                "the only queued task is the one `add` put there"
+            );
+        }
+        assert_eq!(
+            q.steal(&mut caller, 1, 1),
+            StealOutcome::Refilled,
+            "the queue must still be usable after the unwind"
+        );
+        assert_eq!(caller.get(), 100..110);
+    }
+
     /// An executor whose handles panic on `abort`, for the shrink path.
     struct PanicAbortExecutor {
         slots: Arc<Mutex<Vec<Option<ArmedTask>>>>,
