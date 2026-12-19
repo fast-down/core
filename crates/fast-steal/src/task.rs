@@ -669,6 +669,29 @@ mod tests {
         }
     }
 
+    /// `safe_add_start` reads the packed state without a defensive inverted
+    /// branch: its `start > range.start` and no-progress checks answer `Exhausted`
+    /// without touching the state for every input.
+    #[test]
+    fn safe_add_start_refuses_an_inverted_packed_range() {
+        let inverted = Task::new_inverted(10, 5);
+        let armed = ArmedTask::armed_on(inverted.inner.state.clone());
+        let expected = core::ops::Range { start: 10, end: 5 };
+        assert_eq!(armed.get(), expected, "the helper really is inverted");
+        for (start, bias) in [(0, 1), (10, 1), (11, 1), (0, u64::MAX)] {
+            assert_eq!(
+                armed.safe_add_start(start, bias),
+                Claim::Exhausted,
+                "safe_add_start({start}, {bias}) must refuse an inverted range"
+            );
+            assert_eq!(
+                armed.get(),
+                expected,
+                "a refused claim must not modify the inverted state"
+            );
+        }
+    }
+
     /// Only the owned value keeps the worker alive: a handle reports the same
     /// alive flag but cannot extend the worker's lifetime, because it does not
     /// own it.
