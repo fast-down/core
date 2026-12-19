@@ -245,8 +245,9 @@ pub trait Pusher: Send + 'static {
     /// **progress-listener report** (a write the engine cannot see) is still
     /// bounded by
     /// [`max_unproductive_pushes`](crate::multi::DownloadOptions::max_unproductive_pushes):
-    /// after that many consecutive failures the session is cancelled (with the
-    /// same "no flush, aborted" ending as the push bound). Only with both bounds
+    /// after that many consecutive failures, the next failure (attempt N+1)
+    /// cancels the session (with the same "no flush, aborted" ending as the push
+    /// bound). Only with both bounds
     /// disabled (`stall_timeout == 0` and `max_unproductive_pushes == 0`) does a
     /// failing flush retry until the caller aborts. A sink that persists bytes
     /// during a flush should therefore report them through the listener it was
