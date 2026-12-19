@@ -163,11 +163,14 @@ impl Default for FlushGuard {
 /// How often the stall watchdog checks an idle clock for a window of `timeout`.
 ///
 /// A quarter of the window, clamped to `1 ms..=1 s` and never longer than the
-/// window itself, so the session ends close to `timeout` without spinning: a
-/// window at or below 1 ms ticks once per window and can fire up to one window
-/// late, while a 2–4 ms window ticks every 1 ms (and a window over 4 s ticks
-/// once per second). The old 10 ms floor made a 1 ms window fire at ~10 ms and
-/// a 30 ms one at 30–40 ms.
+/// window itself, so the session ends close to `timeout` without spinning: for
+/// a `timeout` of at least `1 ms`, a window at or below 1 ms ticks once per
+/// window and can fire up to one window late, while a 2–4 ms window ticks every
+/// 1 ms (and a window over 4 s ticks once per second). The progress clock is
+/// quantized to whole milliseconds (`ProgressClock`), so a sub-millisecond
+/// timeout can fire up to about 1 ms late no matter how often the watchdog
+/// ticks. The old 10 ms floor made a 1 ms window fire at ~10 ms and a 30 ms one
+/// at 30–40 ms.
 fn watch_tick(timeout: Duration) -> Duration {
     (timeout / 4)
         .clamp(Duration::from_millis(1), Duration::from_secs(1))
