@@ -937,8 +937,9 @@ impl<H: Handle> TaskQueue<H> {
     ///   for a later call to fill. A worker that dies while growth runs also stays
     ///   counted in `running` until the next sweep, so the call can stop at
     ///   `threads` registrations with fewer live ones. It returns `None` only when
-    ///   growth is needed *right now* -- including the top-up after a shrink --
-    ///   and no `executor` was supplied.
+    ///   the pool is short of `threads` right now -- including the top-up after a
+    ///   shrink -- and no `executor` was supplied, even if no work is available
+    ///   to spawn.
     /// - **Growth spawns until it runs out of work.** Each step claims a range
     ///   (from `waiting`, or a half split off a running task, fattest first) and
     ///   calls [`Executor::execute`] on it, registering the returned handle
@@ -991,17 +992,19 @@ impl<H: Handle> TaskQueue<H> {
     ///   the `waiting` drain and for each split), so an executor must not re-enter
     ///   the queue synchronously from it.
     ///
-    /// Returns `None` when growth is needed and no `executor` was supplied;
-    /// `Some(())` otherwise, including when the request was already satisfied or no
-    /// work was available to spawn for. "Needed" is evaluated after the entry
-    /// sweep and again after a shrink's second sweep: a kept worker that died
-    /// during the shrink can leave the pool short, and that top-up needs an
-    /// executor like any other growth. A `None` return may already have dropped
-    /// dead registrations and moved their unclaimed ranges back to `waiting`; call
-    /// again with an executor to grow. **A shrink performed by the same call is
-    /// not rolled back**: the surplus workers have already been aborted and their
-    /// registrations parked in `waiting`, so the pool is smaller even though the
-    /// call reports that it could not finish the request.
+    /// Returns `None` whenever the pool is short of `threads` after the entry
+    /// sweep (or after a shrink's second sweep) and no `executor` was supplied,
+    /// regardless of whether any work exists to spawn; `Some(())` otherwise.
+    /// With an executor, growth may still spawn nothing when no work is
+    /// available. "Short" is evaluated after the entry sweep and again after a
+    /// shrink's second sweep: a kept worker that died during the shrink can leave
+    /// the pool short, and that top-up needs an executor like any other growth. A
+    /// `None` return may already have dropped dead registrations and moved their
+    /// unclaimed ranges back to `waiting`; call again with an executor to grow.
+    /// **A shrink performed by the same call is not rolled back**: the surplus
+    /// workers have already been aborted and their registrations parked in
+    /// `waiting`, so the pool is smaller even though the call reports that it
+    /// could not finish the request.
     #[must_use]
     pub fn set_threads<E: Executor<Handle = H>>(
         &self,
@@ -1955,6 +1958,40 @@ mod tests {
         // len == threads -> no-op branch, returns `Some(())` even without executor.
         assert!(q.set_threads::<HoldExecutor>(2, 1, None).is_some());
         assert_eq!(q.inner.lock().running.len(), 2);
+
+        // A short pool with no work to spawn for still reports `None` without an
+        // executor: the executor check runs before growth can discover there is
+        // nothing to spawn.
+        let empty: TaskQueue<HoldHandle> = TaskQueue::new(core::iter::empty());
+        assert!(
+            empty.set_threads::<HoldExecutor>(4, 1, None).is_none(),
+            "a short pool without an executor returns `None` even when empty"
+        );
+        assert_eq!(empty.inner.lock().running.len(), 0);
+        let empty_ex = HoldExecutor {
+            spawned: Arc::new(Mutex::new(0)),
+            tasks: Arc::new(Mutex::new(Vec::new())),
+        };
+        assert!(empty.set_threads(4, 1, Some(&empty_ex)).is_some());
+        assert_eq!(empty.inner.lock().running.len(), 0);
+        assert_eq!(
+            *empty_ex.spawned.lock().unwrap(),
+            0,
+            "with an executor an empty queue returns `Some(())` having spawned nothing"
+        );
+
+        // The same holds when a single unsplittable worker cannot grow the pool.
+        let tiny = TaskQueue::new(core::iter::once(0..1));
+        let tiny_ex = HoldExecutor {
+            spawned: Arc::new(Mutex::new(0)),
+            tasks: Arc::new(Mutex::new(Vec::new())),
+        };
+        tiny.set_threads(1, 1, Some(&tiny_ex)).unwrap();
+        assert!(
+            tiny.set_threads::<HoldExecutor>(4, 1, None).is_none(),
+            "an unsplittable pool short of `threads` still needs an executor"
+        );
+        assert_eq!(tiny.inner.lock().running.len(), 1);
     }
 
     /// Repeated increase/decrease must never lose or duplicate a task.

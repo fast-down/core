@@ -238,12 +238,13 @@ size, and an optional executor:
   gone stale), and stops as soon as both run dry; it returns `Some(())` even
   when fewer workers were registered than requested, and a worker that dies while
   growth runs stays counted until the next sweep, so `Some(())` does not promise
-  `threads` live workers either. A call that needs to grow **without** an
+  `threads` live workers either. A call that is short of `threads` **without** an
   executor returns `None` — including the top-up after a shrink, when a kept
-  worker died during the call; the sweep still runs, so the next call with an
-  executor resumes the growth. A shrink the same call performed is not rolled
-  back: the surplus workers are already aborted and their registrations parked in
-  `waiting`, so the pool is smaller even though the call reports `None`. Every
+  worker died during the call, and even when no work exists to spawn. The sweep
+  still runs, so the next call with an executor resumes the growth. A shrink the
+  same call performed is not rolled back: the surplus workers are already aborted
+  and their registrations parked in `waiting`, so the pool is smaller even though
+  the call reports `None`. Every
   spawn is registered,
   including one a dead runtime drops (it is swept later), so `Executor::execute`
   runs at most until the pool reaches `threads`. `0` is clamped to
