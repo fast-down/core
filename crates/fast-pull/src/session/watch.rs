@@ -117,12 +117,12 @@ impl FlushGuard {
     /// Record that the session ended without a stall decision.
     ///
     /// Called by a caller's `abort()` and by the write driver when it gives up
-    /// on a sink (a permanent push error, or the zero-progress bound). This
-    /// claims the end of the session before the token is cancelled, so a flush
-    /// or watchdog that is about to report `Stalled` loses the claim and stays
-    /// silent: the engine's own give-up is not the stall window's verdict. A
-    /// stall the engine already decided is left alone: the abort did not cause
-    /// that end.
+    /// on a sink: a permanent push or flush error, or the zero-progress bound
+    /// on either. This claims the end of the session before the token is
+    /// cancelled, so a flush or watchdog that is about to report `Stalled`
+    /// loses the claim and stays silent: the engine's own give-up is not the
+    /// stall window's verdict. A stall the engine already decided is left
+    /// alone: the abort did not cause that end.
     pub fn abort(&self) {
         let _ = self
             .state

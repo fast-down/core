@@ -283,9 +283,10 @@ pub enum Event {
     /// Usually retried: bounded by [`crate::Config::max_unproductive_pushes`]
     /// and [`crate::Config::stall_timeout`]. A permanent error
     /// (`fast_down::PushError::is_irrecoverable`) is reported once and ends the
-    /// run. If every byte was already recorded, that ending is
-    /// [`TerminationReason::Failed`] — the bytes are on disk and only the final
-    /// sync did not happen; an incomplete record ends as
+    /// run immediately, without reporting [`Event::Stalled`] even if the stall
+    /// window has already elapsed. If every byte was already recorded, the
+    /// ending is [`TerminationReason::Failed`] — the bytes are on disk and only
+    /// the final sync did not happen; an incomplete record ends as
     /// [`TerminationReason::Incomplete`] instead, and the unflushed tail is
     /// re-fetched on resume.
     FlushError(TaskError),

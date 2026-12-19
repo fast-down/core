@@ -145,11 +145,11 @@ where
     /// counts as progress and resets the count, exactly like it beats the
     /// progress clock. The same counter bounds a final flush that keeps failing
     /// without a listener report; that path cancels without reporting
-    /// [`Event::Stalled`], like the push bound. The push give-up claims the
-    /// session's end through the [`FlushGuard`] before cancelling, and the flush
-    /// already owns that claim (it entered through `begin_flush`), so a watchdog
-    /// that races either cannot report the engine's own decision as a stall.
-    /// Both engines fill it from their
+    /// [`Event::Stalled`], like the push bound. Both the push and flush
+    /// give-up paths claim the session's end through the [`FlushGuard`]
+    /// (`ABORTED`) before cancelling, so a watchdog or flush that races either
+    /// cannot report the engine's own decision as a stall. Both engines fill it
+    /// from their
     /// own `max_unproductive_pushes`:
     /// [`multi`](crate::multi::DownloadOptions::max_unproductive_pushes) and
     /// [`single`](crate::single::DownloadOptions::max_unproductive_pushes).
@@ -341,7 +341,10 @@ where
     /// [`Event::Stalled`] before cancelling — the same signal the watchdog
     /// sends, so a consumer can tell an engine timeout from a caller's
     /// `abort()`. When the zero-progress bound ends the flush instead, the
-    /// session is cancelled without `Stalled`, like the push bound.
+    /// session is cancelled without `Stalled`, like the push bound; both
+    /// give-up paths (permanent error and zero-progress bound) claim the
+    /// [`FlushGuard`] as `ABORTED` before cancelling, exactly like the push
+    /// give-up.
     ///
     /// Events describe attempts rather than state changes: every attempt
     /// reports `Flushing` before it starts and `FlushError` if it fails.
@@ -393,7 +396,10 @@ where
             if irrecoverable {
                 // The sink says the same flush can never succeed. Retrying
                 // would only repeat the error, so cancel and leave the session
-                // incomplete rather than claim a successful flush.
+                // incomplete rather than claim a successful flush. Claim the
+                // end through the guard first so a watchdog or flush-stall
+                // race cannot report this give-up as `Stalled`.
+                self.guard.abort();
                 self.token.cancel();
                 return;
             }
@@ -402,6 +408,7 @@ where
                 // side. This is what ends a flush that never moves when
                 // `stall_timeout` is disabled; with the default of three the
                 // fourth consecutive failure ends the session.
+                self.guard.abort();
                 self.token.cancel();
                 return;
             }
@@ -743,6 +750,11 @@ mod tests {
             "`1` tolerates one zero-progress flush and gives up on the second"
         );
         assert!(token.is_cancelled());
+        assert_eq!(
+            guard.state(),
+            FlushGuard::ABORTED,
+            "a zero-progress flush give-up claims the session's end before cancelling"
+        );
     }
 
     #[test]
@@ -1148,6 +1160,11 @@ mod tests {
             "three failures are tolerated and the fourth ends the session"
         );
         assert!(token.is_cancelled());
+        assert_eq!(
+            guard.state(),
+            FlushGuard::ABORTED,
+            "a flush give-up claims the session's end before cancelling"
+        );
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "the bound must end the flush promptly, took {:?}",
@@ -2292,6 +2309,11 @@ mod tests {
             "the flush must not retry"
         );
         assert!(token.is_cancelled(), "the permanent flush error cancels");
+        assert_eq!(
+            guard.state(),
+            FlushGuard::ABORTED,
+            "a permanent flush error claims the session's end before cancelling"
+        );
 
         let mut events = Vec::new();
         while let Ok(event) = rx.try_recv() {

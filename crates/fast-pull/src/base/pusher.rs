@@ -253,6 +253,9 @@ pub trait Pusher: Send + 'static {
     /// given; a flush that writes without reporting is indistinguishable from
     /// one that wrote nothing.
     ///
+    /// A permanent flush error ends the run on the attempt that reported it,
+    /// without reporting `Stalled` even if the stall window has already elapsed.
+    ///
     /// The classification is best-effort: platform errors that cannot be mapped
     /// reliably (for example `EBADF` or `EIO` on a removed device) are left as
     /// transient, and the zero-progress bound is what guarantees termination.
