@@ -50,7 +50,9 @@ impl FlushGuard {
     pub const FLUSHING: u8 = 1;
     /// The engine judged the session stalled and cancels it.
     pub const STALLED: u8 = 2;
-    /// A caller called [`abort`](crate::DownloadResult::abort).
+    /// The session ended without a stall decision: a caller called
+    /// [`abort`](crate::DownloadResult::abort), or the write driver gave up on
+    /// the sink (a permanent push or flush error, or a zero-progress bound).
     pub const ABORTED: u8 = 3;
 
     /// Start with no decision taken.
@@ -64,10 +66,12 @@ impl FlushGuard {
     /// Claim the final flush for the write driver.
     ///
     /// Returns `false` when the decision already went the other way: the
-    /// watchdog stalled the session, or the caller aborted, so the buffered
-    /// bytes are being discarded and there is nothing left to finalise. A
-    /// successful claim makes every later [`stall`](Self::stall) fail, so the
-    /// watchdog cannot cancel a flush that is already running.
+    /// watchdog stalled the session, or the session was ended without a stall
+    /// decision (a caller's `abort()`, or the write driver giving up on the
+    /// sink through a permanent push/flush error or a zero-progress bound), so
+    /// the buffered bytes are being discarded and there is nothing left to
+    /// finalise. A successful claim makes every later [`stall`](Self::stall)
+    /// fail, so the watchdog cannot cancel a flush that is already running.
     pub fn begin_flush(&self) -> bool {
         self.state
             .compare_exchange(
@@ -83,8 +87,9 @@ impl FlushGuard {
     ///
     /// Returns `false` when the write driver already entered the final flush
     /// (the pull side is done and only the sink's own flush is left, which the
-    /// guard must not cut short), when a caller aborted, or when this watchdog
-    /// already fired.
+    /// guard must not cut short), when a caller aborted, when the write driver
+    /// gave up on the sink (a permanent push or flush error, or a zero-progress
+    /// bound), or when this watchdog already fired.
     pub fn stall(&self) -> bool {
         self.state
             .compare_exchange(
