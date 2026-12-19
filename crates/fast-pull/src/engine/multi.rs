@@ -201,13 +201,41 @@ pub struct DownloadOptions {
 /// worker has exited) the channel closes first and a blocking `Drop` cannot hold
 /// up a caller's drain. When other senders are still alive the release happens at
 /// the same point, but the channel stays open until they exit.
-struct ReleasePrefetched<T>(Arc<Mutex<Option<T>>>);
+///
+/// A user `Drop` that panics is caught: the session token is cancelled before
+/// anything escapes, and while the thread is already unwinding the panic is
+/// swallowed so it cannot abort the process.
+struct ReleasePrefetched<T> {
+    slot: Arc<Mutex<Option<T>>>,
+    token: CancellationToken,
+}
+
+impl<T> ReleasePrefetched<T> {
+    const fn new(slot: Arc<Mutex<Option<T>>>, token: CancellationToken) -> Self {
+        Self { slot, token }
+    }
+}
 
 impl<T> Drop for ReleasePrefetched<T> {
     fn drop(&mut self) {
-        // The temporary guard is released at the end of this statement; `_value`
-        // then drops when this function returns, outside the lock.
-        let _value = self.0.lock().take();
+        // The temporary guard is released at the end of this statement; `value`
+        // then drops below, outside the lock.
+        let value = self.slot.lock().take();
+        let Some(value) = value else {
+            return;
+        };
+        // A user `Drop` is not forbidden from panicking. Catch it so the token is
+        // cancelled before anything escapes: on a normal driver return the panic
+        // is re-raised (the blocking task reports `JoinError`), while during an
+        // existing unwind it must not escape (a second panic aborts the process).
+        if let Err(payload) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(value)))
+        {
+            self.token.cancel();
+            if !std::thread::panicking() {
+                std::panic::resume_unwind(payload);
+            }
+        }
     }
 }
 
@@ -366,7 +394,7 @@ pub fn download_multi<R: Puller, W: Pusher>(
             // Release an unused prefetched response even if this driver panics:
             // the normal return does it by dropping this guard at the end. An
             // already-consumed value left the slot, so the take is a no-op then.
-            let _prefetch = ReleasePrefetched(prefetched);
+            let _prefetch = ReleasePrefetched::new(prefetched, token.clone());
             // Move the captured sender into a body local declared *after* the
             // guard above. Locals drop in reverse declaration order, so on both
             // the normal path and during an unwind this sender — the last strong
@@ -2736,7 +2764,8 @@ mod tests {
             dropped: dropped.clone(),
             unlocked_on_drop: unlocked_on_drop.clone(),
         });
-        let guard = ReleasePrefetched(slot.clone());
+        let token = CancellationToken::new();
+        let guard = ReleasePrefetched::new(slot.clone(), token.clone());
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _guard = guard;
             panic!("write driver panic");
@@ -2752,6 +2781,10 @@ mod tests {
             "the value must be dropped after the slot's lock is released"
         );
         assert!(slot.lock().is_none(), "the slot must be empty afterwards");
+        assert!(
+            !token.is_cancelled(),
+            "a Drop that returns normally must not cancel the session"
+        );
     }
 
     // A panic in the final flush must abort the session before the event channel
@@ -3661,5 +3694,187 @@ mod tests {
             elapsed < Duration::from_secs(5),
             "drop(rt) waited after the panic: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn a_panicking_prefetched_drop_on_the_normal_path_cancels_and_propagates() {
+        struct PanickingDrop(Arc<AtomicUsize>);
+        impl Drop for PanickingDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                panic!("prefetched drop panic");
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let slot: Arc<Mutex<Option<PanickingDrop>>> =
+            Arc::new(Mutex::new(Some(PanickingDrop(drops.clone()))));
+        let token = CancellationToken::new();
+        let guard = ReleasePrefetched::new(slot.clone(), token.clone());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(guard)));
+        assert!(
+            result.is_err(),
+            "the panic must be re-raised when the driver was not already unwinding"
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(
+            token.is_cancelled(),
+            "the session must be cancelled before the panic escapes"
+        );
+        assert!(slot.lock().is_none(), "the slot must be empty afterwards");
+    }
+
+    #[test]
+    fn a_panicking_prefetched_drop_during_unwind_is_swallowed() {
+        // A second panic while unwinding aborts the process; the guard must catch
+        // it, cancel the token and let the original unwind continue.
+        struct PanickingDrop(Arc<AtomicUsize>);
+        impl Drop for PanickingDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                panic!("prefetched drop panic");
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let slot: Arc<Mutex<Option<PanickingDrop>>> =
+            Arc::new(Mutex::new(Some(PanickingDrop(drops.clone()))));
+        let token = CancellationToken::new();
+        let guard = ReleasePrefetched::new(slot.clone(), token.clone());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = guard;
+            panic!("write driver panic");
+        }));
+        assert!(result.is_err(), "the original panic must still unwind");
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(
+            token.is_cancelled(),
+            "the drop panic must still cancel the session"
+        );
+        assert!(slot.lock().is_none(), "the slot must be empty afterwards");
+    }
+
+    struct PanickingPrefetch {
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for PanickingPrefetch {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+            panic!("prefetched drop panic");
+        }
+    }
+
+    #[derive(Clone)]
+    struct PanickingPrefetchPuller {
+        inner: MockPuller,
+    }
+
+    impl crate::Puller for PanickingPrefetchPuller {
+        type Error = std::convert::Infallible;
+        type Prefetched = PanickingPrefetch;
+        fn pull(
+            &mut self,
+            range: Option<&ProgressEntry>,
+            prefetched: Option<Self::Prefetched>,
+        ) -> impl std::future::Future<
+            Output = PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
+        > + Send {
+            // These tests abort before any worker is polled, so the value is
+            // released by the write driver's guard rather than here.
+            drop(prefetched);
+            self.inner.pull(range, None)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panicking_prefetched_drop_on_abort_does_not_abort_the_process() {
+        // Current-thread runtime: the abort lands before any worker polls, so the
+        // prefetched value is still in the slot when the write driver exits. Its
+        // panicking Drop must not abort the process; the session stays aborted
+        // and the value is released exactly once.
+        let data = build_mock_data(256);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let result = download_multi(
+            PanickingPrefetchPuller {
+                inner: MockPuller::new(&data),
+            },
+            Some(PanickingPrefetch {
+                drops: drops.clone(),
+            }),
+            MemPusher::with_capacity(data.len()),
+            DownloadOptions {
+                concurrent: 1,
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 16,
+                download_chunks: vec![0..data.len() as u64],
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout: Duration::from_secs(60),
+                min_chunk_size: 1,
+                max_speculative: 1,
+                max_unproductive_pushes: 3,
+            },
+        );
+        result.abort();
+        let aborted_at_close = timeout(Duration::from_secs(5), async {
+            while result.event_chain().recv().await.is_ok() {}
+            result.is_aborted()
+        })
+        .await
+        .expect("the aborted session must still end");
+        assert!(aborted_at_close);
+        timeout(Duration::from_secs(2), async {
+            while drops.load(Ordering::SeqCst) == 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the driver must release the prefetched value on abort");
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_panicking_prefetched_drop_during_a_push_panic_does_not_abort() {
+        // The sink panics while an unconsumed prefetch is still in the slot: the
+        // driver unwinds, and the prefetched value's Drop panics during that
+        // unwind. The panic must be swallowed (not abort the process), and the
+        // session must end aborted with the value released once.
+        let data = build_mock_data(256);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let result = download_multi(
+            PanickingPrefetchPuller {
+                inner: MockPuller::new(&data),
+            },
+            Some(PanickingPrefetch {
+                drops: drops.clone(),
+            }),
+            PushPanickingSink,
+            DownloadOptions {
+                concurrent: 1,
+                retry_gap: Duration::ZERO,
+                push_queue_cap: 4,
+                download_chunks: vec![100..200u64, 0..150u64],
+                pull_timeout: Duration::from_secs(5),
+                stall_timeout: Duration::ZERO,
+                min_chunk_size: 1,
+                max_speculative: 1,
+                max_unproductive_pushes: 3,
+            },
+        );
+        let aborted_at_close = timeout(Duration::from_secs(5), async {
+            while result.event_chain().recv().await.is_ok() {}
+            result.is_aborted()
+        })
+        .await
+        .expect("a push panic with a panicking prefetched drop must not hang or abort");
+        assert!(aborted_at_close);
+        timeout(Duration::from_secs(2), async {
+            while drops.load(Ordering::SeqCst) == 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the driver must release the prefetched value while unwinding");
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 }
