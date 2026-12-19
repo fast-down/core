@@ -2630,7 +2630,9 @@ mod tests {
 
     /// An unconsumed prefetch must be released when the session ends, not when
     /// the caller drops the handle: the executor remains alive inside every
-    /// `DownloadResult` clone for as long as one exists.
+    /// `DownloadResult` clone for as long as one exists. The release is the
+    /// write driver's final act — its event sender drops first — so the test
+    /// waits for it after the channel closes.
     #[tokio::test]
     async fn an_unconsumed_prefetch_is_released_at_session_end() {
         // A current-thread runtime on purpose: nothing polls a worker between
@@ -2669,10 +2671,18 @@ mod tests {
             !received.load(Ordering::SeqCst),
             "the aborted session must not have pulled"
         );
-        assert!(
-            dropped.load(Ordering::SeqCst),
-            "the write driver must release an unconsumed prefetch at session end"
-        );
+        // The release is the write driver's *final* act, not part of closing the
+        // channel: `driver_tx` is declared after `_prefetch`, so it drops first
+        // and the drain can observe the close before the release runs — more so
+        // under coverage instrumentation, which changes the timing. Wait for it
+        // rather than asserting on the instant the channel closes.
+        timeout(Duration::from_secs(5), async {
+            while !dropped.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the write driver must release an unconsumed prefetch at session end");
         // Deliberately still alive: the release must not wait for this handle.
         drop(result);
     }
