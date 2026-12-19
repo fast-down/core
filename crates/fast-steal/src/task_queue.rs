@@ -4021,16 +4021,29 @@ mod tests {
         // Ranges are non-overlapping and cover exactly 1000..1400.
         let mut sorted = stolen;
         sorted.sort_by_key(|r| r.start);
+        assert_eq!(
+            sorted,
+            [1000..1100, 1100..1200, 1200..1300, 1300..1400],
+            "the stolen ranges must partition 1000..1400"
+        );
         for w in sorted.windows(2) {
-            assert!(
-                w[0].end <= w[1].start,
-                "overlap detected: {:?} and {:?}",
-                w[0],
-                w[1]
+            assert_eq!(
+                w[0].end, w[1].start,
+                "hole or overlap detected: {:?} and {:?}",
+                w[0], w[1]
             );
+            assert!(w[0].end > w[0].start, "empty range handed out: {:?}", w[0]);
+            assert_eq!(w[0].end - w[0].start, 100);
         }
-        assert_eq!(sorted[0].start, 1000);
-        assert_eq!(sorted[3].end, 1400);
+        assert!(sorted[3].end > sorted[3].start);
+        assert_eq!(sorted[3].end - sorted[3].start, 100);
+        assert_eq!(sorted.iter().map(|r| r.end - r.start).sum::<u64>(), 400);
+        let mut returned: Vec<_> = results.iter().map(|(_, _, r)| r.clone()).collect();
+        returned.sort_by_key(|r| r.start);
+        assert_eq!(
+            returned, sorted,
+            "each worker's returned range must be one of the four distinct waiting ranges"
+        );
     }
 
     /// Multiple workers concurrently splitting the same fat peer: the CAS in
