@@ -3494,6 +3494,74 @@ mod tests {
         );
     }
 
+    /// The normal (non-panicking) path must abort *every* twin, not just the
+    /// first: three workers share one cursor, and `cancel_task` on one of them
+    /// aborts the other two in their original `running` order while parking both
+    /// in `cancelled`. A second call is a no-op.
+    #[test]
+    fn cancel_task_aborts_every_twin_on_the_normal_path() {
+        let ex = SyncExecutor::new();
+        let q = TaskQueue::new([0..1, 100..200, 2..3].into_iter());
+        q.set_threads(3, 1, Some(&ex)).unwrap();
+
+        // Worker 0 drains its crumb and joins worker 1's fat cursor: `60`
+        // refuses to halve 100..200, so the share branch runs.
+        let mut t0 = ex.drained_task_of(0);
+        assert_eq!(q.steal(&mut t0, 60, 3), StealOutcome::Refilled);
+        let _ = ex.rebind(0, t0);
+        assert!(
+            ex.task_of(0).same_cursor(&ex.task_of(1)),
+            "worker 0 aliases worker 1's cursor"
+        );
+
+        // Worker 2 drains its own crumb and joins the same shared cursor.
+        let mut t2 = ex.drained_task_of(2);
+        assert_eq!(q.steal(&mut t2, 60, 3), StealOutcome::Refilled);
+        let _ = ex.rebind(2, t2);
+        assert!(
+            ex.task_of(2).same_cursor(&ex.task_of(1)),
+            "worker 2 aliases worker 1's cursor too"
+        );
+
+        let v0 = ex.take_value_of(0);
+        q.cancel_task(&v0);
+        assert_eq!(
+            ex.aborted(),
+            [1, 2],
+            "both twins are aborted once, in `running` order"
+        );
+        {
+            let guard = q.inner.lock();
+            assert_eq!(guard.running.len(), 1, "only the caller stays registered");
+            assert!(
+                guard.running[0].0.same_identity(v0.as_task()),
+                "the surviving registration is the caller's own"
+            );
+            assert_eq!(guard.cancelled.len(), 2, "both twins are parked");
+            assert!(
+                guard.cancelled.iter().all(Task::is_alive),
+                "cooperative aborts have not killed the twins yet"
+            );
+            assert!(
+                guard
+                    .cancelled
+                    .iter()
+                    .all(|parked| parked.same_cursor(v0.as_task())),
+                "both parked clones share the caller's cursor"
+            );
+        }
+
+        // A second call finds no remaining twin and produces no new abort.
+        q.cancel_task(&v0);
+        assert_eq!(ex.aborted(), [1, 2], "a second cancel is a no-op");
+
+        // Both aborted twins are deregistered: their next steal says so.
+        let mut twin1 = ex.take_value_of(1);
+        let mut twin2 = ex.take_value_of(2);
+        assert_eq!(q.steal(&mut twin1, 1, 1), StealOutcome::Unregistered);
+        assert_eq!(q.steal(&mut twin2, 1, 1), StealOutcome::Unregistered);
+    }
+
     /// `cancel_task` aborts and deregisters the twin but does **not** reclaim the
     /// remaining range into `waiting`: the caller's still-live task already owns
     /// that cursor, so reclaiming would double-execute. Called before the shared
