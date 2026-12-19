@@ -32,10 +32,9 @@ impl TaskError {
 
     /// Wrap a worker error that is already boxed as `fast_down`'s `AnyError`.
     ///
-    /// `Box<dyn AnyError>` implements [`Error`] itself, so handing one to
-    /// [`new`](Self::new) would put a second box in front of the cause:
-    /// `downcast_ref` would find the box rather than the concrete error inside.
-    /// Taking the box as-is keeps that error (an `io::Error`, say) reachable.
+    /// [`new`](Self::new) also keeps the concrete cause reachable, because
+    /// [`downcast_ref`](Self::downcast_ref) unwraps nested `AnyError` boxes;
+    /// taking the box as-is just saves one allocation and one level of traversal.
     #[must_use]
     pub fn from_boxed(error: Box<dyn fast_down::AnyError>) -> Self {
         Self(error)
@@ -127,5 +126,40 @@ mod tests {
             .push(&(0..2), bytes::Bytes::from_static(b"hi"))
             .unwrap();
         outer.flush().unwrap();
+    }
+
+    /// The real `BoxPusher::new(BoxPusher)` path, not a hand-built
+    /// `Box<dyn AnyError>`: `PusherAdapter` wraps the inner pusher's already
+    /// boxed error in a second box, which is the shape the recursive downcast
+    /// exists for.
+    #[test]
+    fn box_pusher_new_nested_error_keeps_its_concrete_type() {
+        let mut outer =
+            fast_down::BoxPusher::new(fast_down::BoxPusher::new(fast_down::MemPusher::new()));
+        // A length mismatch is the sink's permanent `InvalidInput`.
+        let (err, _) = outer
+            .push(&(0..5), bytes::Bytes::from_static(b"abc"))
+            .expect_err("the mismatched push must be rejected");
+        let task = TaskError::from_boxed(err);
+        assert!(
+            task.downcast_ref::<std::io::Error>().is_some(),
+            "the concrete cause must survive `new`'s second box"
+        );
+    }
+
+    /// `from_boxed`'s error path: the single box is forwarded unchanged, so a
+    /// push failure still reaches its concrete cause.
+    #[test]
+    fn box_pusher_from_boxed_error_keeps_its_concrete_type() {
+        let inner = fast_down::BoxPusher::new(fast_down::MemPusher::new());
+        let mut outer = fast_down::BoxPusher::from_boxed(Box::new(inner));
+        let (err, _) = outer
+            .push(&(0..5), bytes::Bytes::from_static(b"abc"))
+            .expect_err("the mismatched push must be rejected");
+        let task = TaskError::from_boxed(err);
+        assert!(
+            task.downcast_ref::<std::io::Error>().is_some(),
+            "`from_boxed` must not hide the concrete cause"
+        );
     }
 }
