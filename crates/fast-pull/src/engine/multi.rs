@@ -297,8 +297,8 @@ impl<T> Drop for ReleasePrefetched<T> {
 ///
 /// A reversed range (`start > end`) in
 /// [`download_chunks`](DownloadOptions::download_chunks) panics while the work
-/// queue is built, before any worker starts. Zero-width ranges are accepted and
-/// simply carry no work.
+/// queue is built, before the sink is touched or any task starts. Zero-width
+/// ranges are accepted and simply carry no work.
 #[allow(clippy::too_many_lines)]
 pub fn download_multi<R: Puller, W: Pusher>(
     puller: R,
@@ -306,6 +306,26 @@ pub fn download_multi<R: Puller, W: Pusher>(
     mut pusher: W,
     options: DownloadOptions,
 ) -> DownloadResult<TokioExecutor<R, W::Error>, R::Error, W::Error> {
+    // Move the ranges out and build the work queue before touching the sink or
+    // spawning any task: `TaskQueue::new` asserts every range is not inverted
+    // (`start > end`). A panic here must not leave a spawned write driver that
+    // would call the user's sink (and, with both bounds disabled, could retry
+    // its flush forever while the runtime waits for it on drop).
+    let tasks = options.download_chunks;
+    // A prefetched response is rooted at byte 0, so only a task starting there
+    // with at least one byte to fetch can consume it. Scan the whole list rather
+    // than its first entry: ranges are routinely listed out of order, so a later
+    // `0..end` may be the one that can use the response. Inspecting must not
+    // consume a range; the list is one entry per range, so the extra memory is
+    // O(ranges), not O(bytes).
+    let prefetched = prefetched.filter(|_| {
+        tasks
+            .iter()
+            .any(|range| range.start == 0 && range.start < range.end)
+    });
+    let prefetched = Arc::new(Mutex::new(prefetched));
+    let task_queue = TaskQueue::new(tasks.into_iter());
+
     let token = CancellationToken::new();
     let (tx, event_chain) = mpmc::unbounded_async();
     let clock = Arc::new(ProgressClock::new());
@@ -331,20 +351,6 @@ pub fn download_multi<R: Puller, W: Pusher>(
     let push_queue_cap = engine::push_queue_slots(options.push_queue_cap);
     let (tx_push, rx_push) =
         mpsc::bounded_async_blocking::<(WorkerId, ProgressEntry, Bytes)>(push_queue_cap);
-
-    // A prefetched response is rooted at byte 0, so only a task starting there
-    // with at least one byte to fetch can consume it. Scan the whole list rather
-    // than its first entry: ranges are routinely listed out of order, so a later
-    // `0..end` may be the one that can use the response. Inspecting must not
-    // consume a range; the list is one entry per range, so the extra memory is
-    // O(ranges), not O(bytes).
-    let tasks: Vec<ProgressEntry> = options.download_chunks;
-    let prefetched = prefetched.filter(|_| {
-        tasks
-            .iter()
-            .any(|range| range.start == 0 && range.start < range.end)
-    });
-    let prefetched = Arc::new(Mutex::new(prefetched));
 
     let push_thread = Arc::new(OnceLock::new());
     let push_handle = tokio::task::spawn_blocking({
@@ -454,7 +460,6 @@ pub fn download_multi<R: Puller, W: Pusher>(
         max_speculative: options.max_speculative,
         rt,
     };
-    let task_queue = TaskQueue::new(tasks.into_iter());
     let _ = task_queue.set_threads(options.concurrent, options.min_chunk_size, Some(&executor));
     spawn_stall_watch(
         &tx,
@@ -3543,6 +3548,118 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(5),
             "dropping the runtime waited too long: {elapsed:?}"
+        );
+    }
+
+    /// A sink that counts every method the engine may call on it.
+    struct TrackingSink {
+        set_listeners: Arc<AtomicUsize>,
+        pushes: Arc<AtomicUsize>,
+        flushes: Arc<AtomicUsize>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Pusher for TrackingSink {
+        type Error = std::io::Error;
+
+        fn set_listener(&mut self, _: crate::ProgressListener) {
+            self.set_listeners.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn push(&mut self, _: &ProgressEntry, _: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            self.pushes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            self.flushes.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::Error::other("flush must never be called"))
+        }
+    }
+
+    impl Drop for TrackingSink {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_reversed_range_panics_before_the_sink_or_runtime_is_touched() {
+        let set_listeners = Arc::new(AtomicUsize::new(0));
+        let pushes = Arc::new(AtomicUsize::new(0));
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let set_listeners_ref = set_listeners.clone();
+        let pushes_ref = pushes.clone();
+        let flushes_ref = flushes.clone();
+        let drops_ref = drops.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("a test runtime");
+            let data = build_mock_data(16);
+            let sink = TrackingSink {
+                set_listeners: set_listeners_ref,
+                pushes: pushes_ref,
+                flushes: flushes_ref,
+                drops: drops_ref,
+            };
+            let rt_ref = &rt;
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _ = rt_ref.block_on(async move {
+                    download_multi(
+                        MockPuller::new(&data),
+                        None,
+                        sink,
+                        DownloadOptions {
+                            concurrent: 1,
+                            retry_gap: Duration::ZERO,
+                            push_queue_cap: 16,
+                            download_chunks: vec![ProgressEntry { start: 5, end: 3 }],
+                            pull_timeout: Duration::from_secs(1),
+                            // The 0/0 combination: a leaked write driver would
+                            // retry the failing flush forever and `drop(rt)`
+                            // would hang.
+                            stall_timeout: Duration::ZERO,
+                            min_chunk_size: 1,
+                            max_speculative: 1,
+                            max_unproductive_pushes: 0,
+                        },
+                    )
+                });
+            }))
+            .is_err();
+            let started = Instant::now();
+            drop(rt);
+            let elapsed = started.elapsed();
+            let _ = done_tx.send((
+                panicked,
+                elapsed,
+                set_listeners.load(Ordering::SeqCst),
+                pushes.load(Ordering::SeqCst),
+                flushes.load(Ordering::SeqCst),
+                drops.load(Ordering::SeqCst),
+            ));
+        });
+        let (panicked, elapsed, set_listeners, pushes, flushes, drops) = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("drop(rt) must not hang after the panic");
+        assert!(panicked, "a reversed range must panic");
+        assert_eq!(
+            set_listeners, 0,
+            "the work queue must be built before `set_listener` is called"
+        );
+        assert_eq!(pushes, 0, "the sink must never see a push");
+        assert_eq!(
+            flushes, 0,
+            "no write driver may flush the sink after the panic"
+        );
+        assert_eq!(drops, 1, "the sink is dropped exactly once on unwind");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "drop(rt) waited after the panic: {elapsed:?}"
         );
     }
 }
