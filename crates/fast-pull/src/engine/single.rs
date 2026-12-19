@@ -13,7 +13,7 @@
 use crate::engine;
 use crate::engine::write::{self, PUSH_POLL, Received};
 use crate::session::clock::ProgressClock;
-use crate::session::panic::PanicGuard;
+use crate::session::panic::{CompletionGuard, PanicGuard};
 use crate::session::watch::{FlushGuard, spawn_stall_watch};
 use crate::{DownloadResult, Event, ProgressEntry, Puller, Pusher, multi::TokioExecutor};
 use bytes::Bytes;
@@ -279,6 +279,13 @@ pub fn download_single<R: Puller, W: Pusher>(
     let pull_clock = clock.clone();
     let watch_tx = tx.clone();
     let pull_token = token.clone();
+    let panic_token = pull_token.clone();
+    // Armed before the spawn and moved into the task, so a pull future dropped
+    // **before its first poll** (a runtime shut down right after
+    // `download_single` returns) still owns the guard: dropping the future drops
+    // its captures. Constructed inside the body instead, it would never exist on
+    // that path and the truncated download would look complete.
+    let completion_guard = CompletionGuard::new(pull_token.clone());
     let pull_handle = tokio::spawn(async move {
         // An attempt that fails irrecoverably restarts from byte 0, so a puller
         // that always delivers the same prefix and then fails would repeat
@@ -288,7 +295,6 @@ pub fn download_single<R: Puller, W: Pusher>(
         // pile up; `max_unproductive_attempts` of `0` keeps the old
         // retry-forever behaviour and leaves the stall watchdog as the only
         // bound.
-        let panic_token = pull_token.clone();
         let mut mode = engine::Mode::Sequential(engine::Sequential {
             puller,
             prefetched,
@@ -300,15 +306,21 @@ pub fn download_single<R: Puller, W: Pusher>(
             attempts: engine::Attempts::new(options.max_unproductive_attempts),
             downloaded: 0,
         });
-        // Declared after `mode` on purpose: locals drop in reverse, so the guard
-        // cancels before the mode drops its queue senders during an unwind. The
-        // push driver would otherwise see the disconnect while the token is
-        // still live, flush, and report a panicked download as a clean one. A
-        // plain `let _ = ...` would bind nothing and drop at once; this binding
-        // lives to the end of the task. On a normal exit it does nothing,
-        // because `Drop` only cancels while panicking.
+        // Re-bind the captured guard as a local declared after `mode`: locals
+        // drop in reverse order, so it still cancels before the mode drops its
+        // queue senders, while the capture covers the never-polled future.
+        let mut completion_guard = completion_guard;
+        // `PanicGuard` covers an unwind. `CompletionGuard` covers the other way
+        // a worker can vanish: a future dropped *without* unwinding, which is
+        // what a runtime shutdown does to every spawned task. There
+        // `std::thread::panicking()` is false, so the panic guard alone lets the
+        // senders go away as if the pull had finished. A plain `let _ = ...`
+        // would bind nothing and drop at once; these bindings live to the end of
+        // the task. On a normal exit `complete` makes the completion guard's
+        // drop a no-op, and the panic guard only cancels while panicking.
         let _panic_guard = PanicGuard(panic_token);
         mode.drive().await;
+        completion_guard.complete();
     });
 
     tokio::spawn({
@@ -2684,5 +2696,62 @@ mod tests {
             "the session must already be aborted when the event channel closes"
         );
         assert!(result.is_aborted());
+    }
+
+    #[test]
+    fn a_dropped_pull_future_cancels_the_session() {
+        // A runtime shutdown drops spawned tasks without unwinding. The pull
+        // task's completion guard must cancel the session *before* its queue
+        // sender goes away, or the push driver sees a clean disconnect, flushes,
+        // and reports a truncated download as complete. The stall puller keeps
+        // the pull task inside its attempt until the shutdown drops it.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("a test runtime");
+            let result = rt.block_on(async {
+                let result = download_single(
+                    StallPuller,
+                    None,
+                    MemPusher::with_capacity(0),
+                    DownloadOptions {
+                        retry_gap: Duration::from_secs(1),
+                        push_queue_cap: 16,
+                        // Long enough that only the shutdown can end the session
+                        // within the test's timeout.
+                        stall_timeout: Duration::from_secs(60),
+                        max_unproductive_attempts: 3,
+                        max_unproductive_pushes: 3,
+                    },
+                );
+                // Wait until the pull task is inside its never-ending attempt,
+                // so the shutdown drops a live future rather than an unpolled
+                // one.
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while let Ok(event) = result.event_chain().recv().await {
+                        if matches!(event, Event::Pulling(_)) {
+                            return;
+                        }
+                    }
+                })
+                .await
+                .expect("the pull task must announce its first attempt");
+                result
+            });
+            drop(rt);
+            // `drop(rt)` waits for the blocking push driver, which observes the
+            // cancel and returns.
+            let aborted = result.is_aborted();
+            let _ = done_tx.send(aborted);
+        });
+        let aborted = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("dropping the runtime must not hang the session");
+        assert!(
+            aborted,
+            "a pull task dropped without finishing must cancel the session"
+        );
     }
 }
