@@ -123,11 +123,21 @@ struct TaskQueueInner<H: Handle> {
     /// tries that cursor's split. A test uses it to claim from the cursor in
     /// between, so the split sees a stale snapshot and the fallback has to find
     /// another cursor. Production never installs one.
+    ///
+    /// Single-threaded only: the hook is one `FnMut`, taken out of the field
+    /// while it runs, so a concurrent `steal`/`grow` would see `None` and
+    /// silently skip it. It must not re-enter the queue (the lock is held) and
+    /// may run more than once per `steal` call, because the `NoWork` retry loop
+    /// runs the split search again. A panicking hook loses the boxed value for
+    /// good.
     #[cfg(test)]
     before_split: Option<Box<dyn FnMut() + Send>>,
     /// Test-only hook run at the top of [`steal`](TaskQueue::steal), right after
     /// the entry sweep. A test uses it to kill a peer in the window between that
     /// sweep and the victim search. Production never installs one.
+    ///
+    /// The same single-threaded, non-reentrant, panic-loses-the-hook caveats as
+    /// the `before_split` field apply.
     #[cfg(test)]
     after_sweep: Option<Box<dyn FnMut() + Send>>,
 }
@@ -1131,14 +1141,32 @@ impl<H: Handle> TaskQueue<H> {
     }
     /// Installs the test-only hook `grow` and `steal` run between picking the
     /// fattest cursor and trying its split.
+    ///
+    /// Only one hook can be installed, and tests install it on a queue no other
+    /// thread is driving: the hook is a single `FnMut` taken out of the field
+    /// while it runs, so a concurrent operation would silently skip it. See the
+    /// field documentation for the rest of the semantics.
     #[cfg(test)]
     fn set_before_split_hook(&self, hook: Box<dyn FnMut() + Send>) {
-        self.inner.lock().before_split = Some(hook);
+        let mut guard = self.inner.lock();
+        debug_assert!(
+            guard.before_split.is_none(),
+            "a test hook is already installed"
+        );
+        guard.before_split = Some(hook);
     }
     /// Installs the test-only hook `steal` runs right after its entry sweep.
+    ///
+    /// Same single-installation, single-threaded restriction as
+    /// [`set_before_split_hook`](TaskQueue::set_before_split_hook).
     #[cfg(test)]
     fn set_after_sweep_hook(&self, hook: Box<dyn FnMut() + Send>) {
-        self.inner.lock().after_sweep = Some(hook);
+        let mut guard = self.inner.lock();
+        debug_assert!(
+            guard.after_sweep.is_none(),
+            "a test hook is already installed"
+        );
+        guard.after_sweep = Some(hook);
     }
 }
 
