@@ -4041,20 +4041,18 @@ mod tests {
         assert!(guard.waiting[0].same_cursor(&peer));
     }
 
-    /// The liveness sweep at the top of `set_threads` removes every dead entry
-    /// first, so the shrink path always operates on live survivors and needs no
-    /// separate defensive check.
+    /// The entry sweep removes workers that died before the call, so the request
+    /// is satisfied without entering the shrink branch and needs no executor.
     #[test]
-    fn set_threads_shrink_guard_never_fires_after_sweep() {
+    fn set_threads_sweeps_workers_dead_before_the_call() {
         let ex = SyncExecutor::new();
         let q = TaskQueue::new((0..5).map(|i| i * 10..(i + 1) * 10));
         q.set_threads(5, 1, Some(&ex)).unwrap();
         assert_eq!(q.inner.lock().running.len(), 5);
 
-        // Kill the first 3 workers. A naive reading of the guard suggests
-        // shrink-to-2 might early-return (first 2 are dead). But the sweep
-        // removes them first, leaving [alive3, alive4], so the request is
-        // already satisfied and the shrink branch does not run at all.
+        // Kill the first 3 workers. The entry sweep removes them first, leaving
+        // [alive3, alive4], so the request is already satisfied and the shrink
+        // branch does not run at all.
         ex.kill(0);
         ex.kill(1);
         ex.kill(2);
