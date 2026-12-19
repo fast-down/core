@@ -340,6 +340,31 @@ mod tests {
         assert_eq!(pushes[0].0, 0..100);
         assert_eq!(pushes[1].0, 200..260);
         drop(pushes);
+
+        // runC was merged back into one 40-byte chunk at its own key, and runD
+        // stayed a single 20-byte chunk; the accounting must match the cache.
+        assert_eq!(p.cache.keys().copied().collect::<Vec<_>>(), vec![300, 400]);
+        assert_eq!(p.cache[&300].len(), 40);
+        assert_eq!(&p.cache[&300][..], &[b'C'; 40][..]);
+        assert_eq!(p.cache[&400].len(), 20);
+        assert_eq!(&p.cache[&400][..], &[b'D'; 20][..]);
+        assert_eq!(p.cache_size, 60);
+        assert_eq!(
+            p.cache.values().map(Bytes::len).sum::<usize>(),
+            p.cache_size,
+            "cache_size must equal the cached bytes"
+        );
+
+        // Flushing drains the re-inserted runC and runD exactly once.
+        p.flush().unwrap();
+        let pushes = sink.pushes.lock().unwrap();
+        assert_eq!(pushes.len(), 4);
+        assert_eq!(pushes[2].0, 300..340);
+        assert_eq!(&pushes[2].1[..], &[b'C'; 40][..]);
+        assert_eq!(pushes[3].0, 400..420);
+        assert_eq!(&pushes[3].1[..], &[b'D'; 20][..]);
+        drop(pushes);
+        assert_eq!(p.cache_size, 0);
     }
 
     #[test]
