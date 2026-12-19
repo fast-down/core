@@ -163,8 +163,10 @@ where
 {
     /// Write every chunk `recv` yields, then flush the sink.
     ///
-    /// Returns early on cancellation, leaving the sink unflushed so a cancelled
-    /// download cannot be finalised. A session is done when the event channel
+    /// Returns `true` only when the final flush succeeded. Every early return —
+    /// cancellation, a permanent sink error, or a zero-progress bound — returns
+    /// `false`; the caller uses this to mark the session complete before it
+    /// drops the last event sender. A session is done when the event channel
     /// disconnects, which the caller observes by draining it.
     ///
     /// A sink that rejects more than
@@ -173,7 +175,7 @@ where
     /// cancelled and the sink is left unflushed, so a dead sink ends as an
     /// incomplete download instead of an endless retry (which, with a zero
     /// `retry_gap`, would flood the event channel).
-    pub fn run<W, F>(&self, mut pusher: W, mut recv: F)
+    pub fn run<W, F>(&self, pusher: W, mut recv: F) -> bool
     where
         W: Pusher<Error = WE>,
         F: FnMut() -> Received,
@@ -184,7 +186,7 @@ where
         let mut unproductive = ZeroProgress::new(self.max_unproductive_pushes);
         loop {
             if self.token.is_cancelled() {
-                return;
+                return false;
             }
             let (id, mut spin, mut data) = match recv() {
                 Received::Item(item) => item,
@@ -193,7 +195,7 @@ where
             };
             loop {
                 if self.token.is_cancelled() {
-                    return;
+                    return false;
                 }
                 let _ = self.tx.send(Event::Pushing(id, spin.clone()));
                 let len_before_push = data.len();
@@ -235,7 +237,7 @@ where
                             // session the sink's permanent error ended.
                             self.guard.abort();
                             self.token.cancel();
-                            return;
+                            return false;
                         }
                         // A remainder longer than the chunk, or one that is not
                         // its suffix, cannot describe what the sink wrote.
@@ -276,7 +278,7 @@ where
                             // bound's ending as `Event::Stalled`.
                             self.guard.abort();
                             self.token.cancel();
-                            return;
+                            return false;
                         }
                         if data.is_empty() {
                             break;
@@ -297,7 +299,8 @@ where
 
     /// Flush the sink, retrying until it succeeds, the session is cancelled, the
     /// zero-progress bound is exceeded, or `stall_timeout` has passed since the
-    /// last progress.
+    /// last progress. Returns `true` only when [`flush`](Pusher::flush) returned
+    /// `Ok`.
     ///
     /// A flush error is not necessarily permanent: `StorageFull` and `EIO` may
     /// clear, and the platform errors that cannot be classified reliably
@@ -348,7 +351,7 @@ where
     ///
     /// Events describe attempts rather than state changes: every attempt
     /// reports `Flushing` before it starts and `FlushError` if it fails.
-    fn flush<W>(&self, pusher: &mut W)
+    fn flush<W>(&self, pusher: &mut W) -> bool
     where
         W: Pusher<Error = WE>,
     {
@@ -358,7 +361,7 @@ where
         // session (or the caller aborted), so the sink must not be flushed and
         // the buffered bytes are discarded.
         if !self.guard.begin_flush() {
-            return;
+            return false;
         }
         self.watch_stop.cancel();
         let retry_gap = self.retry_gap.max(FLUSH_RETRY_FLOOR);
@@ -380,7 +383,7 @@ where
             }
             let _ = self.tx.send(Event::Flushing);
             let Err(err) = pusher.flush() else {
-                return;
+                return true;
             };
             let irrecoverable = err.is_irrecoverable();
             let beat = self.clock.stamp();
@@ -401,7 +404,7 @@ where
                 // race cannot report this give-up as `Stalled`.
                 self.guard.abort();
                 self.token.cancel();
-                return;
+                return false;
             }
             if !moved && unproductive.note() {
                 // The same "tolerate N, end on the next one" rule as the push
@@ -410,7 +413,7 @@ where
                 // fourth consecutive failure ends the session.
                 self.guard.abort();
                 self.token.cancel();
-                return;
+                return false;
             }
             let since = *first_failure.get_or_insert_with(Instant::now);
             let mut wait = retry_gap;
@@ -428,10 +431,10 @@ where
                     // shape tests use) and any engine-side cancel.
                     if self.token.is_cancelled() {
                         self.guard.abort();
-                        return;
+                        return false;
                     }
                     if !self.guard.stall_after_flush() {
-                        return;
+                        return false;
                     }
                     // Same report the watchdog makes, and for the same reason:
                     // the session was cancelled by its own stall window, not by
@@ -440,7 +443,7 @@ where
                     // `FlushError`s followed by `is_aborted()`.
                     let _ = self.tx.send(Event::Stalled(self.stall_timeout));
                     self.token.cancel();
-                    return;
+                    return false;
                 }
                 wait = wait
                     .min(self.stall_timeout.saturating_sub(elapsed))

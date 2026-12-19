@@ -20,6 +20,7 @@ use bytes::Bytes;
 use core::time::Duration;
 use crossfire::{RecvTimeoutError, mpmc, spsc};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_util::sync::CancellationToken;
 
 /// Options for a single-threaded download.
@@ -224,6 +225,7 @@ pub fn download_single<R: Puller, W: Pusher>(
 ) -> DownloadResult<TokioExecutor<R, W::Error>, R::Error, W::Error> {
     const ID: usize = 0;
     let token = CancellationToken::new();
+    let session_completed = Arc::new(AtomicBool::new(false));
     let (tx, event_chain) = mpmc::unbounded_async();
     let clock = Arc::new(ProgressClock::new());
     let watch_stop = CancellationToken::new();
@@ -256,6 +258,7 @@ pub fn download_single<R: Puller, W: Pusher>(
         let tx = tx.clone();
         let clock = clock.clone();
         let flush_guard = flush_guard.clone();
+        let session_completed = session_completed.clone();
         move || {
             let _ = push_thread.set(std::thread::current());
             // The write driver's own panic guard. A panic here must abort the
@@ -269,7 +272,7 @@ pub fn download_single<R: Puller, W: Pusher>(
             // captures, so the cancel lands first. On a normal return the guard
             // is a no-op, because `Drop` only cancels while panicking.
             let _panic_guard = PanicGuard(token.clone());
-            write::Ctx {
+            let completed = write::Ctx {
                 tx: &tx,
                 clock: &clock,
                 token: &token,
@@ -284,6 +287,14 @@ pub fn download_single<R: Puller, W: Pusher>(
                 Err(RecvTimeoutError::Timeout) => Received::Timeout,
                 Err(RecvTimeoutError::Disconnected) => Received::Closed,
             });
+            // Mark the session complete after the final flush succeeded and
+            // before the captured `tx` drops and closes the channel. The caller
+            // can drain and return, then drop the runtime while the supervisor
+            // has not observed the completed handles yet; its completion guard
+            // checks this flag so a finished download stays complete.
+            if completed {
+                session_completed.store(true, Ordering::Release);
+            }
         }
     });
 
@@ -328,7 +339,7 @@ pub fn download_single<R: Puller, W: Pusher>(
 
     tokio::spawn({
         let token = token.clone();
-        let supervisor_guard = CompletionGuard::new(token.clone());
+        let supervisor_guard = CompletionGuard::supervising(token.clone(), session_completed);
         ArmedFuture::new(supervisor_guard, async move {
             let mut pull_handle = pull_handle;
             let mut push_handle = push_handle;
@@ -3187,5 +3198,54 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(&**receive.lock(), mock_data);
+    }
+
+    #[test]
+    fn a_completed_single_session_stays_complete_after_dropping_the_runtime() {
+        // Public completion contract: draining the event channel until it
+        // disconnects is the completed download. On a current-thread runtime
+        // the supervisor has not necessarily been polled with its finished join
+        // handles by then, so dropping the runtime must not cancel the finished
+        // session through the supervisor's completion guard.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a test runtime");
+            let data = build_mock_data(1024);
+            let pusher = MemPusher::with_capacity(data.len());
+            let receive = pusher.receive.clone();
+            let result = rt.block_on(async move {
+                let result = download_single(
+                    MockPuller::new(&data),
+                    None,
+                    pusher,
+                    DownloadOptions {
+                        retry_gap: Duration::ZERO,
+                        push_queue_cap: 16,
+                        stall_timeout: Duration::ZERO,
+                        max_unproductive_attempts: 3,
+                        max_unproductive_pushes: 3,
+                    },
+                );
+                while result.event_chain().recv().await.is_ok() {}
+                result
+            });
+            let aborted_before_drop = result.is_aborted();
+            let written = receive.lock().to_vec();
+            drop(rt);
+            let aborted_after_drop = result.is_aborted();
+            let _ = done_tx.send((aborted_before_drop, aborted_after_drop, written));
+        });
+        let (before, after, written) = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the completed single session must finish");
+        assert!(!before, "the completed download must not be aborted");
+        assert!(
+            !after,
+            "dropping the runtime must not mark the completed download aborted"
+        );
+        assert_eq!(written.len(), 1024);
     }
 }

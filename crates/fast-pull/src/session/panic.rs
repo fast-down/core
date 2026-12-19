@@ -2,6 +2,8 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use tokio_util::sync::CancellationToken;
 
@@ -64,6 +66,12 @@ impl Drop for PanicGuard {
 pub struct CompletionGuard {
     token: CancellationToken,
     completed: bool,
+    /// Shared with the write driver by the session's supervisor only: set once
+    /// the final flush has succeeded, before the driver drops its last event
+    /// sender. A supervisor dropped after that point must not cancel a completed
+    /// session; every other guard leaves this unset and cancels on any
+    /// incomplete drop.
+    session_completed: Option<Arc<AtomicBool>>,
 }
 
 impl CompletionGuard {
@@ -73,6 +81,18 @@ impl CompletionGuard {
         Self {
             token,
             completed: false,
+            session_completed: None,
+        }
+    }
+
+    /// Guard the session's supervisor, which must leave a session alone once
+    /// the write driver has marked `session_completed`.
+    #[must_use]
+    pub const fn supervising(token: CancellationToken, session_completed: Arc<AtomicBool>) -> Self {
+        Self {
+            token,
+            completed: false,
+            session_completed: Some(session_completed),
         }
     }
 
@@ -84,9 +104,17 @@ impl CompletionGuard {
 
 impl Drop for CompletionGuard {
     fn drop(&mut self) {
-        if !self.completed {
-            self.token.cancel();
+        if self.completed {
+            return;
         }
+        if self
+            .session_completed
+            .as_ref()
+            .is_some_and(|completed| completed.load(Ordering::Acquire))
+        {
+            return;
+        }
+        self.token.cancel();
     }
 }
 
@@ -129,5 +157,30 @@ impl<F: Future> Future for ArmedFuture<F> {
             }
             Poll::Pending => Poll::Pending,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn a_supervising_guard_leaves_a_completed_session_alone() {
+        let token = CancellationToken::new();
+        let completed = Arc::new(AtomicBool::new(true));
+        drop(CompletionGuard::supervising(token.clone(), completed));
+        assert!(
+            !token.is_cancelled(),
+            "a completed session must stay complete when its supervisor is dropped"
+        );
+
+        let token = CancellationToken::new();
+        let completed = Arc::new(AtomicBool::new(false));
+        drop(CompletionGuard::supervising(token.clone(), completed));
+        assert!(
+            token.is_cancelled(),
+            "an incomplete session must still be cancelled"
+        );
     }
 }

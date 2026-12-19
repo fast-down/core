@@ -8,7 +8,7 @@ use crate::session::watch::{FlushGuard, spawn_stall_watch};
 use crate::{DownloadResult, Event, ProgressEntry, Puller, Pusher, WorkerId};
 use bytes::Bytes;
 use core::{
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 use crossfire::{MAsyncTx, MTx, RecvTimeoutError, WeakTx, mpmc, mpsc};
@@ -361,6 +361,7 @@ pub fn download_multi<R: Puller, W: Pusher>(
     let task_queue = TaskQueue::new(tasks.into_iter());
 
     let token = CancellationToken::new();
+    let session_completed = Arc::new(AtomicBool::new(false));
     let (tx, event_chain) = mpmc::unbounded_async();
     let clock = Arc::new(ProgressClock::new());
     let watch_stop = CancellationToken::new();
@@ -395,6 +396,7 @@ pub fn download_multi<R: Puller, W: Pusher>(
         let clock = clock.clone();
         let flush_guard = flush_guard.clone();
         let prefetched = prefetched.clone();
+        let session_completed = session_completed.clone();
         move || {
             let _ = push_thread.set(std::thread::current());
             // Release an unused prefetched response even if this driver panics:
@@ -421,7 +423,7 @@ pub fn download_multi<R: Puller, W: Pusher>(
             // the unwind; on a normal return it is a no-op, because `Drop` only
             // cancels while panicking.
             let _panic_guard = PanicGuard(token.clone());
-            write::Ctx {
+            let completed = write::Ctx {
                 tx: &driver_tx,
                 clock: &clock,
                 token: &token,
@@ -436,6 +438,14 @@ pub fn download_multi<R: Puller, W: Pusher>(
                 Err(RecvTimeoutError::Timeout) => Received::Timeout,
                 Err(RecvTimeoutError::Disconnected) => Received::Closed,
             });
+            // Mark the session complete after the final flush succeeded and
+            // before `driver_tx` drops and closes the channel. A caller that
+            // drained the events and returns, then drops the runtime before the
+            // supervisor observed the completed handle, must not turn this
+            // finished download into an aborted one.
+            if completed {
+                session_completed.store(true, Ordering::Release);
+            }
             // The driver only leaves after every worker dropped its `tx_push`
             // sender (a normal end) or at the cancellation point of an aborted
             // session. Either way no pull can consume the prefetched response
@@ -449,7 +459,7 @@ pub fn download_multi<R: Puller, W: Pusher>(
 
     tokio::spawn({
         let token = token.clone();
-        let supervisor_guard = CompletionGuard::new(token.clone());
+        let supervisor_guard = CompletionGuard::supervising(token.clone(), session_completed);
         ArmedFuture::new(supervisor_guard, async move {
             tokio::select! {
                 res = push_handle => {
@@ -4109,5 +4119,58 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(&**receive.lock(), mock_data);
+    }
+
+    #[test]
+    fn a_completed_multi_session_stays_complete_after_dropping_the_runtime() {
+        // Draining events until the channel disconnects is the public
+        // completion signal. A current-thread runtime may still have the
+        // supervisor pending when the drain returns, so dropping the runtime
+        // must not cancel the already-completed session.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a test runtime");
+            let data = build_mock_data(1024);
+            let pusher = MemPusher::with_capacity(data.len());
+            let receive = pusher.receive.clone();
+            let len = data.len();
+            let result = rt.block_on(async move {
+                let result = download_multi(
+                    MockPuller::new(&data),
+                    None,
+                    pusher,
+                    DownloadOptions {
+                        concurrent: 1,
+                        retry_gap: Duration::ZERO,
+                        push_queue_cap: 16,
+                        download_chunks: vec![0..len as u64],
+                        pull_timeout: Duration::ZERO,
+                        stall_timeout: Duration::ZERO,
+                        min_chunk_size: 1,
+                        max_speculative: 1,
+                        max_unproductive_pushes: 3,
+                    },
+                );
+                while result.event_chain().recv().await.is_ok() {}
+                result
+            });
+            let aborted_before_drop = result.is_aborted();
+            let written = receive.lock().to_vec();
+            drop(rt);
+            let aborted_after_drop = result.is_aborted();
+            let _ = done_tx.send((aborted_before_drop, aborted_after_drop, written));
+        });
+        let (before, after, written) = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the completed multi session must finish");
+        assert!(!before, "the completed download must not be aborted");
+        assert!(
+            !after,
+            "dropping the runtime must not mark the completed download aborted"
+        );
+        assert_eq!(written.len(), 1024);
     }
 }
