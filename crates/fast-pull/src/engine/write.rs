@@ -33,14 +33,22 @@ pub const PUSH_POLL: Duration = Duration::from_millis(500);
 /// Wait until `deadline`, waking at least every `PUSH_POLL` to notice a
 /// cancelled token when no supervisor is left to `unpark` the driver.
 ///
+/// `None` represents a deadline too far in the future to compute (for example
+/// `Duration::MAX`): the wait then continues in `PUSH_POLL` slices until the
+/// token is cancelled instead of panicking on the overflow.
+///
 /// An `unpark` or a spurious wake does not end the wait early: if the token is
 /// not cancelled yet, the remaining time is recomputed from `deadline` and the
 /// thread parks again until the deadline has actually passed.
-fn park_until(deadline: Instant, token: &CancellationToken) {
+fn park_until(deadline: Option<Instant>, token: &CancellationToken) {
     loop {
         if token.is_cancelled() {
             return;
         }
+        let Some(deadline) = deadline else {
+            std::thread::park_timeout(PUSH_POLL);
+            continue;
+        };
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return;
         };
@@ -290,7 +298,7 @@ where
                 // wakes at least every `PUSH_POLL` to re-check the token, but
                 // does not shorten the wait: the next attempt still starts only
                 // once the whole `retry_gap` deadline has passed.
-                park_until(Instant::now() + self.retry_gap, self.token);
+                park_until(Instant::now().checked_add(self.retry_gap), self.token);
             }
         }
         // Every pulled chunk has been handled; only the flush is left.
@@ -455,7 +463,7 @@ where
             // not shorten the wait: the next attempt still starts only once the
             // whole `wait` (which already accounts for the remaining stall
             // window) has elapsed.
-            park_until(Instant::now() + wait, self.token);
+            park_until(Instant::now().checked_add(wait), self.token);
         }
     }
 }
@@ -2577,5 +2585,105 @@ mod tests {
             "the flush retry gap must not be shortened to `PUSH_POLL`: {gap:?} < {retry_gap:?}",
         );
         assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn a_duration_max_push_retry_gap_does_not_overflow_and_wakes_on_abort() {
+        // `Instant::now() + Duration::MAX` overflows and panics. An
+        // unrepresentable deadline means "wait indefinitely", polled in
+        // `PUSH_POLL` slices until the token is cancelled.
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let guard = FlushGuard::new();
+        let pushes = Arc::new(AtomicUsize::new(0));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            retry_gap: Duration::MAX,
+            stall_timeout: Duration::ZERO,
+            max_unproductive_pushes: 0,
+        };
+        let mut first = true;
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let canceller = token.clone();
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                canceller.cancel();
+            });
+            ctx.run(
+                DeadPush {
+                    pushes: pushes.clone(),
+                },
+                || {
+                    if std::mem::take(&mut first) {
+                        Received::Item((0, 0..10, Bytes::from_static(b"0123456789")))
+                    } else {
+                        Received::Closed
+                    }
+                },
+            );
+        });
+        let elapsed = started.elapsed();
+        assert_eq!(pushes.load(Ordering::SeqCst), 1);
+        assert!(token.is_cancelled());
+        assert!(
+            elapsed >= Duration::from_millis(40),
+            "the infinite wait returned before the abort: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the abort must wake the indefinite wait promptly: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_duration_max_flush_retry_gap_does_not_overflow_and_wakes_on_abort() {
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let guard = FlushGuard::new();
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            retry_gap: Duration::MAX,
+            stall_timeout: Duration::ZERO,
+            max_unproductive_pushes: 0,
+        };
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let canceller = token.clone();
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                canceller.cancel();
+            });
+            ctx.run(
+                DeadFlushCounting {
+                    flushes: flushes.clone(),
+                },
+                || Received::Closed,
+            );
+        });
+        let elapsed = started.elapsed();
+        assert_eq!(flushes.load(Ordering::SeqCst), 1);
+        assert!(token.is_cancelled());
+        assert!(
+            elapsed >= Duration::from_millis(40),
+            "the infinite wait returned before the abort: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the abort must wake the indefinite wait promptly: {elapsed:?}"
+        );
     }
 }
