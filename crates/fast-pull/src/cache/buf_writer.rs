@@ -108,12 +108,17 @@ impl<P: Pusher> BufWriterPusher<P> {
     /// The buffer is allocated with [`Vec::try_reserve_exact`] and handed to
     /// `BytesMut` through `Bytes`, which reuses that allocation, so a large but
     /// representable `capacity` fails here as an error rather than inside the
-    /// allocator. Only this constructor's allocation is fallible: a failed
-    /// `flush_buf` retry still holds a shared reference to the split-off buffer
-    /// while the remainder is put back, so that path can fall back to
-    /// `BytesMut`'s infallible `reserve`. A flush error can therefore allocate;
-    /// turning that into an error would mean giving up `split()`'s zero-copy
-    /// handoff.
+    /// allocator. Only this constructor's allocation is fallible. When the inner
+    /// sink does not retain the chunk handed to `push` (a leaf sink such as
+    /// [`StdFilePusher`](crate::StdFilePusher)), a failed `flush_buf` retry is
+    /// the only other path that holds a shared reference to the split-off buffer
+    /// while the remainder is put back, and it can fall back to `BytesMut`'s
+    /// infallible `reserve`. An inner buffering decorator (another
+    /// [`BufWriterPusher`](Self), or [`CacheSeqPusher`](crate::CacheSeqPusher)
+    /// and its siblings) that keeps the chunk after a successful `push` leaves
+    /// the empty buffer sharing its allocation too, so the next
+    /// `extend_from_slice` takes the same infallible `reserve` path. Turning
+    /// that into an error would mean giving up `split()`'s zero-copy handoff.
     ///
     /// # Errors
     /// Returns [`std::collections::TryReserveError`] when `capacity` cannot be
@@ -149,13 +154,17 @@ impl<P: Pusher> BufWriterPusher<P> {
         // `BytesMut::split()` yields the filled prefix as a `Bytes` (O(1)) and
         // advances `self.buf` past it, so `self.buf` is left empty with
         // `capacity - len` bytes of tail capacity. On the success path the
-        // split-off `Bytes` is dropped once the inner push returns, so the
-        // buffer is unique again and the next `extend_from_slice` can reuse the
-        // shared allocation (possibly after a zero-length memmove); only a run
-        // that filled the buffer exactly has no room left. The error path keeps
-        // `original` (and often `rem`) alive while the remainder is put back, so
-        // the allocation stays shared and `reserve` falls back to a fresh
-        // allocation there.
+        // split-off `Bytes` is dropped once the inner push returns *when the
+        // inner sink does not retain the chunk* (a leaf sink such as
+        // `StdFilePusher`), so the buffer is unique again and the next
+        // `extend_from_slice` can reuse the shared allocation (possibly after a
+        // zero-length memmove); only a run that filled the buffer exactly has no
+        // room left. If the inner sink is itself a buffering decorator that
+        // keeps the chunk after a successful push, the empty buffer stays
+        // shared and the next write takes `BytesMut`'s infallible `reserve`
+        // path. The error path keeps `original` (and often `rem`) alive while
+        // the remainder is put back, so the allocation stays shared and
+        // `reserve` falls back to a fresh allocation there too.
         let chunk: Bytes = self.buf.split().freeze();
         // Keep the run itself so a bogus remainder can be replaced instead of
         // trusted. `Bytes` is reference-counted, so this is a refcount bump.
@@ -339,6 +348,37 @@ mod tests {
             self.fired.lock().unwrap().push((range.start, range.end));
             Ok(())
         }
+    }
+
+    #[test]
+    fn wrapping_a_buffering_cache_decorator_keeps_data_intact() {
+        // When the inner sink is itself a buffering decorator (here
+        // `CacheSeqPusher`), a successful inner push retains the split-off
+        // `Bytes`, so the empty `BufWriter` buffer stays shared with it and the
+        // next write falls back to an infallible allocation. That must not lose
+        // or duplicate data across repeated flushes.
+        use crate::CacheSeqPusher;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let inner = CacheSeqPusher::new(RecordingPusher { log: log.clone() }, 1024, 0);
+        let mut bp = BufWriterPusher::new(inner, 64);
+        bp.push(&(0..4), Bytes::from_static(b"abcd")).unwrap();
+        bp.push(&(4..8), Bytes::from_static(b"efgh")).unwrap();
+        // Hand [0..8) to the inner cache decorator, which keeps it until its own
+        // flush: the split-off Bytes shares the buffer's allocation.
+        bp.flush_buf().unwrap();
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "the inner cache decorator buffers the run until its own flush"
+        );
+        // Writing again while the chunk is still retained must not corrupt or
+        // drop either run.
+        bp.push(&(8..12), Bytes::from_static(b"ijkl")).unwrap();
+        bp.flush().unwrap();
+
+        let l = log.lock().unwrap();
+        assert_eq!(l.len(), 2);
+        assert_eq!(l[0], (0, 8, b"abcdefgh".to_vec()));
+        assert_eq!(l[1], (8, 12, b"ijkl".to_vec()));
     }
 
     #[test]
