@@ -399,13 +399,15 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
                 Err((e, retry_gap)) => {
                     let is_irrecoverable = e.is_irrecoverable();
                     let _ = self.tx.send(Event::PullError(SEQUENTIAL_ID, e));
-                    tokio::time::sleep(retry_gap.unwrap_or(self.retry_gap)).await;
                     if is_irrecoverable {
                         // The error left this stream unusable, so the attempt is
                         // abandoned: drop it and restart on a rebuilt puller
-                        // (fresh client, next local source IP). The backoff was
-                        // already paid above, so claiming straight away after
-                        // the rebuild is the same order the loop used to run in.
+                        // (fresh client, next local source IP). Decide the
+                        // attempt bound *before* sleeping: when this attempt is
+                        // the one that ends the session there is no retry to
+                        // pace, and sleeping first would delay the end by the
+                        // whole gap (a long `Retry-After` could even let the
+                        // stall watchdog fire first and change the ending).
                         if self.attempts.note(self.downloaded, &self.token) {
                             // Nothing was gained by restarting, so the next
                             // attempt would repeat the same prefix again. Cancel
@@ -413,10 +415,12 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
                             // and the API reports the download as incomplete.
                             return Outcome::Done;
                         }
+                        tokio::time::sleep(retry_gap.unwrap_or(self.retry_gap)).await;
                         return Outcome::Claim { rebuild: true };
                     }
                     // A recoverable error leaves the stream usable: keep reading
                     // it instead of requesting the source again.
+                    tokio::time::sleep(retry_gap.unwrap_or(self.retry_gap)).await;
                 }
             }
         }
@@ -965,6 +969,81 @@ mod tests {
         assert!(
             !finished,
             "a driven-out session reports no `Finished`, exactly like a cancelled one"
+        );
+    }
+
+    #[derive(Debug)]
+    struct FatalStreamError;
+
+    impl std::fmt::Display for FatalStreamError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("fatal stream error")
+        }
+    }
+
+    impl std::error::Error for FatalStreamError {}
+
+    impl PullerError for FatalStreamError {
+        fn is_irrecoverable(&self) -> bool {
+            true
+        }
+    }
+
+    #[derive(Clone)]
+    struct FailingStreamPuller;
+
+    impl Puller for FailingStreamPuller {
+        type Error = FatalStreamError;
+        type Prefetched = ();
+
+        fn pull(
+            &mut self,
+            _range: Option<&ProgressEntry>,
+            _prefetched: Option<Self::Prefetched>,
+        ) -> impl Future<Output = crate::PullResult<impl PullStream<Self::Error>, Self::Error>> + Send
+        {
+            let items: Vec<crate::PullResult<Bytes, FatalStreamError>> =
+                vec![Err((FatalStreamError, None))];
+            std::future::ready(Ok(futures::stream::iter(items)))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_irrecoverable_stream_error_at_the_attempt_bound_does_not_sleep_the_gap() {
+        // One unproductive attempt is already counted against `max = 1`, so
+        // this irrecoverable stream error is the attempt that ends the session.
+        // It must cancel and return without sleeping the 60 s retry gap first.
+        let token = CancellationToken::new();
+        let (tx, _rx) = mpmc::unbounded_async::<Event<FatalStreamError, ()>>();
+        let (tx_push, _rx_push) = spsc::bounded_async_blocking::<(ProgressEntry, Bytes)>(4);
+        let mut attempts = Attempts::new(1);
+        assert!(
+            !attempts.note(0, &token),
+            "seed one tolerated unproductive attempt"
+        );
+        let mut mode = Mode::Sequential(Sequential {
+            puller: FailingStreamPuller,
+            prefetched: None,
+            tx,
+            tx_push,
+            clock: Arc::new(ProgressClock::new()),
+            token: token.clone(),
+            retry_gap: Duration::from_secs(60),
+            attempts,
+            downloaded: 0,
+        });
+        let started = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(2), mode.drive())
+            .await
+            .expect("the give-up must not sleep the 60 s retry gap");
+        assert!(
+            token.is_cancelled(),
+            "the attempt bound cancels the session"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the give-up slept the retry gap: {:?}",
+            started.elapsed()
         );
     }
 }
