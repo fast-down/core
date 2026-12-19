@@ -61,9 +61,14 @@ pub enum StealOutcome {
     /// The queue holds no registration for the identity of the `ArmedTask` the
     /// caller passed: the worker is not registered (never was, or has already
     /// left through `NoWork`, a shrink, [`cancel_task`](TaskQueue::cancel_task),
-    /// or a liveness sweep). The caller's `*task` and any registration of its
-    /// own are untouched, and no work is handed out; dead peers are still swept
-    /// first, because `steal` reaps them before it authenticates the caller.
+    /// or a liveness sweep). No live registration is deregistered, no work is
+    /// handed out, and the binding `*task` is not replaced. The entry sweep
+    /// still runs before authentication, though: dead registrations are dropped
+    /// and a dead owner's unclaimed remainder is moved to `waiting`. If the
+    /// caller is a deregistered alias still sharing that dead owner's cursor,
+    /// the sweep `take`s the cursor, so the range the caller observes through
+    /// `get()` may become empty even though the outcome is `Unregistered` (the
+    /// cursor belonged to the dead registration, not to the caller).
     Unregistered,
 }
 
@@ -712,10 +717,15 @@ impl<H: Handle> TaskQueue<H> {
     ///   previous `NoWork`, a shrink, [`cancel_task`](TaskQueue::cancel_task), a
     ///   liveness sweep), or a value the queue
     ///   never handed out; the queue cannot tell those apart and need not, because
-    ///   neither is a live worker. Nothing about the caller changes: no worker is
-    ///   deregistered, no work is handed out, and `*task` keeps its previous
-    ///   value. The sweep above still ran, so dead registrations may have been
-    ///   dropped and their orphaned unclaimed ranges moved to `waiting`.
+    ///   neither is a live worker. No live registration is deregistered, no work
+    ///   is handed out, and the binding `*task` is not replaced. The entry sweep
+    ///   above still ran before authentication, so dead registrations may have
+    ///   been dropped and a dead owner's unclaimed remainder moved to `waiting`.
+    ///   If the caller is a deregistered alias still sharing that dead owner's
+    ///   cursor, the sweep `take`s the cursor, so the range the caller observes
+    ///   through `get()` may become empty even though the outcome is
+    ///   `Unregistered` (the cursor belonged to the dead registration, not to
+    ///   the caller).
     pub fn steal(
         &self,
         task: &mut ArmedTask,
@@ -2425,6 +2435,55 @@ mod tests {
         assert_eq!(guard.running.len(), 1, "the dead entry was still swept");
         assert_eq!(guard.waiting.len(), 1, "its range came back");
         assert_eq!(guard.waiting[0].get(), 100..200);
+    }
+
+    /// `Unregistered` still runs the entry sweep before authentication: when the
+    /// caller is a deregistered alias whose shared cursor has lost its owner, the
+    /// sweep reclaims the remainder into `waiting` and the caller observes its
+    /// `get()` become empty even though the binding `*task` is not replaced.
+    #[test]
+    fn unregistered_steal_still_reclaims_a_dead_owners_shared_cursor() {
+        let ex = SyncExecutor::new();
+        let q = TaskQueue::new([0..1, 100..200].into_iter());
+        q.set_threads(2, 1, Some(&ex)).unwrap();
+
+        // Worker 0 drains its crumb and aliases worker 1's 100..200 cursor.
+        let mut t0 = ex.drained_task_of(0);
+        assert_eq!(q.steal(&mut t0, 60, 2), StealOutcome::Refilled);
+        let _ = ex.rebind(0, t0);
+
+        // Worker 0 cancels its twin: worker 1 is parked in `cancelled` but stays
+        // alive (cooperative abort), while worker 0 remains the cursor's owner.
+        let v0 = ex.take_value_of(0);
+        q.cancel_task(&v0);
+        assert_eq!(ex.aborted(), [1]);
+        assert_eq!(q.inner.lock().cancelled.len(), 1);
+
+        // The owner dies; the still-alive cancelled twin is now a deregistered
+        // alias holding a cursor whose owner is dead.
+        drop(v0);
+        let mut twin = ex.take_value_of(1);
+        assert_eq!(
+            twin.get(),
+            100..200,
+            "the twin still shares the full cursor"
+        );
+
+        assert_eq!(
+            q.steal(&mut twin, 1, 1),
+            StealOutcome::Unregistered,
+            "the parked twin has no registration of its own"
+        );
+        assert_eq!(
+            twin.get(),
+            100..100,
+            "the entry sweep `take`s the dead owner's cursor, emptying the alias"
+        );
+        let guard = q.inner.lock();
+        assert!(guard.running.is_empty(), "the dead owner was swept");
+        assert_eq!(guard.waiting.len(), 1, "the remainder moved to waiting");
+        assert_eq!(guard.waiting[0].get(), 100..200);
+        assert_eq!(guard.cancelled.len(), 1, "the alive twin is still parked");
     }
 
     #[test]

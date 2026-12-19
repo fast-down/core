@@ -210,9 +210,11 @@ so an await between the claim and the publish lets an abort truncate it.
   **new** worker through `Executor::execute`.
 - `StealOutcome::Unregistered` — no registration has the identity of the
   `ArmedTask` passed: the worker has already left (a failed steal, a shrink,
-  `cancel_task`, a liveness sweep), or the value was never handed out. No work is
-  handed out and the caller's state is unchanged (dead registrations are still
-  swept first).
+  `cancel_task`, a liveness sweep), or the value was never handed out. No live
+  registration is deregistered, no work is handed out, and the binding itself is
+  not replaced. Dead registrations are still swept first, so a dead owner's
+  unclaimed range moves to `waiting`; if the caller is a deregistered alias
+  still sharing that cursor, the sweep may empty the range it observes.
 
 Only `Refilled` means "more work". Treating `Unregistered` as a harmless
 "nothing to do" would let a worker that already left download a range the queue
