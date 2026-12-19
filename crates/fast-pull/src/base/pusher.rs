@@ -157,9 +157,10 @@ pub trait Pusher: Send + 'static {
     ///
     /// The engine derives the written bytes itself (`content.len() - bytes.len()`)
     /// but never trusts a remainder that is longer than, or not a suffix of, the
-    /// chunk: it counts such an attempt as zero progress. On failure it adds the
-    /// derived prefix to `range.start` and pushes the returned `bytes` again at
-    /// the shifted offset, so an implementation must satisfy all of:
+    /// chunk: it counts such an attempt as zero progress unless the sink's
+    /// listener reports a write during that attempt (see below). On failure it
+    /// adds the derived prefix to `range.start` and pushes the returned `bytes`
+    /// again at the shifted offset, so an implementation must satisfy all of:
     ///
     /// 1. `bytes` is a contiguous **suffix** of `content`; the leading
     ///    `content.len() - bytes.len()` bytes are taken as written.
@@ -178,7 +179,10 @@ pub trait Pusher: Send + 'static {
     /// [`max_unproductive_pushes`](crate::multi::DownloadOptions::max_unproductive_pushes)
     /// (when nonzero) or by
     /// [`stall_timeout`](crate::multi::DownloadOptions::stall_timeout); with
-    /// both zero it is retried forever. Breaking requirement 2 shows up as
+    /// both zero it is retried forever. The exception is an attempt that also
+    /// fires the progress listener: that report still counts as progress and
+    /// resets the zero-progress count (the built-in sinks and decorators never
+    /// produce an invalid remainder). Breaking requirement 2 shows up as
     /// missing or duplicated bytes in the destination, not as an error.
     ///
     /// # What the engine does with a failure
