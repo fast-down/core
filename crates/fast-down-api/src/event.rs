@@ -271,7 +271,11 @@ pub enum Event {
     /// Usually retried: bounded by [`crate::Config::max_unproductive_pushes`]
     /// and [`crate::Config::stall_timeout`]. A permanent error
     /// (`fast_down::PushError::is_irrecoverable`) is reported once and ends the
-    /// run.
+    /// run. If every byte was already recorded, that ending is
+    /// [`TerminationReason::Failed`] — the bytes are on disk and only the final
+    /// sync did not happen; an incomplete record ends as
+    /// [`TerminationReason::Incomplete`] instead, and the unflushed tail is
+    /// re-fetched on resume.
     FlushError(TaskError),
     /// Worker `id` left its pull loop and exited.
     ///
@@ -305,14 +309,21 @@ pub enum TerminationReason {
     Cancelled,
     /// The run stopped on its own without completing the file — every worker
     /// gave up, for example because the connection kept failing, or the sink
-    /// gave up after a permanent push/flush error or more than
-    /// [`crate::Config::max_unproductive_pushes`] zero-progress writes. The
-    /// `.part` and `.fd` files are left on disk, so the next resolve resumes
-    /// from the recorded progress; a pair this run created and never wrote a
-    /// byte to is an exception and is removed.
+    /// rejected more than [`crate::Config::max_unproductive_pushes`] pushes in a
+    /// row without persisting a byte. A final flush that was abandoned after
+    /// every byte had already been recorded is [`Failed`](Self::Failed) instead:
+    /// there is nothing left to resume. The `.part` and `.fd` files are left on
+    /// disk, so the next resolve resumes from the recorded progress; a pair this
+    /// run created and never wrote a byte to is an exception and is removed.
     Incomplete,
     /// A fatal error ended the run: metadata could not be fetched, the output
     /// file could not be opened, the rename failed, and so on.
+    ///
+    /// Also the ending when every byte was already recorded but the engine gave
+    /// up on the final flush — a permanent flush error, or more than
+    /// [`crate::Config::max_unproductive_pushes`] flush attempts in a row without
+    /// a progress-listener report. The bytes are on disk, so there is nothing
+    /// left to resume; only the final sync did not happen.
     Failed,
 }
 

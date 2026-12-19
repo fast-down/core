@@ -502,17 +502,30 @@ async fn drive(
         discard_unused_pair(fresh, &record, &fd_path, &tmp_path, tx).await;
         return TerminationReason::Cancelled;
     }
-    if !record.is_complete(info.size) {
+    if let Some(reason) = give_up_reason(record.is_complete(info.size), engine_aborted) {
         discard_unused_pair(fresh, &record, &fd_path, &tmp_path, tx).await;
-        return TerminationReason::Incomplete;
-    }
-    if engine_aborted {
-        discard_unused_pair(fresh, &record, &fd_path, &tmp_path, tx).await;
-        return TerminationReason::Failed;
+        return reason;
     }
 
     // 5. Rename the finished `.part` into place and drop the `.fd`.
     finalize(&config, &record, &final_path, &tmp_path, &fd_path, tx).await
+}
+
+/// Classify a session that ended without completing the file.
+///
+/// An incomplete record is resumable: [`TerminationReason::Incomplete`]. A
+/// complete record means every byte was written and only the final flush was
+/// abandoned by the engine — a permanent flush error, or the zero-progress bound
+/// — which is [`TerminationReason::Failed`]: there is nothing left to resume.
+/// `None` means the run completed normally and may be renamed.
+const fn give_up_reason(record_complete: bool, engine_aborted: bool) -> Option<TerminationReason> {
+    if !record_complete {
+        Some(TerminationReason::Incomplete)
+    } else if engine_aborted {
+        Some(TerminationReason::Failed)
+    } else {
+        None
+    }
 }
 
 /// Report why a failing start policy refuses to run.
@@ -1648,6 +1661,77 @@ mod tests {
         assert!(
             adopt_recorded_progress(&mut record, None).await.is_none(),
             "a run with no `.fd` to read has nothing to re-adopt"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn a_give_up_is_classified_by_whether_the_record_is_complete() {
+        assert_eq!(
+            give_up_reason(false, true),
+            Some(TerminationReason::Incomplete),
+            "an incomplete record is resumable"
+        );
+        assert_eq!(
+            give_up_reason(true, true),
+            Some(TerminationReason::Failed),
+            "a complete record has nothing left to resume: only the flush failed"
+        );
+        assert_eq!(
+            give_up_reason(false, false),
+            Some(TerminationReason::Incomplete),
+            "a session that ended without completing is resumable even without an engine abort"
+        );
+        assert_eq!(give_up_reason(true, false), None, "the run completed");
+    }
+
+    /// The engine can end a session without the caller cancelling (a permanent
+    /// push or flush error, or the zero-progress bound). `drive_session` must
+    /// report that as `engine_aborted`, which is what turns a complete record
+    /// into `Failed` instead of a success.
+    #[tokio::test]
+    async fn an_engine_side_give_up_is_reported_as_aborted() {
+        let dir = std::env::temp_dir().join(format!("fd_runner_giveup_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let fd_path = dir.join("out.bin.fd");
+
+        let (event_tx, event_rx) = crossfire::mpmc::unbounded_async();
+        drop(event_tx);
+        let session_token = CancellationToken::new();
+        session_token.cancel();
+        let res: Session =
+            fast_down::DownloadResult::new_for_tests(event_rx, None, session_token, None);
+
+        let (tx, _rx) = create_channel();
+        let config = PartialConfig::default().build();
+        let info = one_byte_info();
+        let mut record = Record::new(download_url(), PartialConfig::default());
+        record.size = info.size;
+        record.etag = Some("e".into());
+        record.set_progress(vec![0..info.size]);
+
+        let (record, engine_aborted) = drive_session(
+            record,
+            &fd_path,
+            &info,
+            &config,
+            res,
+            &tx,
+            &CancellationToken::new(),
+        )
+        .await;
+
+        assert!(
+            engine_aborted,
+            "an engine-side give-up is not the caller's cancel"
+        );
+        assert!(record.is_complete(info.size));
+        assert_eq!(
+            give_up_reason(record.is_complete(info.size), engine_aborted),
+            Some(TerminationReason::Failed),
+            "a complete record whose flush was abandoned is Failed, not Incomplete"
         );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
