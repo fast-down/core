@@ -1129,11 +1129,13 @@ impl<H: Handle> TaskQueue<H> {
     /// twin's next claim comes back
     /// [`Exhausted`](crate::Claim::Exhausted).
     ///
-    /// Every twin is removed from `running` and parked *before* the first
-    /// [`Handle::abort`] runs, so a panicking `abort` (a contract violation) cannot
-    /// leave a deregistered-looking twin registered: the queue is consistent even
-    /// then, and the twins it had not reached yet are simply dropped with their
-    /// handles.
+    /// Every twin is removed from `running` and parked in `cancelled` *before*
+    /// the first [`Handle::abort`] runs, so a panicking `abort` (a contract
+    /// violation) cannot leave a deregistered-looking twin registered: the queue
+    /// is consistent even then. The handles `abort` was not reached for are
+    /// dropped with the unwind, but each twin's `Task` registration stays parked
+    /// in `cancelled`, counted by `live_sharers` until its worker dies and a
+    /// later sweep prunes it.
     ///
     /// # Caller obligations
     ///
