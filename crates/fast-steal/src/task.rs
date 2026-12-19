@@ -120,8 +120,9 @@ impl ArmedTask {
     /// Builds a registered identity around the cursor `state`: a fresh
     /// `TaskInner` whose worker counts as alive until this value is dropped.
     ///
-    /// Shared by [`new`](ArmedTask::new) (which also makes a cursor) and
-    /// [`share_state`](ArmedTask::share_state) (which takes a peer's).
+    /// Used by [`new`](ArmedTask::new), which also makes a cursor.
+    /// [`share_state`](ArmedTask::share_state) does not call this: it keeps the
+    /// existing alive flag so the worker's lifetime stays intact.
     fn armed_on(state: Arc<AtomicU128>) -> Self {
         Self {
             task: Task::with_alive(state, Arc::new(AtomicBool::new(true))),
