@@ -262,11 +262,13 @@ impl<T> Drop for ReleasePrefetched<T> {
 /// instead of letting a truncated download look like a clean one: a dead worker
 /// would otherwise just stop advancing its cursor, and the push driver would
 /// flush and finish. The same guard covers a worker future that is **dropped
-/// without unwinding** (a runtime shutdown drops spawned tasks): the worker's
-/// completion guard cancels the session when it is dropped before the worker
-/// ran to its normal exit. The panicking worker does not hand its unclaimed
-/// interval on itself; `fast-steal`'s liveness sweep (`sweep_dead`, run at the
-/// top of `steal`/`add`/`set_threads`) reclaims it into `waiting`. Because the
+/// without unwinding** (a runtime shutdown drops spawned tasks): the completion
+/// guard is armed before the spawn and moved into the future, so it cancels the
+/// session when the future is dropped — including before its first poll —
+/// unless the worker reached its normal exit. The panicking worker does not
+/// hand its unclaimed interval on itself; `fast-steal`'s liveness sweep
+/// (`sweep_dead`, run at the top of `steal`/`add`/`set_threads`) reclaims it
+/// into `waiting`. Because the
 /// panic already cancelled the session, however, no survivor claims it: the
 /// reclaim keeps the queue consistent, not the download running. Normal
 /// cancellation via `abort()` makes every worker leave its range and the push
@@ -566,10 +568,13 @@ where
         // that finished: its cursor stops moving and it drops its queue sender,
         // after which the push driver flushes and can end the session as if the
         // missing range had been downloaded. This covers both an unwind and a
-        // future dropped without one (a shutdown runtime). The guard is dropped
-        // before the senders go away, so the cancel lands while the failure is
-        // still observable.
-        let panic_token = self.token.clone();
+        // future dropped without one (a shutdown runtime).
+        //
+        // Armed before the spawn and moved into the task, so a future dropped
+        // **before its first poll** still owns the guard: dropping the future
+        // drops its captures. Constructed inside the body instead, the guard
+        // would never exist on that path.
+        let completion_guard = CompletionGuard::new(self.token.clone());
         // Spawn on the session's runtime handle rather than through the
         // thread-local context: `set_threads` calls this while the caller may be
         // a plain OS thread (a GUI thread, for example), where `tokio::spawn`
@@ -591,15 +596,14 @@ where
                 max_speculative,
                 current: 0..0,
             });
-            // Declared after `mode` on purpose: locals drop in reverse, so the
-            // guard cancels before the mode drops its queue senders during an
-            // unwind — or when the whole future is dropped without unwinding
-            // (a shutdown runtime). A plain `let _ = ...` would bind nothing and
-            // drop at once; this binding lives to the end of the task. On a
+            // Re-bind the captured guard as a local declared after `mode`:
+            // locals drop in reverse order, so it still cancels before the mode
+            // drops its queue senders. A plain `let _ = ...` would bind nothing
+            // and drop at once; this binding lives to the end of the task. On a
             // normal exit `complete` makes the drop a no-op.
-            let mut guard = CompletionGuard::new(panic_token);
+            let mut completion_guard = completion_guard;
             mode.drive().await;
-            guard.complete();
+            completion_guard.complete();
         });
         TokioHandle { token }
     }
