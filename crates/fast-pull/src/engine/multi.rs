@@ -409,7 +409,9 @@ pub fn download_multi<R: Puller, W: Pusher>(
 
     tokio::spawn({
         let token = token.clone();
+        let supervisor_guard = CompletionGuard::new(token.clone());
         async move {
+            let mut supervisor_guard = supervisor_guard;
             tokio::select! {
                 res = push_handle => {
                     // The push driver is the only writer. If it panicked, nothing
@@ -434,6 +436,7 @@ pub fn download_multi<R: Puller, W: Pusher>(
             if let Some(t) = push_thread.get() {
                 t.unpark();
             }
+            supervisor_guard.complete();
         }
     });
 
@@ -950,6 +953,7 @@ mod tests {
     use parking_lot::Mutex;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Instant;
 
     #[derive(Debug)]
     struct FatalErr;
@@ -979,10 +983,13 @@ mod tests {
         }
     }
 
-    /// In-memory sink that can be told to fail the next `push` or `flush`.
+    /// In-memory sink that can be told to fail the next `push` or `flush`, or
+    /// every `flush`.
     struct FlakySink {
         fail_push: Arc<AtomicBool>,
         fail_flush: Arc<AtomicBool>,
+        /// When set, every `flush` fails instead of only the next one.
+        always_fail_flush: bool,
         receive: Arc<Mutex<Vec<u8>>>,
         listener: Option<crate::ProgressListener>,
     }
@@ -991,6 +998,7 @@ mod tests {
             Self {
                 fail_push: Arc::new(AtomicBool::new(false)),
                 fail_flush: Arc::new(AtomicBool::new(false)),
+                always_fail_flush: false,
                 receive: Arc::new(Mutex::new(Vec::new())),
                 listener: None,
             }
@@ -1025,7 +1033,7 @@ mod tests {
             Ok(())
         }
         fn flush(&mut self) -> Result<(), Self::Error> {
-            if self.fail_flush.swap(false, Ordering::SeqCst) {
+            if self.always_fail_flush || self.fail_flush.swap(false, Ordering::SeqCst) {
                 Err(std::io::Error::other("flush"))
             } else {
                 Ok(())
@@ -3333,6 +3341,139 @@ mod tests {
         assert!(
             aborted,
             "a worker dropped without finishing must cancel the session"
+        );
+    }
+
+    #[test]
+    fn dropping_the_runtime_wakes_a_multi_driver_parked_in_the_push_retry_gap() {
+        // The supervisor is dropped with the runtime; the driver waiting out a
+        // 60 s retry gap must still wake (capped park wait) and see the token
+        // cancelled by the supervisor's completion guard.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("a test runtime");
+            let mock_data = build_mock_data(1024);
+            let sink = FlakySink::new();
+            sink.fail_push.store(true, Ordering::SeqCst);
+            let result = rt.block_on(async move {
+                download_multi(
+                    MockPuller::new(&mock_data),
+                    None,
+                    sink,
+                    DownloadOptions {
+                        concurrent: 1,
+                        retry_gap: Duration::from_secs(60),
+                        push_queue_cap: 1,
+                        download_chunks: vec![0..mock_data.len() as u64],
+                        pull_timeout: Duration::from_secs(5),
+                        // No bound can end this driver; only cancellation can.
+                        stall_timeout: Duration::ZERO,
+                        min_chunk_size: 1,
+                        max_speculative: 1,
+                        max_unproductive_pushes: 0,
+                    },
+                )
+            });
+            rt.block_on(async {
+                timeout(Duration::from_secs(5), async {
+                    while let Ok(event) = result.event_chain().recv().await {
+                        if matches!(event, Event::PushError(..)) {
+                            return;
+                        }
+                    }
+                })
+                .await
+                .expect("the sink must reject its first push");
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            let started = Instant::now();
+            drop(rt);
+            let elapsed = started.elapsed();
+            let aborted = result.is_aborted();
+            let _ = done_tx.send((aborted, elapsed));
+        });
+        let (aborted, elapsed) = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("dropping the runtime must not wait out the 60 s retry gap");
+        assert!(aborted, "the shutdown must cancel the session");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "dropping the runtime waited for the retry gap: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn dropping_the_runtime_cancels_a_multi_driver_stuck_in_the_final_flush() {
+        // All workers finished normally (their completion guards completed), so
+        // only the supervisor's completion guard can cancel the flush retry
+        // loop when the runtime is dropped with both bounds disabled.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("a test runtime");
+            let mock_data = build_mock_data(64);
+            let sink = FlakySink {
+                always_fail_flush: true,
+                ..FlakySink::new()
+            };
+            let result = rt.block_on(async move {
+                download_multi(
+                    MockPuller::new(&mock_data),
+                    None,
+                    sink,
+                    DownloadOptions {
+                        concurrent: 1,
+                        retry_gap: Duration::from_secs(60),
+                        push_queue_cap: 16,
+                        download_chunks: vec![0..mock_data.len() as u64],
+                        pull_timeout: Duration::from_secs(5),
+                        // Disable both bounds: only cancellation can end it.
+                        stall_timeout: Duration::ZERO,
+                        min_chunk_size: 1,
+                        max_speculative: 1,
+                        max_unproductive_pushes: 0,
+                    },
+                )
+            });
+            let mut worker_finished = false;
+            rt.block_on(async {
+                timeout(Duration::from_secs(5), async {
+                    while let Ok(event) = result.event_chain().recv().await {
+                        match event {
+                            Event::Finished(_) => worker_finished = true,
+                            Event::FlushError(_) => return,
+                            _ => {}
+                        }
+                    }
+                })
+                .await
+                .expect("the final flush must fail at least once");
+            });
+            assert!(
+                worker_finished,
+                "every worker must have exited before the final flush"
+            );
+            let started = Instant::now();
+            drop(rt);
+            let elapsed = started.elapsed();
+            let aborted = result.is_aborted();
+            let _ = done_tx.send((aborted, elapsed));
+        });
+        let (aborted, elapsed) = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("dropping the runtime must not hang in the final flush");
+        assert!(
+            aborted,
+            "the supervisor's completion guard must cancel the session"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "dropping the runtime waited in the flush retry loop: {elapsed:?}"
         );
     }
 }

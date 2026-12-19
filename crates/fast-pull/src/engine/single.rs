@@ -330,7 +330,9 @@ pub fn download_single<R: Puller, W: Pusher>(
 
     tokio::spawn({
         let token = token.clone();
+        let supervisor_guard = CompletionGuard::new(token.clone());
         async move {
+            let mut supervisor_guard = supervisor_guard;
             let mut pull_handle = pull_handle;
             let mut push_handle = push_handle;
             let mut pull_done = false;
@@ -376,6 +378,7 @@ pub fn download_single<R: Puller, W: Pusher>(
             if let Some(t) = push_thread.get() {
                 t.unpark();
             }
+            supervisor_guard.complete();
         }
     });
     spawn_stall_watch(
@@ -2803,6 +2806,136 @@ mod tests {
         assert!(
             aborted,
             "a pull task dropped without finishing must cancel the session"
+        );
+    }
+
+    #[test]
+    fn dropping_the_runtime_wakes_a_driver_parked_in_the_push_retry_gap() {
+        // The supervisor is dropped with the runtime, so nothing will unpark a
+        // driver waiting out a 60 s push retry gap. The wait is capped at
+        // `PUSH_POLL` and the supervisor's completion guard cancels the session
+        // on shutdown, so dropping the runtime returns promptly.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("a test runtime");
+            let mock_data = build_mock_data(1024);
+            let sink = FlakySink::new();
+            sink.fail_push.store(true, Ordering::SeqCst);
+            let result = rt.block_on(async move {
+                download_single(
+                    MockPuller::new(&mock_data),
+                    None,
+                    sink,
+                    DownloadOptions {
+                        retry_gap: Duration::from_secs(60),
+                        push_queue_cap: 1,
+                        // No bound can end this driver; only cancellation can.
+                        stall_timeout: Duration::ZERO,
+                        max_unproductive_attempts: 3,
+                        max_unproductive_pushes: 0,
+                    },
+                )
+            });
+            rt.block_on(async {
+                timeout(Duration::from_secs(5), async {
+                    while let Ok(event) = result.event_chain().recv().await {
+                        if matches!(event, Event::PushError(..)) {
+                            return;
+                        }
+                    }
+                })
+                .await
+                .expect("the sink must reject its first push");
+            });
+            // Give the driver time to enter `park_timeout` after reporting the
+            // failed push.
+            std::thread::sleep(Duration::from_millis(50));
+            let started = Instant::now();
+            drop(rt);
+            let elapsed = started.elapsed();
+            let aborted = result.is_aborted();
+            let _ = done_tx.send((aborted, elapsed));
+        });
+        let (aborted, elapsed) = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("dropping the runtime must not wait out the 60 s retry gap");
+        assert!(aborted, "the shutdown must cancel the session");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "dropping the runtime waited for the retry gap: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn dropping_the_runtime_cancels_a_driver_stuck_in_the_final_flush() {
+        // The pull task finished normally (its completion guard completed), so
+        // only the supervisor's completion guard can cancel the session when the
+        // runtime is dropped. Both flush bounds are disabled: without the
+        // supervisor guard and the capped park wait, `drop(rt)` would hang
+        // forever waiting for the blocking flush retry loop.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("a test runtime");
+            let mock_data = build_mock_data(64);
+            let sink = FlakySink {
+                always_fail_flush: true,
+                ..FlakySink::new()
+            };
+            let result = rt.block_on(async move {
+                download_single(
+                    MockPuller::new(&mock_data),
+                    None,
+                    sink,
+                    DownloadOptions {
+                        retry_gap: Duration::from_secs(60),
+                        push_queue_cap: 16,
+                        // Disable both bounds: only cancellation can end it.
+                        stall_timeout: Duration::ZERO,
+                        max_unproductive_attempts: 3,
+                        max_unproductive_pushes: 0,
+                    },
+                )
+            });
+            let mut pull_finished = false;
+            rt.block_on(async {
+                timeout(Duration::from_secs(5), async {
+                    while let Ok(event) = result.event_chain().recv().await {
+                        match event {
+                            Event::Finished(_) => pull_finished = true,
+                            Event::FlushError(_) => return,
+                            _ => {}
+                        }
+                    }
+                })
+                .await
+                .expect("the final flush must fail at least once");
+            });
+            assert!(
+                pull_finished,
+                "the pull side must have finished before the final flush"
+            );
+            let started = Instant::now();
+            drop(rt);
+            let elapsed = started.elapsed();
+            let aborted = result.is_aborted();
+            let _ = done_tx.send((aborted, elapsed));
+        });
+        let (aborted, elapsed) = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("dropping the runtime must not hang in the final flush");
+        assert!(
+            aborted,
+            "the supervisor's completion guard must cancel the session"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "dropping the runtime waited in the flush retry loop: {elapsed:?}"
         );
     }
 }

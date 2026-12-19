@@ -30,6 +30,27 @@ use tokio_util::sync::CancellationToken;
 /// How often a blocked write driver wakes up to observe cancellation.
 pub const PUSH_POLL: Duration = Duration::from_millis(500);
 
+/// Wait until `deadline`, waking at least every `PUSH_POLL` to notice a
+/// cancelled token when no supervisor is left to `unpark` the driver.
+///
+/// An `unpark` or a spurious wake does not end the wait early: if the token is
+/// not cancelled yet, the remaining time is recomputed from `deadline` and the
+/// thread parks again until the deadline has actually passed.
+fn park_until(deadline: Instant, token: &CancellationToken) {
+    loop {
+        if token.is_cancelled() {
+            return;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return;
+        };
+        if remaining.is_zero() {
+            return;
+        }
+        std::thread::park_timeout(remaining.min(PUSH_POLL));
+    }
+}
+
 /// Lower bound on the interval between flush retries.
 ///
 /// A zero `retry_gap` means "retry as soon as possible" for pulls and pushes; in
@@ -233,7 +254,12 @@ where
                         }
                     }
                 }
-                std::thread::park_timeout(self.retry_gap);
+                // The pull task/supervisor may be gone (runtime shutdown), so no
+                // one may unpark us when the token is cancelled. `park_until`
+                // wakes at least every `PUSH_POLL` to re-check the token, but
+                // does not shorten the wait: the next attempt still starts only
+                // once the whole `retry_gap` deadline has passed.
+                park_until(Instant::now() + self.retry_gap, self.token);
             }
         }
         // Every pulled chunk has been handled; only the flush is left.
@@ -388,7 +414,13 @@ where
                     .min(self.stall_timeout.saturating_sub(elapsed))
                     .max(FLUSH_RETRY_FLOOR);
             }
-            std::thread::park_timeout(wait);
+            // The supervisor may be gone (runtime shutdown), so the token
+            // cancellation may not be followed by an `unpark`. `park_until`
+            // wakes at least every `PUSH_POLL` to re-check the token, but does
+            // not shorten the wait: the next attempt still starts only once the
+            // whole `wait` (which already accounts for the remaining stall
+            // window) has elapsed.
+            park_until(Instant::now() + wait, self.token);
         }
     }
 }
@@ -2313,6 +2345,147 @@ mod tests {
             flushes.load(Ordering::SeqCst),
             2,
             "an unclassified flush error must be retried"
+        );
+        assert!(token.is_cancelled());
+    }
+
+    /// Records the instant of every push attempt and rejects the chunk without
+    /// accepting a byte.
+    struct TimedDeadPush {
+        attempts: Arc<Mutex<Vec<Instant>>>,
+    }
+
+    impl Pusher for TimedDeadPush {
+        type Error = std::io::Error;
+
+        fn set_listener(&mut self, _: ProgressListener) {}
+
+        fn push(&mut self, _: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            self.attempts.lock().unwrap().push(Instant::now());
+            Err((std::io::Error::other("dead push"), bytes))
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            panic!("giving up on the sink must not flush it");
+        }
+    }
+
+    #[test]
+    fn a_push_retry_gap_longer_than_push_poll_is_waited_out_in_full() {
+        // Regression: capping each wait at `PUSH_POLL` inside the retry loop
+        // shortened any longer `retry_gap` to one poll slice, because the loop
+        // retried as soon as the capped park returned. The second attempt must
+        // not start before the whole gap has elapsed.
+        let retry_gap = Duration::from_millis(700);
+        assert!(retry_gap > PUSH_POLL);
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let guard = FlushGuard::new();
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            retry_gap,
+            stall_timeout: Duration::ZERO,
+            // Tolerate the first zero-progress push, end on the second.
+            max_unproductive_pushes: 1,
+        };
+        let mut first = true;
+        ctx.run(
+            TimedDeadPush {
+                attempts: attempts.clone(),
+            },
+            || {
+                if std::mem::take(&mut first) {
+                    Received::Item((0, 0..10, Bytes::from_static(b"0123456789")))
+                } else {
+                    Received::Closed
+                }
+            },
+        );
+
+        let attempts = attempts.lock().unwrap();
+        assert_eq!(
+            attempts.len(),
+            2,
+            "one tolerated attempt and the one that ends"
+        );
+        let gap = attempts[1].saturating_duration_since(attempts[0]);
+        drop(attempts);
+        assert!(
+            gap >= retry_gap,
+            "the retry gap must not be shortened to `PUSH_POLL`: {gap:?} < {retry_gap:?}",
+        );
+        assert!(token.is_cancelled());
+    }
+
+    /// Records the instant of every flush attempt and fails transiently.
+    struct TimedDeadFlush {
+        attempts: Arc<Mutex<Vec<Instant>>>,
+    }
+
+    impl Pusher for TimedDeadFlush {
+        type Error = std::io::Error;
+
+        fn set_listener(&mut self, _: ProgressListener) {}
+
+        fn push(&mut self, _: &ProgressEntry, _: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            self.attempts.lock().unwrap().push(Instant::now());
+            Err(std::io::Error::other("dead flush"))
+        }
+    }
+
+    #[test]
+    fn a_flush_retry_gap_longer_than_push_poll_is_waited_out_in_full() {
+        // The same regression on the flush loop: the wait between two attempts
+        // is the whole `retry_gap`, not one `PUSH_POLL` slice.
+        let retry_gap = Duration::from_millis(700);
+        assert!(retry_gap > PUSH_POLL);
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let guard = FlushGuard::new();
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let ctx = Ctx {
+            tx: &tx,
+            clock: &clock,
+            token: &token,
+            watch_stop: &stop,
+            guard: &guard,
+            retry_gap,
+            // Zero disables the stall window so the wait is exactly `retry_gap`.
+            stall_timeout: Duration::ZERO,
+            // Tolerate the first zero-progress flush, end on the second.
+            max_unproductive_pushes: 1,
+        };
+        ctx.run(
+            TimedDeadFlush {
+                attempts: attempts.clone(),
+            },
+            || Received::Closed,
+        );
+
+        let attempts = attempts.lock().unwrap();
+        assert_eq!(
+            attempts.len(),
+            2,
+            "one tolerated attempt and the one that ends"
+        );
+        let gap = attempts[1].saturating_duration_since(attempts[0]);
+        drop(attempts);
+        assert!(
+            gap >= retry_gap,
+            "the flush retry gap must not be shortened to `PUSH_POLL`: {gap:?} < {retry_gap:?}",
         );
         assert!(token.is_cancelled());
     }
