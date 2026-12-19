@@ -140,10 +140,10 @@ made before it was introduced.
   `NoWork` while a smaller one was shareable — which deregistered the worker for
   good and shrank the pool permanently.
 - **`fast-steal`**: growth no longer classifies spawns: every spawn is
-  registered unconditionally, a worker that exited is skipped as a dead
-  registration and its unclaimed range is reclaimed by a later sweep, and growth
-  stops only at the target or when `waiting` is empty and no live cursor can be
-  split.
+  registered unconditionally; a dead registration is skipped by victim search
+  and still counted toward the target until a later sweep removes it and
+  reclaims its unclaimed range. Growth stops only at the target or when
+  `waiting` is empty and no live cursor can be split.
 - **`fast-pull`**: a failing flush stops when the stall window expires instead of
   sleeping a longer `retry_gap` past it.
 - **`fast-pull`**: a source that keeps delivering empty chunks no longer pins the
