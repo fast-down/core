@@ -922,11 +922,12 @@ mod tests {
     // uses in production — so out-of-order chunks are reordered into a
     // contiguous stream *before* `BufWriterPusher` coalesces them. On abort the
     // un-flushed buffer (CacheSeqPusher's BTreeMap + BufWriterPusher's BytesMut)
-    // is discarded, so the inner sink sees strictly less than the full source
-    // (the bare `MemPusher` test's `written <= source` would also pass if abort
-    // missed). Layering also removes the old flakiness: without `CacheSeqPusher`
-    // the interleaved concurrent writes were all non-contiguous and every piece
-    // was flushed straight through, so a slow abort could drain the whole source.
+    // is discarded, so the inner sink deterministically receives zero bytes (the
+    // bare `MemPusher` test's `written <= source` would also pass if a little
+    // data leaked out). Layering also removes the old flakiness: without
+    // `CacheSeqPusher` the interleaved concurrent writes were all non-contiguous
+    // and every piece was flushed straight through, so a slow abort could drain
+    // the whole source.
     // -------------------------------------------------------------------------
 
     /// A [`Puller`] that stalls for `delay` before yielding any data, so a test
@@ -1017,13 +1018,16 @@ mod tests {
             .await
             .expect("event loop hung after abort");
 
-        // Abort stops the download well before completion, so the inner sink
-        // must hold strictly less than the full source (some out-of-order runs
-        // may have been flushed, but completion is impossible after this abort).
+        // Abort on the first `Pushing`, before the driver flushes. Both
+        // reordering layers hold every byte un-flushed (high_watermark is
+        // source+1, so `CacheSeqPusher` never evicts and `BufWriterPusher`
+        // never flushes), so an abort discards them all and the inner sink
+        // deterministically receives zero bytes.
         let written = receive.lock().len();
-        assert!(
-            written < mock_data.len(),
-            "abort must stop before the full source is written (got {written} of {})",
+        assert_eq!(
+            written,
+            0,
+            "abort before any flush must discard the buffered bytes (got {written} of {})",
             mock_data.len()
         );
     }
