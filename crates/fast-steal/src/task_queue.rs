@@ -5155,6 +5155,39 @@ mod tests {
         assert_eq!(q.inner.lock().running.len(), 2);
     }
 
+    /// A healthy shrink needs no executor: the kept workers are alive, so the
+    /// pool is already at the target after the second sweep and the call returns
+    /// `Some(())` after aborting and parking the surplus workers.
+    #[test]
+    fn set_threads_healthy_shrink_without_executor_succeeds() {
+        let ex = SyncExecutor::new();
+        let q = TaskQueue::new([0..10, 20..30, 40..50].into_iter());
+        q.set_threads(3, 1, Some(&ex)).unwrap();
+        assert_eq!(q.inner.lock().running.len(), 3);
+
+        assert!(
+            q.set_threads::<SyncExecutor>(2, 1, None).is_some(),
+            "a shrink that keeps two live workers needs no executor"
+        );
+        assert_eq!(ex.aborted(), [2], "only the surplus worker is aborted");
+        assert_eq!(
+            ex.slots.lock().unwrap().len(),
+            3,
+            "the shrink spawned no replacement"
+        );
+        {
+            let guard = q.inner.lock();
+            assert_eq!(guard.running.len(), 2);
+            let mut running: Vec<_> = guard.running.iter().map(|(task, _)| task.get()).collect();
+            running.sort_by_key(|r| r.start);
+            assert_eq!(running, [0..10, 20..30]);
+            let waiting: Vec<_> = guard.waiting.iter().map(Task::get).collect();
+            assert_eq!(waiting.len(), 1, "the aborted worker's range is parked");
+            assert_eq!(waiting[0], 40..50);
+        }
+        assert_eq!(all_ranges(&q), [0..10, 20..30, 40..50]);
+    }
+
     /// An executor that drops its `ArmedTask` inline and then panics, exactly as a
     /// runtime that fails mid-spawn would. It panics on the `panic_on`-th call;
     /// every other call stores the task and returns a handle normally.
