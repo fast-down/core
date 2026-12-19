@@ -670,7 +670,16 @@ impl<H: Handle> TaskQueue<H> {
     ///   its range stranded behind a dead registration, with the last live worker
     ///   deregistered next to it. A sweep that only dropped a dead registration
     ///   without reclaiming anything is not retried -- it cannot make a cursor
-    ///   splittable or shareable, since every search skips dead entries.
+    ///   splittable or shareable, since every search skips dead entries -- but the
+    ///   caller's cached index is refreshed first, so retirement removes the
+    ///   caller's own registration rather than a shifted live one. That sweep
+    ///   narrows the window but cannot close it: a peer that dies after its last
+    ///   liveness read, but before the caller's registration is removed, still
+    ///   leaves a dead entry (and its unclaimed range) behind with no live worker
+    ///   left to sweep it. The range then waits for the next
+    ///   [`add`](TaskQueue::add) or [`set_threads`](TaskQueue::set_threads); a
+    ///   caller that must not end a session with unreclaimed work should grow the
+    ///   pool once more after the last worker reports `NoWork`.
     /// - [`Unregistered`](StealOutcome::Unregistered): no registration has this
     ///   `ArmedTask`'s identity. That is a worker that has already left (a
     ///   previous `NoWork`, a shrink, a liveness sweep), or a value the queue
@@ -769,23 +778,57 @@ impl<H: Handle> TaskQueue<H> {
             // and the drain at the top of this very round left it empty. Retrying
             // there would search exactly the same live state and find nothing.
             //
+            // Removing a registration still shifts every later entry left, so the
+            // cached `worker_idx` stops naming the caller even when nothing was
+            // reclaimed. Re-find it whenever the sweep shrank `running`: the
+            // retire path below removes `worker_idx`, and a stale one silently
+            // deregisters whichever live worker shifted into that slot (losing its
+            // unclaimed range), or removes nothing at all when the index is past
+            // the end (`VecDeque::remove` returns `None`), leaving the caller
+            // registered after it reported `NoWork`.
+            // `reclaimed` decides only whether to search again, never whether the
+            // index is still valid.
+            //
             // Termination: each retry is paid for by one sweep that reclaimed, and
             // a reclaim requires removing at least one dead registration from
             // `running`. `running.len()` only shrinks while this lock is held
             // (nothing can push), so the number of retries is bounded by the
             // number of reclaims, which is bounded by the `running.len()` seen
             // when the loop was entered.
-            if !guard.sweep_dead() {
+            let before = guard.running.len();
+            let reclaimed = guard.sweep_dead();
+            if guard.running.len() == before {
+                // Nothing was removed: the cached index is still valid and no new
+                // work can exist.
                 break;
             }
+            // At least one registration was removed, so entries after it shifted
+            // left and `worker_idx` is stale. Re-find it before the retire path
+            // can use it.
             let Some(idx) = guard
                 .running
                 .iter()
                 .position(|(registered, _)| registered.same_identity(task.as_task()))
             else {
-                return StealOutcome::Unregistered;
+                // Unreachable: the caller's alive flag is owned by the `ArmedTask`
+                // it passed in, and `sweep_dead` only removes dead registrations.
+                // Answering `Unregistered` here would also be wrong -- the reclaim
+                // above may already have moved this caller's remainder into
+                // `waiting`, while `Unregistered` promises `*task` was untouched.
+                // Retiring by index is unsafe too: `worker_idx` may now name a
+                // shifted live entry, so report `NoWork` without touching
+                // `running`.
+                debug_assert!(false, "a live caller's registration vanished");
+                return StealOutcome::NoWork;
             };
             worker_idx = idx;
+            if !reclaimed {
+                // Only empty/dead registrations were dropped: no cursor became
+                // splittable or shareable (the searches skip dead entries) and
+                // `waiting` was drained at the top of this round, so another
+                // search would find nothing.
+                break;
+            }
         }
         guard.running.remove(worker_idx);
         StealOutcome::NoWork
@@ -4193,6 +4236,114 @@ mod tests {
         assert!(guard.waiting.is_empty());
         drop(guard);
         assert!(!peer_registration.is_alive(), "the mid-call kill happened");
+    }
+
+    /// The retire sweep can remove a dead registration without reclaiming
+    /// anything: the peer already claimed its whole range before exiting, so
+    /// `take` on its cursor returns `None` and `sweep_dead` reports `false`.
+    /// The removal still shifts the caller's entry left. The cached index must
+    /// be refreshed even though no retry is needed, or retirement silently
+    /// removes nothing when the stale index is past the end of `running`
+    /// (`VecDeque::remove` returns `None`), leaving the caller registered after
+    /// it reported `NoWork`.
+    #[test]
+    fn a_retire_after_an_empty_dead_registration_removes_the_caller() {
+        let q: TaskQueue<KeepHandle> = TaskQueue::new(core::iter::empty());
+        let peer = ArmedTask::new(200..210);
+        let peer_registration = peer.handle();
+        // The peer claimed its whole range and is about to exit: its cursor is
+        // empty, so the retire sweep drops the registration and reclaims nothing.
+        assert_eq!(peer_registration.take(), Some(200..210));
+        let mut caller = ArmedTask::new(0..0);
+        {
+            let mut guard = q.inner.lock();
+            guard
+                .running
+                .push_back((peer_registration.clone(), KeepHandle));
+            guard.running.push_back((caller.handle(), KeepHandle));
+        }
+        // Kill the peer in the window between the entry sweep and the retire
+        // sweep: the entry sweep saw it alive, and every search skips it.
+        let mut peer = Some(peer);
+        q.set_after_sweep_hook(Box::new(move || drop(peer.take())));
+
+        assert_eq!(
+            q.steal(&mut caller, 1, 1),
+            StealOutcome::NoWork,
+            "nothing is stealable: the peer's cursor is empty"
+        );
+        let guard = q.inner.lock();
+        assert!(
+            guard.running.is_empty(),
+            "the sweep dropped the peer and retirement dropped the caller"
+        );
+        assert!(guard.waiting.is_empty(), "no range was reclaimed");
+        drop(guard);
+        assert!(!peer_registration.is_alive(), "the mid-call kill happened");
+    }
+
+    /// The dangerous shape of the same stale index: a live worker sits *after*
+    /// the caller, so the shifted stale index lands on that worker instead of
+    /// running past the end. Retiring with the cached index silently
+    /// deregisters it, and the queue loses track of its unclaimed range; no
+    /// later sweep can reclaim it.
+    #[test]
+    fn a_retire_after_an_empty_dead_registration_keeps_a_live_worker() {
+        let q: TaskQueue<KeepHandle> = TaskQueue::new(core::iter::empty());
+        // Three registrations: [dead peer, caller, live peer]. The dead peer's
+        // cursor is empty, so the retire sweep removes it but reclaims nothing.
+        let dead_peer = ArmedTask::new(200..210);
+        let dead_peer_registration = dead_peer.handle();
+        assert_eq!(dead_peer_registration.take(), Some(200..210));
+        let mut caller = ArmedTask::new(0..0);
+        let live_peer = ArmedTask::new(300..400);
+        let live_peer_registration = live_peer.handle();
+        {
+            let mut guard = q.inner.lock();
+            guard
+                .running
+                .push_back((dead_peer_registration.clone(), KeepHandle));
+            guard.running.push_back((caller.handle(), KeepHandle));
+            guard
+                .running
+                .push_back((live_peer_registration.clone(), KeepHandle));
+        }
+        // Kill the dead peer only after the entry sweep: it was alive when that
+        // sweep ran, and every search below skips it.
+        let mut dead_peer = Some(dead_peer);
+        q.set_after_sweep_hook(Box::new(move || drop(dead_peer.take())));
+
+        // `min_chunk_size = u64::MAX` and `max_speculative = 1` leave the live
+        // peer's 100 units unsplittable and unshareable, so the caller finds no
+        // work and reaches the retire path with the live peer still registered.
+        assert_eq!(
+            q.steal(&mut caller, u64::MAX, 1),
+            StealOutcome::NoWork,
+            "nothing is stealable under this min_chunk_size / cap"
+        );
+        let guard = q.inner.lock();
+        assert_eq!(
+            guard.running.len(),
+            1,
+            "only the live peer stays registered"
+        );
+        assert!(
+            guard.running[0].0.same_identity(&live_peer_registration),
+            "the retire path must remove the caller, not the shifted live peer"
+        );
+        assert!(
+            !guard
+                .running
+                .iter()
+                .any(|(registered, _)| registered.same_identity(caller.as_task())),
+            "the caller's own registration is the one that was retired"
+        );
+        assert!(guard.waiting.is_empty(), "no range was reclaimed");
+        drop(guard);
+        assert!(
+            !dead_peer_registration.is_alive(),
+            "the mid-call kill happened"
+        );
     }
 
     /// `add` reaps a dead registration too, so a task added after a worker
