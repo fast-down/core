@@ -47,6 +47,12 @@ made before it was introduced.
 
 ### Changed
 
+- **`fast-pull`**: `multi::DownloadOptions` is no longer generic over its
+  `download_chunks` iterator, and `download_multi` no longer carries the
+  iterator type parameter. `download_chunks` is now a `Vec<ProgressEntry>`, so
+  callers that passed an iterator must collect it first (`vec![..]`,
+  `Vec::new()`, or `.collect()`). This is a breaking change for code that named
+  `DownloadOptions<I>` or passed a non-`Vec` iterator.
 - **`fast-down-api`**: `Ready`'s `resp` field is now private; a new `resp()`
   accessor returns the same live prefetch `reqwest::Response`. This is a
   breaking change for code that read or moved the field directly.
@@ -110,6 +116,21 @@ made before it was introduced.
 
 ### Fixed
 
+- **`fast-pull`**: a server `Retry-After` can only extend, never shorten, the
+  configured `retry_gap`; `Retry-After: 0` no longer removes a configured
+  backoff and turns retries into a hot loop. `fast-down-api`'s prefetch retry
+  applies the same lower bound.
+- **`fast-pull`**: the write driver's push and flush retry waits observe
+  cancellation at least every `PUSH_POLL`, and each supervisor cancels the
+  session when the runtime drops it. Shutting down a runtime no longer waits
+  out a long `retry_gap` or hangs on a retrying final flush.
+- **`fast-pull`**: a panicking `Prefetched` destructor in the multi engine is
+  caught by its release guard: the session is cancelled before the panic
+  escapes, the panic is re-raised on a normal return, and swallowed when the
+  thread is already unwinding so it cannot abort the process.
+- **`fast-pull`**: an irrecoverable stream error that exhausts the attempt
+  budget ends the session immediately instead of sleeping the whole
+  `retry_gap` first.
 - **`fast-steal`**: the liveness sweep no longer leaves a worker that died
   between its two reads registered as a zombie. It repeats until one snapshot
   finds no dead entry, so the pool count it feeds is right and the reclaimed
