@@ -54,9 +54,12 @@ pub enum StealOutcome {
     /// is leaving), and that is permanent: no later call re-registers *this*
     /// worker, and `steal` reports [`Unregistered`](StealOutcome::Unregistered)
     /// for the same `ArmedTask` from then on. Only a later
-    /// [`set_threads`](TaskQueue::set_threads) puts work back in motion, and the
-    /// worker it needs is a **new** one spawned through
-    /// [`Executor::execute`](crate::Executor::execute).
+    /// [`set_threads`](TaskQueue::set_threads) can restart or top up the pool,
+    /// and the worker it spawns through
+    /// [`Executor::execute`](crate::Executor::execute) is a **new** one. Any
+    /// live worker still in the pool can pick up work added later by
+    /// [`add`](TaskQueue::add) on its next [`steal`](TaskQueue::steal); only
+    /// when no live worker remains must the caller wait for `set_threads`.
     NoWork,
     /// The queue holds no registration for the identity of the `ArmedTask` the
     /// caller passed: the worker is not registered (never was, or has already

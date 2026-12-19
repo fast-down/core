@@ -206,8 +206,11 @@ so an await between the claim and the publish lets an abort truncate it.
   split or take another sharer. It is deregistered as a side effect (it is
   leaving), and that is
   permanent: no later call re-registers that worker. Only a later
-  [`TaskQueue::set_threads`] gets work moving again, and it does so by spawning a
-  **new** worker through `Executor::execute`.
+  [`TaskQueue::set_threads`] can restart or top up the pool, by spawning a
+  **new** worker through `Executor::execute`. If a live worker remains in the
+  pool, work added later with [`TaskQueue::add`] can be picked up on that
+  worker's next `steal`; only when no live worker remains must the caller wait
+  for `set_threads`.
 - `StealOutcome::Unregistered` — no registration has the identity of the
   `ArmedTask` passed: the worker has already left (a failed steal, a shrink,
   `cancel_task`, a liveness sweep), or the value was never handed out. No live
@@ -265,5 +268,6 @@ size, and an optional executor:
   `waiting` drain and every split, so it must not re-enter the queue.
 
 [`ArmedTask::safe_add_start`]: https://docs.rs/fast-steal/latest/fast_steal/struct.ArmedTask.html#method.safe_add_start
+[`TaskQueue::add`]: https://docs.rs/fast-steal/latest/fast_steal/struct.TaskQueue.html#method.add
 [`TaskQueue::steal`]: https://docs.rs/fast-steal/latest/fast_steal/struct.TaskQueue.html#method.steal
 [`TaskQueue::set_threads`]: https://docs.rs/fast-steal/latest/fast_steal/struct.TaskQueue.html#method.set_threads
