@@ -28,7 +28,7 @@ pub use cache::seq::CacheSeqPusher;
 pub use engine::{multi, single};
 
 #[cfg(feature = "file")]
-pub use pusher::cache_std::CacheFilePusher;
+pub use pusher::cache_file::CacheFilePusher;
 pub use pusher::mem::MemPusher;
 #[cfg(feature = "file")]
 pub use pusher::mmap::MmapFilePusher;
