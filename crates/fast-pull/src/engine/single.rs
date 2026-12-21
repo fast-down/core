@@ -11,17 +11,14 @@
 //! feeds the write driver in order.
 
 use crate::engine;
-use crate::engine::write::{self, PUSH_POLL, Received};
-use crate::session::clock::ProgressClock;
-use crate::session::panic::{ArmedFuture, CatchUnwindDrop, CompletionGuard, PanicGuard};
-use crate::session::watch::{FlushGuard, spawn_stall_watch};
-use crate::{DownloadResult, Event, ProgressEntry, Puller, Pusher, multi::TokioExecutor};
+use crate::engine::wait::PUSH_POLL;
+use crate::engine::write::Received;
+use crate::session::assembly::{self, SessionParts};
+use crate::session::panic::{ArmedFuture, CatchUnwindDrop, CompletionGuard};
+use crate::{DownloadResult, ProgressEntry, Puller, Pusher, multi::TokioExecutor};
 use bytes::Bytes;
 use core::time::Duration;
-use crossfire::{RecvTimeoutError, mpmc, spsc};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use tokio_util::sync::CancellationToken;
+use crossfire::{RecvTimeoutError, spsc};
 
 /// Options for a single-threaded download.
 ///
@@ -33,15 +30,15 @@ pub struct DownloadOptions {
     ///
     /// [`Duration::ZERO`] disables the backoff: a failed pull or push is retried
     /// immediately, as fast as the loop can spin. Combined with a zero
-    /// [`stall_timeout`](Self::stall_timeout), which turns the watchdog off, and
-    /// a zero [`max_unproductive_attempts`](Self::max_unproductive_attempts), a
-    /// puller that fails permanently leaves the session with no terminating
+    /// [`stall_timeout`](Self::stall_timeout), which turns the stall timer off,
+    /// and a zero [`max_unproductive_attempts`](Self::max_unproductive_attempts),
+    /// a puller that fails permanently leaves the session with no terminating
     /// condition, and the unbounded event channel grows at memory speed for as
     /// long as the caller does not drain it. `max_unproductive_attempts` counts
     /// only attempts that *end* (an irrecoverable stream error, a failed request,
     /// or an early clean end); a stream that keeps returning a **recoverable**
     /// error is retried on the same stream after this gap and is never counted,
-    /// so a zero gap spins there until the watchdog or the caller stops it. A
+    /// so a zero gap spins there until the stall timer or the caller stops it. A
     /// sink that rejects push after push without accepting a byte is bounded by
     /// [`max_unproductive_pushes`](Self::max_unproductive_pushes) instead;
     /// setting that to `0` too leaves a permanently failing sink unbounded as
@@ -77,31 +74,31 @@ pub struct DownloadOptions {
     /// `stall_timeout` has to exceed the time to first byte (DNS, connect, TLS),
     /// or the first request is killed before it can deliver anything.
     ///
-    /// The watchdog observes this wall-clock window for the whole session,
-    /// including a `push` call that is blocked inside the sink: there is no
-    /// cancellation point inside the sink, so the call runs to completion, but a
-    /// single `push` that outlives the window is judged stalled — even if it
-    /// later returns `Ok`, the driver sees the cancelled session on its next
-    /// step and abandons it without flushing. Only the final flush is protected
-    /// from the watchdog (entering it claims the session and stops the
-    /// watchdog), and its own window is consulted only between attempts: a
-    /// `flush` that is already executing is waited out and only its result is
-    /// judged.
+    /// The supervisor's stall timer observes this wall-clock window for the
+    /// whole session, including a `push` call that is blocked inside the sink:
+    /// there is no cancellation point inside the sink, so the call runs to
+    /// completion, but a single `push` that outlives the window is judged
+    /// stalled — even if it later returns `Ok`, the driver sees the cancelled
+    /// session on its next step and abandons it without flushing. Only the final
+    /// flush is protected from the stall timer (entering it claims the session
+    /// and clears the timer), and its own window is consulted only between
+    /// attempts: a `flush` that is already executing is waited out and only its
+    /// result is judged.
     ///
     /// Retrying a final flush is bounded by the same window, but the window
     /// starts at the first failure after the last beat rather than at the last
     /// progress itself: every beat restarts it, so a flush whose sink reports
     /// the bytes it persists is never cut off; only a flush that reports nothing
-    /// is abandoned after `stall_timeout`, reporting [`Event::Stalled`] exactly
-    /// like the watchdog does. When this window is disabled, a flush that keeps
-    /// failing without moving anything is still bounded by
+    /// is abandoned after `stall_timeout`, reporting [`crate::Event::Stalled`] exactly
+    /// like the stall timer does. When this window is disabled, a flush that
+    /// keeps failing without moving anything is still bounded by
     /// [`max_unproductive_pushes`](Self::max_unproductive_pushes); with both
     /// disabled it retries until the caller aborts.
     ///
     /// [`Duration::ZERO`] disables the guard. A nonzero timeout arms the
-    /// watchdog task's tokio timer, so the runtime must have a time driver
-    /// enabled (`enable_time` or `enable_all`); a zero timeout spawns no
-    /// watchdog and needs none.
+    /// supervisor's stall timer, so the runtime must have a time driver enabled
+    /// (`enable_time` or `enable_all`); a zero timeout never constructs a timer
+    /// and needs none.
     pub stall_timeout: Duration,
     /// How many consecutive unproductive restarts are tolerated before the
     /// session is cancelled.
@@ -117,9 +114,8 @@ pub struct DownloadOptions {
     /// forever. After `max` consecutive unproductive restarts, the session
     /// stays alive for one more attempt; when *that* one also makes no progress
     /// the session is cancelled and `is_aborted()` reports the truncated
-    /// download. `1` therefore means "one retry", and the `fast-down-api`
-    /// crate's `Config::max_unproductive_attempts` default allows three. (This
-    /// type has no `Default`, so the value has no default of its own.)
+    /// download. `1` therefore means "one retry". (This type has no `Default`,
+    /// so the value has no default of its own.)
     ///
     /// `0` disables this bound: the restarts are then limited only by
     /// [`stall_timeout`](Self::stall_timeout), which a source that delivers
@@ -140,7 +136,6 @@ pub struct DownloadOptions {
     /// the next" rule as [`max_unproductive_attempts`](Self::max_unproductive_attempts),
     /// applied to pushes and flush attempts instead of pull restarts.
     ///
-    /// `fast-down-api`'s `Config::max_unproductive_pushes` defaults to three.
     /// This is a new bound, not a preserved one: before the option existed this
     /// engine did not bound rejected pushes at all, so a sink that rejected
     /// everything was retried until [`stall_timeout`](Self::stall_timeout) or a
@@ -221,9 +216,8 @@ pub struct DownloadOptions {
 /// # Panics
 ///
 /// Must be called from within a tokio runtime: the pull task, the supervisor
-/// and (unless [`stall_timeout`](DownloadOptions::stall_timeout) is
-/// [`Duration::ZERO`]) the stall watchdog are `tokio::spawn`ed, and the push
-/// driver runs on `spawn_blocking`. All of those panic outside a runtime.
+/// and the push driver (`spawn_blocking`) are spawned, and all of those panic
+/// outside a runtime.
 ///
 /// Any nonzero timeout or backoff ([`retry_gap`](DownloadOptions::retry_gap),
 /// [`stall_timeout`](DownloadOptions::stall_timeout)) uses `tokio::time`
@@ -245,25 +239,13 @@ pub fn download_single<R: Puller, W: Pusher>(
     // `Prefetched::drop` would abort the process. It is disarmed when the value
     // moves into the pull future.
     let prefetched = CatchUnwindDrop::new(prefetched);
-    let token = CancellationToken::new();
-    let session_completed = Arc::new(AtomicBool::new(false));
-    let (tx, event_chain) = mpmc::unbounded_async();
-    let clock = Arc::new(ProgressClock::new());
-    let watch_stop = CancellationToken::new();
-    // Shared with the watchdog: the final flush and a stall decision are
-    // mutually exclusive (see [`FlushGuard`]).
-    let flush_guard = Arc::new(FlushGuard::new());
-    pusher.set_listener({
-        let tx = tx.clone();
-        let clock = clock.clone();
-        Box::new(move |p| {
-            let _ = tx.send(Event::PushProgress(p));
-            // A slow-but-moving sink must not trip the stall guard, and the
-            // write driver reads the separate push stamp to tell this report
-            // from a pull-side beat.
-            clock.push_beat();
-        })
-    });
+    let SessionParts {
+        control,
+        event_chain,
+        token,
+        tx,
+        clock,
+    } = assembly::session_parts::<R::Error, W::Error, W>(&mut pusher, options.stall_timeout);
 
     // The channel asserts `1 <= capacity <= u32::MAX` (and normalises 0 to 1),
     // but its upper bound is not a sensible option bound: every slot is
@@ -271,56 +253,20 @@ pub fn download_single<R: Puller, W: Pusher>(
     // the crate's own limit instead; see `MAX_PUSH_QUEUE_SLOTS`.
     let push_queue_cap = engine::push_queue_slots(options.push_queue_cap);
     let (tx_push, rx_push) = spsc::bounded_async_blocking::<(ProgressEntry, Bytes)>(push_queue_cap);
-    let push_thread = Arc::new(std::sync::OnceLock::new());
-    let push_handle = tokio::task::spawn_blocking({
-        let push_thread = push_thread.clone();
-        let token = token.clone();
-        let watch_stop = watch_stop.clone();
-        let tx = tx.clone();
-        let clock = clock.clone();
-        let flush_guard = flush_guard.clone();
-        let session_completed = session_completed.clone();
-        move || {
-            let _ = push_thread.set(std::thread::current());
-            // The write driver's own panic guard. A panic here must abort the
-            // session *before* this closure's captured `tx` drops: once the
-            // final flush runs every worker is gone, so that `tx` is one of the
-            // last two strong senders and the event channel closes during this
-            // unwind. The supervisor only sees the `JoinHandle` error after the
-            // blocking task completes, which is strictly later, so without this
-            // guard `is_aborted()` still reads `false` when the caller's drain
-            // observes the close. Body locals drop before the closure's
-            // captures, so the cancel lands first. On a normal return the guard
-            // is a no-op, because `Drop` only cancels while panicking.
-            let _panic_guard = PanicGuard(token.clone());
-            let completed = write::Ctx {
-                tx: &tx,
-                clock: &clock,
-                token: &token,
-                watch_stop: &watch_stop,
-                guard: &flush_guard,
-                retry_gap: options.retry_gap,
-                stall_timeout: options.stall_timeout,
-                max_unproductive_pushes: options.max_unproductive_pushes,
-            }
-            .run(pusher, || match rx_push.recv_timeout(PUSH_POLL) {
-                Ok((spin, data)) => Received::Item((ID, spin, data)),
-                Err(RecvTimeoutError::Timeout) => Received::Timeout,
-                Err(RecvTimeoutError::Disconnected) => Received::Closed,
-            });
-            // Mark the session complete after the final flush succeeded and
-            // before the captured `tx` drops and closes the channel. The caller
-            // can drain and return, then drop the runtime while the supervisor
-            // has not observed the completed handles yet; its completion guard
-            // checks this flag so a finished download stays complete.
-            if completed {
-                session_completed.store(true, Ordering::Release);
-            }
-        }
-    });
+    let (push_handle, push_thread) = assembly::spawn_write_driver(
+        control.clone(),
+        tx.clone(),
+        pusher,
+        move || match rx_push.recv_timeout(PUSH_POLL) {
+            Ok((spin, data)) => Received::Item((ID, spin, data)),
+            Err(RecvTimeoutError::Timeout) => Received::Timeout,
+            Err(RecvTimeoutError::Disconnected) => Received::Closed,
+        },
+        options.retry_gap,
+        options.max_unproductive_pushes,
+        |_| (),
+    );
 
-    let pull_clock = clock.clone();
-    let watch_tx = tx.clone();
     let pull_token = token.clone();
     let inner_guard_token = pull_token.clone();
     // The outer guard is armed before the spawn and owned by `ArmedFuture`,
@@ -333,21 +279,19 @@ pub fn download_single<R: Puller, W: Pusher>(
     let pull_handle = tokio::spawn(ArmedFuture::new(pull_guard, async move {
         // An attempt that fails irrecoverably restarts from byte 0, so a
         // puller that always delivers the same prefix and then fails would
-        // repeat forever: every delivered chunk beats the stall watchdog,
-        // which therefore never fires. `Sequential` counts the attempts
-        // that fail to get further than the best one so far and ends the
-        // session once they pile up; `max_unproductive_attempts` of `0`
-        // keeps the old retry-forever behaviour and leaves the stall
-        // watchdog as the only bound.
+        // repeat forever: every delivered chunk beats the stall clock, which
+        // therefore never fires. The pull policy counts the attempts that fail
+        // to get further than the best one so far and ends the session once
+        // they pile up; `max_unproductive_attempts` of `0` keeps the old
+        // retry-forever behaviour and leaves the stall timer as the only bound.
         let mut mode = engine::Mode::Sequential(engine::Sequential {
             puller: CatchUnwindDrop::with_token(puller, pull_token.clone()),
             prefetched: CatchUnwindDrop::with_token(prefetched, pull_token.clone()),
             tx,
             tx_push,
-            clock: pull_clock,
+            clock,
             token: pull_token,
-            retry_gap: options.retry_gap,
-            attempts: engine::Attempts::new(options.max_unproductive_attempts),
+            policy: engine::PullPolicy::new(options.max_unproductive_attempts, options.retry_gap),
             downloaded: 0,
         });
         // A body-local guard declared after `mode` cancels before the mode
@@ -359,67 +303,9 @@ pub fn download_single<R: Puller, W: Pusher>(
         completion_guard.complete();
     }));
 
-    tokio::spawn({
-        let token = token.clone();
-        let supervisor_guard = CompletionGuard::supervising(token.clone(), session_completed);
-        ArmedFuture::new(supervisor_guard, async move {
-            let mut pull_handle = pull_handle;
-            let mut push_handle = push_handle;
-            let mut pull_done = false;
-            let mut push_done = false;
-            // Watch both sides. The push driver is the only sink for pulled
-            // bytes, and a panicking pull task drops its queue sender on the
-            // way out: the driver would then flush and report a clean end for
-            // a download that never finished. Either death must cancel the
-            // session instead, which `is_aborted()` exposes to the caller.
-            // The loop keeps waiting for the push side after a clean pull so
-            // a later push panic is still caught; `biased` reports a
-            // simultaneous pull panic before the driver's clean return can
-            // mask it.
-            let failed = loop {
-                tokio::select! {
-                    biased;
-                    res = &mut pull_handle, if !pull_done => {
-                        pull_done = true;
-                        if res.is_err() {
-                            break true;
-                        }
-                    }
-                    res = &mut push_handle, if !push_done => {
-                        push_done = true;
-                        if res.is_err() {
-                            break true;
-                        }
-                    }
-                    () = token.cancelled() => break false,
-                }
-                if pull_done && push_done {
-                    break false;
-                }
-            };
-            if failed {
-                token.cancel();
-            }
-            // Always drop the pull task. The push driver may win the race
-            // above by returning as soon as it sees the cancelled token, and
-            // the pull task owns the event sender: leaving it detached would
-            // keep the stream open and hang the caller's drain loop. Aborting
-            // an already finished task is a no-op.
-            pull_handle.abort();
-            if let Some(t) = push_thread.get() {
-                t.unpark();
-            }
-        })
-    });
-    spawn_stall_watch(
-        &watch_tx,
-        token.clone(),
-        watch_stop,
-        clock,
-        options.stall_timeout,
-        flush_guard.clone(),
-    );
-    DownloadResult::with_guard(event_chain, None, token, None, flush_guard)
+    let _supervisor =
+        assembly::spawn_supervisor(control.clone(), Some(pull_handle), push_handle, push_thread);
+    DownloadResult::with_control(event_chain, None, token, None, control)
 }
 
 #[cfg(test)]
@@ -427,6 +313,7 @@ mod tests {
     #![allow(clippy::cast_possible_truncation)]
     use super::*;
     use crate::BufWriterPusher;
+    use crate::Event;
     use crate::utils::testkit::{FailingSink, FlushPanickingSink};
     use crate::{
         MemPusher, Merge, ProgressEntry,
@@ -995,7 +882,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_single_push_error_retries() {
-        // A failing inner push is retried after `park_until`.
+        // A failing inner push is retried after `Waiter::park`.
         let mock_data = build_mock_data(3 * 1024);
         let puller = MockPuller::new(&mock_data);
         let sink = FlakySink::new();
@@ -1020,7 +907,7 @@ mod tests {
     #[tokio::test]
     async fn test_single_a_dead_sink_ends_the_session() {
         // A sink that rejects every chunk must not be retried forever. With a
-        // zero retry gap and the stall watchdog off, the unproductive-push bound
+        // zero retry gap and the stall timer off, the unproductive-push bound
         // is the only thing that can end the session; it must end it as an
         // aborted download, with a bounded number of events and no flush.
         let mock_data = build_mock_data(1024);
@@ -1100,7 +987,7 @@ mod tests {
     #[tokio::test]
     async fn test_single_push_bound_zero_does_not_stop_a_dead_sink() {
         // `0` disables only the sink bound. A retry gap lets the test observe
-        // more pushes than the default bound would allow, then abort.
+        // more pushes than the configured bound would allow, then abort.
         let mock_data = build_mock_data(1024);
         let puller = MockPuller::new(&mock_data);
         let result = download_single(
@@ -1132,7 +1019,7 @@ mod tests {
         .expect("with the push bound off only the test's abort ends the session");
         assert!(
             aborted_by_test && push_errors >= 5,
-            "`0` must not impose the default bound, saw {push_errors} pushes"
+            "`0` must not impose any bound, saw {push_errors} pushes"
         );
         assert!(result.is_aborted());
     }
@@ -1217,7 +1104,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_single_flush_error_retries() {
-        // A failing inner flush is retried after `park_until`.
+        // A failing inner flush is retried after `Waiter::park`.
         let mock_data = build_mock_data(3 * 1024);
         let puller = MockPuller::new(&mock_data);
         let sink = FlakySink::new();
@@ -1274,7 +1161,7 @@ mod tests {
         // `retry_gap = ZERO` must not turn the final flush into a busy loop: the
         // retries are floored at a millisecond, so collecting a fixed number of
         // them takes measurable time. Measuring the floor directly keeps the
-        // test independent of when the stall watchdog happens to fire. The
+        // test independent of when the stall timer happens to fire. The
         // zero-progress bound is disabled here so the retries are not cut off
         // before the sample is collected.
         let mock_data = build_mock_data(1024);
@@ -1338,7 +1225,7 @@ mod tests {
         // A flush that keeps failing must end the session after the stall
         // window instead of retrying forever. The zero-progress bound is
         // disabled here so this covers the window, not the other bound. The
-        // window is a full second so a loaded machine cannot trip the watchdog
+        // window is a full second so a loaded machine cannot trip the stall timer
         // before the flush starts (the assertion below is about the flush being
         // reported, not about timing).
         let mock_data = build_mock_data(3 * 1024);
@@ -1372,7 +1259,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_single_failing_flush_is_bounded_with_the_watchdog_disabled() {
+    async fn test_single_failing_flush_is_bounded_with_the_stall_timer_disabled() {
         // Regression: with `stall_timeout == 0` a non-permanent flush error used
         // to retry every millisecond forever, so the write thread never returned
         // and the event channel never closed. The zero-progress bound must end
@@ -1405,7 +1292,7 @@ mod tests {
             }
         })
         .await
-        .expect("a failing flush must end even with the watchdog disabled");
+        .expect("a failing flush must end even with the stall timer disabled");
         assert_eq!(
             flush_errors, 4,
             "three failures are tolerated and the fourth ends the session"
@@ -1553,7 +1440,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn abort_wakes_a_driver_parked_in_the_retry_gap() {
-        // The write driver waits out a failed push with `park_until`, which
+        // The write driver waits out a failed push with `Waiter::park`, which
         // re-checks the token at least every `PUSH_POLL` and otherwise keeps the
         // full deadline. A huge gap must not delay `abort()`: the supervisor
         // unparks the driver, which then observes the token without waiting for
@@ -1600,7 +1487,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn abort_wakes_a_driver_parked_in_the_flush_retry_gap() {
         // The flush loop parks for `retry_gap` between attempts with
-        // `park_until`, exactly like the push loop: it re-checks the token at
+        // `Waiter::park`, exactly like the push loop: it re-checks the token at
         // least every `PUSH_POLL` and keeps the deadline otherwise. With a 60 s
         // gap, no stall window and no zero-progress bound, the supervisor's
         // unpark wakes the driver as soon as `abort()` cancels the token instead
@@ -1649,7 +1536,7 @@ mod tests {
     #[tokio::test]
     async fn test_single_repeated_truncated_attempts_abort_the_session() {
         // Every attempt delivers the same 1 KiB prefix and then fails
-        // irrecoverably. Each delivered chunk beats the stall watchdog, so the
+        // irrecoverably. Each delivered chunk beats the stall timer, so the
         // session used to restart from byte 0 forever; the unproductive-attempt
         // guard must end it instead.
         let mock_data = build_mock_data(4 * 1024);
@@ -1934,7 +1821,7 @@ mod tests {
     #[tokio::test]
     async fn test_single_failed_pull_requests_count_towards_the_bound() {
         // A request that never yields a stream used to be retried forever, so
-        // with the stall watchdog disabled the session could never end. It must
+        // with the stall timer disabled the session could never end. It must
         // count as an unproductive attempt like any other.
         let attempts = Arc::new(AtomicUsize::new(0));
         let puller = PullErrAlwaysPuller {
@@ -2131,7 +2018,7 @@ mod tests {
     #[tokio::test]
     async fn test_single_unproductive_attempts_zero_disables_the_bound() {
         // `0` keeps retrying: the guard never cancels, so the session is still
-        // restarting after more attempts than the default bound allows.
+        // restarting after more attempts than the configured bound allows.
         let mock_data = build_mock_data(4 * 1024);
         let attempts = Arc::new(AtomicUsize::new(0));
         let puller = AlwaysTruncatedPuller {
@@ -2387,7 +2274,7 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // The stall watchdog (FluxDown-style #545).
+    // The stall timeout (FluxDown-style #545).
     // -------------------------------------------------------------------------
 
     use crate::{PullResult, PullStream};
@@ -2515,7 +2402,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_single_slow_listenerless_sink_is_not_stalled() {
-        // The watchdog must not depend on the sink forwarding `set_listener`:
+        // The stall timer must not depend on the sink forwarding `set_listener`:
         // this sink keeps the default no-op. Every single write finishes well
         // inside the stall window, but draining the whole queue takes several
         // windows, so only the write side's own progress keeps the session alive.
@@ -2559,7 +2446,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_single_push_that_outlives_the_window_is_stalled() {
-        // The watchdog watches the wall clock for the whole session, including
+        // The stall timer watches the wall clock for the whole session, including
         // the time a blocking `push` spends inside the sink. A single push that
         // outlives the window is judged stalled; when it later returns `Ok` the
         // driver sees the cancelled token on its next step and abandons the
@@ -2596,7 +2483,7 @@ mod tests {
         .expect("a push that outlives the stall window must end the session");
         assert!(
             stalled,
-            "the watchdog must report `Stalled` for a single push past the window"
+            "the stall timer must report `Stalled` for a single push past the window"
         );
         assert!(
             result.is_aborted(),
@@ -2604,7 +2491,7 @@ mod tests {
         );
         assert!(
             !flushed.load(Ordering::SeqCst),
-            "the driver must not flush after the watchdog cancelled the session"
+            "the driver must not flush after the stall timer cancelled the session"
         );
     }
 
@@ -2675,17 +2562,18 @@ mod tests {
     }
 
     // A finished session must not be marked aborted just because the caller
-    // keeps its handle alive past the stall window: the push driver cancels the
-    // watch when it reaches the flush phase.
+    // keeps its handle alive past the stall window: the final flush claims the
+    // session and marks it complete, so the supervisor's stall timer no longer
+    // applies.
     //
     // Time is paused so that waiting out the window cannot depend on how busy
-    // the machine is. The watchdog has two inputs, and both are handled here:
-    // its tick is a tokio timer, which paused time freezes until this test
-    // advances the clock, while its idle measurement uses `std::time::Instant`,
-    // so real time alone would still be needed to cross the window. Paused time
-    // also keeps the tick from firing during the download: on a current-thread
-    // runtime tokio inhibits auto-advance while a `spawn_blocking` task (the
-    // push driver) is alive, so the clock can only move when this test moves it.
+    // the machine is. The supervisor's stall sleep is a tokio timer, which
+    // paused time freezes until this test advances the clock, while its idle
+    // measurement uses `std::time::Instant`, so real time alone is still needed
+    // to cross the window. Paused time also keeps the timer from firing during
+    // the download: on a current-thread runtime tokio inhibits auto-advance
+    // while a `spawn_blocking` task (the push driver) is alive, so the clock
+    // can only move when this test moves it.
     #[tokio::test(start_paused = true)]
     async fn test_single_completed_session_is_not_stalled() {
         let mock_data = build_mock_data(3 * 1024);
@@ -2708,12 +2596,11 @@ mod tests {
         // accepted chunk, so real time, not virtual time, has to cover it; a
         // sleep longer than the window is a lower bound, never a race. Keeping
         // the idle check real is what makes the advance below meaningful: a
-        // watchdog that woke while still inside the window would return without
-        // consulting `stop` at all, and the assertion would hold however the
-        // watch is wired.
+        // stall check that woke while still inside the window would not decide
+        // a stall anyway.
         std::thread::sleep(Duration::from_millis(100));
-        // Complete the watchdog's sleep on the virtual clock, then let it run:
-        // a finished session must not come back aborted.
+        // Complete the supervisor's stall sleep on the virtual clock, then let
+        // it run: a finished session must not come back aborted.
         tokio::time::advance(Duration::from_secs(5)).await;
         tokio::task::yield_now().await;
         assert!(
@@ -2961,7 +2848,7 @@ mod tests {
                 .await
                 .expect("the sink must reject its first push");
             });
-            // Give the driver time to enter `park_until` after reporting the
+            // Give the driver time to enter `Waiter::park` after reporting the
             // failed push.
             std::thread::sleep(Duration::from_millis(50));
             let started = Instant::now();
