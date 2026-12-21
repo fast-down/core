@@ -1,4 +1,5 @@
-//! The session's shared progress clock, read by the stall watchdog.
+//! The session's shared progress clock, read by the session supervisor's
+//! stall check.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -7,7 +8,7 @@ use std::time::{Duration, Instant};
 /// completes.
 ///
 /// The hot path is one relaxed `fetch_max`: a monotonic millisecond stamp is
-/// enough for a watchdog that only needs second-scale resolution, and the
+/// enough for a stall timer that only needs second-scale resolution, and the
 /// maximum keeps an out-of-order beat from moving the clock backwards.
 ///
 /// A second counter records listener-reported writes. It exists because the
@@ -60,13 +61,16 @@ impl ProgressClock {
         self.beat();
     }
 
-    /// How long has passed since the last [`beat`](Self::beat).
-    pub fn idle(&self) -> Duration {
-        let now = millis(self.start.elapsed());
-        Duration::from_millis(now.saturating_sub(self.last_ms.load(Ordering::Relaxed)))
+    /// How long had passed since the last [`beat`](Self::beat) at `now`.
+    ///
+    /// The supervisor passes the instant its stall timer fired, so the check
+    /// uses the same monotonic reading that woke it.
+    pub fn idle_at(&self, now: Instant) -> Duration {
+        let now = millis(now.saturating_duration_since(self.start));
+        Duration::from_millis(now.saturating_sub(self.stamp()))
     }
 
-    /// The monotonic progress stamp, for a watcher that needs to know whether a
+    /// The monotonic progress stamp, for a reader that needs to know whether a
     /// beat happened since it last looked.
     ///
     /// The value only grows, so comparing two stamps answers "did anything move"
@@ -106,7 +110,7 @@ mod tests {
     fn progress_clock_beat_never_moves_the_stamp_backwards() {
         // A beat from a thread that sampled the clock earlier must not overwrite
         // a newer stamp: with a plain `store`, `idle()` would jump forward and
-        // the stall watchdog could cancel a session that is still moving.
+        // the stall timer could cancel a session that is still moving.
         let clock = ProgressClock::new();
         clock.last_ms.store(1_000_000, Ordering::Relaxed);
         clock.beat();
@@ -115,7 +119,7 @@ mod tests {
             1_000_000,
             "a beat must not move the stamp backwards"
         );
-        assert_eq!(clock.idle(), Duration::ZERO);
+        assert_eq!(clock.idle_at(Instant::now()), Duration::ZERO);
     }
 
     #[test]
@@ -133,7 +137,7 @@ mod tests {
         );
         clock.push_beat();
         assert_eq!(clock.push_stamp(), push_before + 1);
-        assert_eq!(clock.idle(), Duration::ZERO);
+        assert_eq!(clock.idle_at(Instant::now()), Duration::ZERO);
     }
 
     #[test]
