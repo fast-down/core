@@ -1,7 +1,7 @@
 //! The cheaply cloneable session handle and the shared state it points at.
 
 use crate::Event;
-use crate::session::watch::FlushGuard;
+use crate::session::control::SessionControl;
 use crate::utils::ForceSend;
 use crossfire::{MAsyncRx, mpmc};
 use fast_steal::{Executor, TaskQueue};
@@ -51,12 +51,13 @@ where
     /// notify per handle. Cancellation is terminal: once cancelled it never
     /// clears, so `is_aborted` stays `true` for the rest of the session.
     abort_token: CancellationToken,
-    /// The flush/stall decision shared with the session's watchdog and write
-    /// driver. [`abort`](Self::abort) claims it before cancelling the token, so
-    /// a flush or watchdog that is about to report `Stalled` loses the claim
-    /// instead of attributing the end to the engine. `None` for a handle built
-    /// by the test-only [`DownloadResult::new_for_tests`], which spawns no tasks.
-    flush_guard: Option<Arc<FlushGuard>>,
+    /// The session's end-state control shared with the write driver and the
+    /// supervisor. [`abort`](Self::abort) claims it before cancelling the
+    /// token, so a flush or stall check that is about to report `Stalled`
+    /// loses the claim instead of attributing the end to the engine. `None`
+    /// for a handle built by the test-only
+    /// [`DownloadResult::new_for_tests`], which spawns no tasks.
+    control: Option<Arc<SessionControl<RE, WE>>>,
 }
 
 impl<E, RE, WE> fmt::Debug for DownloadResultInner<E, RE, WE>
@@ -87,14 +88,15 @@ where
     /// cancellation point; this call does not wait for them and cannot interrupt
     /// a `push` or `flush` already in progress.
     ///
-    /// The flush/stall decision is claimed first, so a flush or stall watchdog
-    /// that is about to report [`Event::Stalled`] sees the caller's abort and
-    /// stays silent: the engine did not decide this end.
+    /// The end-state control is claimed first, so a flush or stall check that
+    /// is about to report [`Event::Stalled`] sees the caller's abort and stays
+    /// silent: the engine did not decide this end.
     pub fn abort(&self) {
-        if let Some(guard) = &self.flush_guard {
-            guard.abort();
+        if let Some(control) = &self.control {
+            control.abort();
+        } else {
+            self.abort_token.cancel();
         }
-        self.abort_token.cancel();
     }
 
     pub fn set_threads(&self, threads: usize) -> Option<()> {
@@ -212,8 +214,8 @@ where
     /// `min_chunk_size` is the session's live steal-granularity cell, or `None`
     /// for a single-threaded session (see [`set_min_chunk_size`](Self::set_min_chunk_size)).
     ///
-    /// The session gets no shared [`FlushGuard`]; the engines use
-    /// [`with_guard`](Self::with_guard) so the watchdog and the write driver
+    /// The session gets no shared [`SessionControl`]; the engines use
+    /// [`with_control`](Self::with_control) so the write driver and supervisor
     /// share theirs. This method is public only for this crate's own tests
     /// (unit tests and the `tests/` integration tests such as `alloc.rs`): it is
     /// not part of the stable surface and may change or disappear in any
@@ -233,18 +235,18 @@ where
                 task_queue,
                 min_chunk_size,
                 abort_token,
-                flush_guard: None,
+                control: None,
             })),
         }
     }
 
-    /// Construct a handle that shares the session's flush/stall decision.
-    pub(crate) fn with_guard(
+    /// Construct a handle that shares the session's end-state control.
+    pub(crate) fn with_control(
         event_chain: MAsyncRx<mpmc::List<Event<RE, WE>>>,
         task_queue: Option<(E, TaskQueue<E::Handle>)>,
         abort_token: CancellationToken,
         min_chunk_size: Option<Arc<AtomicU64>>,
-        flush_guard: Arc<FlushGuard>,
+        control: Arc<SessionControl<RE, WE>>,
     ) -> Self {
         Self {
             inner: ForceSend::new(Arc::new(DownloadResultInner {
@@ -252,7 +254,7 @@ where
                 task_queue,
                 min_chunk_size,
                 abort_token,
-                flush_guard: Some(flush_guard),
+                control: Some(control),
             })),
         }
     }
@@ -299,8 +301,8 @@ where
     /// already in progress runs to completion (and its listener may still fire),
     /// and the sink is dropped once the driver observes the signal.
     ///
-    /// The abort is also recorded in the session's flush/stall decision, so a
-    /// flush or stall watchdog that is about to report [`Event::Stalled`] sees
+    /// The abort is also recorded in the session's end-state control, so a
+    /// flush or stall check that is about to report [`Event::Stalled`] sees
     /// it and stays silent: the engine did not decide this end.
     ///
     /// Safe to call multiple times and safe to call while other clones of the
