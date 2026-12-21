@@ -107,7 +107,7 @@ pub trait PullerError: std::error::Error + Send + Sync + Unpin + 'static {
     ///
     /// There is no attempt limit on that path in the concurrent engine: a puller
     /// that fails forever keeps being retried until the session is cancelled.
-    /// A source that delivers nothing is also stopped by the stall watchdog
+    /// A source that delivers nothing is also stopped by the stall timer
     /// ([`stall_timeout`](crate::multi::DownloadOptions::stall_timeout)); a
     /// delivered prefix advances the range's cursor, so it still completes.
     /// [`download_single`](crate::single::download_single) additionally bounds
