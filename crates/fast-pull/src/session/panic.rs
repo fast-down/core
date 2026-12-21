@@ -3,8 +3,6 @@
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use tokio_util::sync::CancellationToken;
 
@@ -121,6 +119,23 @@ impl<T> Drop for CatchUnwindDrop<T> {
     }
 }
 
+/// The action a [`CompletionGuard`] takes when it is dropped incomplete.
+///
+/// A plain worker carries a token to cancel; the session supervisor carries
+/// the shared [`SessionControl`](crate::session::control::SessionControl) so a
+/// completed session is left alone. This is a small trait rather than a type
+/// parameter on every worker because only the guard's drop action differs.
+pub trait CancelOnIncompleteDrop {
+    /// Called once when the guarded future is dropped before completing.
+    fn cancel_on_incomplete_drop(&self);
+}
+
+impl CancelOnIncompleteDrop for CancellationToken {
+    fn cancel_on_incomplete_drop(&self) {
+        self.cancel();
+    }
+}
+
 /// Cancels the session when a worker future is dropped before it finished.
 ///
 /// [`PanicGuard`] only covers an unwind. A future can also be **dropped without
@@ -140,6 +155,10 @@ impl<T> Drop for CatchUnwindDrop<T> {
 /// from a clone of the token and declare it after the state; the state then
 /// drops after it.
 ///
+/// The session supervisor uses a guard whose target is the shared session
+/// control: a completed session stays complete, while an incomplete drop
+/// cancels the token.
+///
 /// For a future that may be dropped **before its first poll**, the drop order of
 /// an `async move` block's captured fields cannot be relied on — the language
 /// does not specify it, and rustc currently orders captures by first use, which
@@ -147,36 +166,18 @@ impl<T> Drop for CatchUnwindDrop<T> {
 /// [`ArmedFuture`], whose guard field is declared before the future and is
 /// therefore dropped first; keep a body-local guard as well so a panic after
 /// polling still cancels before the state unwinds.
-pub struct CompletionGuard {
-    token: CancellationToken,
+pub struct CompletionGuard<T: CancelOnIncompleteDrop = CancellationToken> {
+    target: T,
     completed: bool,
-    /// Shared with the write driver by the session's supervisor only: set once
-    /// the final flush has succeeded, before the driver drops its last event
-    /// sender. A supervisor dropped after that point must not cancel a completed
-    /// session; every other guard leaves this unset and cancels on any
-    /// incomplete drop.
-    session_completed: Option<Arc<AtomicBool>>,
 }
 
-impl CompletionGuard {
-    /// Start guarding a worker that owns a clone of `token`.
+impl<T: CancelOnIncompleteDrop> CompletionGuard<T> {
+    /// Start guarding a future that owns `target`.
     #[must_use]
-    pub const fn new(token: CancellationToken) -> Self {
+    pub const fn new(target: T) -> Self {
         Self {
-            token,
+            target,
             completed: false,
-            session_completed: None,
-        }
-    }
-
-    /// Guard the session's supervisor, which must leave a session alone once
-    /// the write driver has marked `session_completed`.
-    #[must_use]
-    pub const fn supervising(token: CancellationToken, session_completed: Arc<AtomicBool>) -> Self {
-        Self {
-            token,
-            completed: false,
-            session_completed: Some(session_completed),
         }
     }
 
@@ -186,19 +187,11 @@ impl CompletionGuard {
     }
 }
 
-impl Drop for CompletionGuard {
+impl<T: CancelOnIncompleteDrop> Drop for CompletionGuard<T> {
     fn drop(&mut self) {
-        if self.completed {
-            return;
+        if !self.completed {
+            self.target.cancel_on_incomplete_drop();
         }
-        if self
-            .session_completed
-            .as_ref()
-            .is_some_and(|completed| completed.load(Ordering::Acquire))
-        {
-            return;
-        }
-        self.token.cancel();
     }
 }
 
@@ -211,19 +204,19 @@ impl Drop for CompletionGuard {
 /// when the future was never polled (a runtime shutdown right after the spawn).
 /// The guard is completed automatically when `inner` returns `Poll::Ready`, so
 /// dropping the finished future does not cancel anything.
-pub struct ArmedFuture<F> {
-    guard: CompletionGuard,
+pub struct ArmedFuture<F, T: CancelOnIncompleteDrop = CancellationToken> {
+    guard: CompletionGuard<T>,
     inner: F,
 }
 
-impl<F> ArmedFuture<F> {
+impl<F, T: CancelOnIncompleteDrop> ArmedFuture<F, T> {
     /// Arm `guard` for `inner`.
-    pub const fn new(guard: CompletionGuard, inner: F) -> Self {
+    pub const fn new(guard: CompletionGuard<T>, inner: F) -> Self {
         Self { guard, inner }
     }
 }
 
-impl<F: Future> Future for ArmedFuture<F> {
+impl<F: Future, T: CancelOnIncompleteDrop> Future for ArmedFuture<F, T> {
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -250,7 +243,8 @@ impl<F: Future> Future for ArmedFuture<F> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct PanickingDrop(Arc<AtomicUsize>);
 
@@ -317,21 +311,21 @@ mod tests {
     }
 
     #[test]
-    fn a_supervising_guard_leaves_a_completed_session_alone() {
+    fn a_completion_guard_cancels_an_incomplete_token_drop() {
         let token = CancellationToken::new();
-        let completed = Arc::new(AtomicBool::new(true));
-        drop(CompletionGuard::supervising(token.clone(), completed));
+        let mut completed = CompletionGuard::new(token.clone());
+        completed.complete();
+        drop(completed);
         assert!(
             !token.is_cancelled(),
-            "a completed session must stay complete when its supervisor is dropped"
+            "a completed guard must not cancel the session"
         );
 
         let token = CancellationToken::new();
-        let completed = Arc::new(AtomicBool::new(false));
-        drop(CompletionGuard::supervising(token.clone(), completed));
+        drop(CompletionGuard::new(token.clone()));
         assert!(
             token.is_cancelled(),
-            "an incomplete session must still be cancelled"
+            "an incomplete guard must cancel the session"
         );
     }
 }
