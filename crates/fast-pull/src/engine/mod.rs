@@ -15,9 +15,13 @@
 //! and reports what to do next only after that borrow has ended.
 
 pub mod multi;
+pub mod policy;
 pub mod single;
+pub mod wait;
 pub mod write;
 
+use crate::engine::policy::{PullDecision, PullPolicy, SharedPullPolicy, StreamDecision};
+use crate::engine::wait::{sleep_or_pending, sleep_or_yield, wait_cancellable};
 use crate::multi::TokioHandle;
 use crate::session::clock::ProgressClock;
 use crate::session::panic::CatchUnwindDrop;
@@ -52,120 +56,6 @@ pub const MAX_PUSH_QUEUE_SLOTS: usize = 1 << 20;
 /// cannot drift apart.
 pub fn push_queue_slots(requested: usize) -> usize {
     requested.clamp(1, MAX_PUSH_QUEUE_SLOTS)
-}
-
-/// Consecutive restarts that failed to get further than the best attempt.
-///
-/// An attempt is productive only when it reaches past the furthest byte any
-/// earlier attempt reached; everything else counts against `max`, whichever way
-/// the attempt ended: a failed `pull` request, an irrecoverable stream error, or
-/// a stream that ended early after a previous attempt had written further.
-/// `max` consecutive unproductive attempts are tolerated; the next one ends the
-/// session, so `1` allows a single retry.
-///
-/// Only [`Sequential`] keeps this bound. A concurrent worker re-requests its
-/// range without an attempt limit, exactly as the session did before the two
-/// engines shared a loop; a source that delivers nothing is bounded by the
-/// stall watchdog (and the caller's abort) — the queue only applies
-/// backpressure — while a delivered prefix advances the shared cursor and the
-/// range still completes.
-pub struct Attempts {
-    furthest: u64,
-    unproductive: u32,
-    max: u32,
-}
-
-impl Attempts {
-    /// Start counting from zero and tolerate at most `max` consecutive
-    /// unproductive restarts: the `max + 1`-th one ends the session.
-    ///
-    /// `max` of `0` disables the bound and leaves the stall watchdog as the only
-    /// terminating condition.
-    pub const fn new(max: u32) -> Self {
-        Self {
-            furthest: 0,
-            unproductive: 0,
-            max,
-        }
-    }
-
-    /// The furthest byte any failed or aborted attempt has reached.
-    ///
-    /// A successful attempt ends the session instead of being recorded here, so
-    /// this is not "the furthest byte ever reached".
-    pub const fn furthest(&self) -> u64 {
-        self.furthest
-    }
-
-    /// Record a finished attempt and report whether the session must give up.
-    ///
-    /// The first `max` consecutive unproductive attempts are allowed to retry;
-    /// the one that takes the count past `max` gives up. Cancels `token` when
-    /// that happens, so the caller only has to return. The bound is compared
-    /// before incrementing, so `max == u32::MAX` still gives up on the next
-    /// attempt instead of saturating and never exceeding the maximum.
-    pub fn note(&mut self, downloaded: u64, token: &CancellationToken) -> bool {
-        if downloaded > self.furthest {
-            self.furthest = downloaded;
-            self.unproductive = 0;
-            return false;
-        }
-        if self.max != 0 && self.unproductive >= self.max {
-            token.cancel();
-            return true;
-        }
-        self.unproductive = self.unproductive.saturating_add(1);
-        false
-    }
-}
-
-/// Resolve the backoff before a retry.
-///
-/// A server-provided `Retry-After` may lengthen the wait, never shorten the
-/// caller's configured gap: a `Retry-After: 0` must not turn a configured
-/// backoff into a hot retry loop.
-fn resolve_retry_gap(server: Option<Duration>, configured: Duration) -> Duration {
-    server.map_or(configured, |server| server.max(configured))
-}
-
-/// Sleep for `duration`, or stay pending forever when it is zero.
-///
-/// `tokio::time::sleep` asks the runtime for a time driver even when the
-/// duration is [`Duration::ZERO`], and `tokio::select!` evaluates a branch's
-/// async expression even when its `if` guard is false. A zero value means "no
-/// timeout", so it must neither construct a timer nor become an always-ready
-/// branch that wins every poll.
-async fn sleep_or_pending(duration: Duration) {
-    if duration.is_zero() {
-        std::future::pending::<()>().await;
-    } else {
-        tokio::time::sleep(duration).await;
-    }
-}
-
-/// Wait out `duration`, yielding instead of constructing a zero-long timer.
-async fn sleep_or_yield(duration: Duration) {
-    if duration.is_zero() {
-        tokio::task::yield_now().await;
-    } else {
-        tokio::time::sleep(duration).await;
-    }
-}
-
-/// Wait out `gap` while watching `token`; a zero gap yields instead of
-/// constructing a timer. Returns `true` when the token was cancelled.
-async fn wait_cancellable(token: &CancellationToken, gap: Duration) -> bool {
-    if gap.is_zero() {
-        tokio::select! {
-            () = token.cancelled() => true,
-            () = tokio::task::yield_now() => false,
-        }
-    } else {
-        tokio::select! {
-            () = token.cancelled() => true,
-            () = tokio::time::sleep(gap) => false,
-        }
-    }
 }
 
 /// What a worker asks the driver to do after a claim.
@@ -329,13 +219,12 @@ pub struct Sequential<R: Puller, WE: Send + Unpin + 'static> {
     pub tx_push: AsyncTx<spsc::Array<(ProgressEntry, Bytes)>>,
     /// Progress clock, beaten for every accepted chunk.
     pub clock: Arc<ProgressClock>,
-    /// Session cancellation; only [`Attempts::note`] fires it here.
+    /// Session cancellation; the sequential pull policy cancels it when an
+    /// attempt bound gives up (the supervisor force-aborts the task otherwise).
     pub token: CancellationToken,
-    /// Delay before retrying a failed pull or restarting an early-ended stream.
-    pub retry_gap: Duration,
-    /// Consecutive-unproductive-restart counter; the session gives up when it
-    /// passes the configured tolerance.
-    pub attempts: Attempts,
+    /// Retry and consecutive-unproductive-restart policy; the session gives up
+    /// when it passes the configured tolerance.
+    pub policy: PullPolicy,
     /// Bytes delivered by the attempt in progress; reset at every claim.
     pub downloaded: u64,
 }
@@ -372,14 +261,15 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
                 let _ = self.tx.send(Event::PullError(SEQUENTIAL_ID, e));
                 // A request that never produced a stream is a restart that made
                 // no progress; without counting it here a puller that always
-                // fails would only be stopped by the stall watchdog (and never
+                // fails would only be stopped by the stall timer (and never
                 // with `stall_timeout` off).
-                if self.attempts.note(self.downloaded, &self.token) {
-                    return Outcome::Done;
-                }
-                return Outcome::Backoff {
-                    gap: resolve_retry_gap(retry_gap, self.retry_gap),
-                    rebuild: true,
+                return match self.policy.request_failed(self.downloaded, retry_gap) {
+                    PullDecision::GiveUp => {
+                        self.token.cancel();
+                        Outcome::Done
+                    }
+                    PullDecision::Backoff { gap, rebuild } => Outcome::Backoff { gap, rebuild },
+                    _ => unreachable!("request_failed yields GiveUp or Backoff"),
                 };
             }
         };
@@ -392,7 +282,7 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
                         // Cancellation is the supervisor's `abort` of the pull
                         // task, and that only lands at a suspension point, so
                         // this yield is what lets it in; it also keeps a
-                        // single-threaded runtime scheduling the watchdog and
+                        // single-threaded runtime scheduling the supervisor and
                         // the caller. There is deliberately no token check here:
                         // the sequential engine is stopped by abort, not by a
                         // cancellation token it polls itself.
@@ -421,57 +311,72 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
                     // never overwrote, so they may not match the source any more.
                     // Treat it as a restart without progress instead of
                     // reporting a corrupt file as complete.
-                    if self.downloaded < self.attempts.furthest() {
-                        if self.attempts.note(self.downloaded, &self.token) {
-                            return Outcome::Done;
+                    return match self.policy.stream_ended(self.downloaded) {
+                        PullDecision::Finished => {
+                            // Reported unconditionally: `Finished` marks the
+                            // worker's exit, not a complete range, so a cancel
+                            // that lands between the last chunk and this point
+                            // (an `abort`, a shrink, the stall timer) must not
+                            // change which events the worker sent. The caller
+                            // reads `is_aborted()` after draining the events to
+                            // tell a completed download from an interrupted one.
+                            let _ = self.tx.send(Event::Finished(SEQUENTIAL_ID));
+                            Outcome::Done
                         }
-                        // Pace the restart like the error paths: a source that
-                        // keeps ending its stream early would otherwise be
-                        // re-requested at round-trip speed, and with
-                        // `max_unproductive_attempts == 0` (retry forever) that
-                        // loop is bounded only by the stall watchdog, which every
-                        // delivered prefix keeps at bay.
-                        return Outcome::Backoff {
-                            gap: self.retry_gap,
-                            rebuild: true,
-                        };
-                    }
-                    // Reported unconditionally: `Finished` marks the worker's
-                    // exit, not a complete range, so a cancel that lands between
-                    // the last chunk and this point (an `abort`, a shrink, the
-                    // stall watchdog) must not change which events the worker
-                    // sent. The caller reads `is_aborted()` after draining the
-                    // events to tell a completed download from an interrupted
-                    // one.
-                    let _ = self.tx.send(Event::Finished(SEQUENTIAL_ID));
-                    return Outcome::Done;
+                        PullDecision::GiveUp => {
+                            self.token.cancel();
+                            Outcome::Done
+                        }
+                        PullDecision::Backoff { gap, rebuild } => {
+                            // Pace the restart like the error paths: a source
+                            // that keeps ending its stream early would otherwise
+                            // be re-requested at round-trip speed, and with
+                            // `max_unproductive_attempts == 0` (retry forever)
+                            // that loop is bounded only by the stall timer,
+                            // which every delivered prefix keeps at bay.
+                            Outcome::Backoff { gap, rebuild }
+                        }
+                        PullDecision::Continue { .. } => {
+                            unreachable!("stream_ended yields Finished, GiveUp or Backoff")
+                        }
+                    };
                 }
                 Err((e, retry_gap)) => {
                     let is_irrecoverable = e.is_irrecoverable();
                     let _ = self.tx.send(Event::PullError(SEQUENTIAL_ID, e));
-                    let gap = resolve_retry_gap(retry_gap, self.retry_gap);
-                    if is_irrecoverable {
-                        // The error left this stream unusable, so the attempt is
-                        // abandoned: drop it and restart on a rebuilt puller
-                        // (fresh client, next local source IP). Decide the
-                        // attempt bound *before* sleeping: when this attempt is
-                        // the one that ends the session there is no retry to
-                        // pace, and sleeping first would delay the end by the
-                        // whole gap (a long `Retry-After` could even let the
-                        // stall watchdog fire first and change the ending).
-                        if self.attempts.note(self.downloaded, &self.token) {
+                    match self
+                        .policy
+                        .stream_error(self.downloaded, is_irrecoverable, retry_gap)
+                    {
+                        PullDecision::GiveUp => {
                             // Nothing was gained by restarting, so the next
-                            // attempt would repeat the same prefix again. Cancel
-                            // the session instead; the caller sees `is_aborted()`
-                            // and the API reports the download as incomplete.
+                            // attempt would repeat the same prefix again. The
+                            // policy decided before any sleep, so a long
+                            // `Retry-After` cannot delay the end or let the
+                            // stall timer fire first. Cancel the session; the
+                            // caller sees `is_aborted()` and the API reports
+                            // the download as incomplete.
+                            self.token.cancel();
                             return Outcome::Done;
                         }
-                        sleep_or_yield(gap).await;
-                        return Outcome::Claim { rebuild: true };
+                        PullDecision::Backoff { gap, rebuild } => {
+                            // An irrecoverable error leaves this stream
+                            // unusable, so the attempt is abandoned: the driver
+                            // loop waits out `gap` with its rebuild flag and
+                            // replaces the puller (fresh client, next local
+                            // source IP).
+                            return Outcome::Backoff { gap, rebuild };
+                        }
+                        PullDecision::Continue { gap } => {
+                            // A recoverable error leaves the stream usable:
+                            // pace the next read instead of requesting the
+                            // source again.
+                            sleep_or_yield(gap).await;
+                        }
+                        PullDecision::Finished => {
+                            unreachable!("stream_error never yields Finished")
+                        }
                     }
-                    // A recoverable error leaves the stream usable: keep reading
-                    // it instead of requesting the source again.
-                    sleep_or_yield(gap).await;
                 }
             }
         }
@@ -518,8 +423,8 @@ pub struct Shared<R: Puller, WE: Send + Unpin + 'static> {
     pub session_token: CancellationToken,
     /// Maximum time to wait for the request and for each next chunk.
     pub pull_timeout: Duration,
-    /// Backoff for a clean end of the stream.
-    pub cfg_retry_gap: Duration,
+    /// Backoff and rebuild policy for this worker.
+    pub policy: SharedPullPolicy,
     /// Live lower bound on how finely a worker may split a range when it steals.
     pub min_chunk_size: Arc<AtomicU64>,
     /// Maximum number of workers allowed to speculatively share one range.
@@ -610,7 +515,7 @@ impl<R: Puller, WE: Send + Unpin + 'static> Shared<R, WE> {
                     clock: &self.clock,
                     worker_token: &self.token,
                     pull_timeout: self.pull_timeout,
-                    cfg_retry_gap: self.cfg_retry_gap,
+                    policy: &self.policy,
                 };
                 match run_stream(stream, current.start, &ctx).await {
                     StreamExit::Cancelled => Outcome::Done,
@@ -619,18 +524,20 @@ impl<R: Puller, WE: Send + Unpin + 'static> Shared<R, WE> {
             }
             Some(Err((e, retry_gap))) => {
                 let _ = self.tx.send(Event::PullError(self.id, e));
+                let backoff = self.policy.request_failed(retry_gap);
                 Outcome::Backoff {
-                    gap: resolve_retry_gap(retry_gap, self.cfg_retry_gap),
-                    rebuild: true,
+                    gap: backoff.gap,
+                    rebuild: backoff.rebuild,
                 }
             }
             None => {
                 let _ = self.tx.send(Event::PullTimeout(self.id));
                 // The stall already consumed `pull_timeout`; waiting again
                 // would only double the gap.
+                let backoff = SharedPullPolicy::request_timed_out();
                 Outcome::Backoff {
-                    gap: Duration::ZERO,
-                    rebuild: true,
+                    gap: backoff.gap,
+                    rebuild: backoff.rebuild,
                 }
             }
         }
@@ -672,8 +579,8 @@ struct StreamCtx<'a, E: 'static, WE: 'static> {
     worker_token: &'a CancellationToken,
     /// Maximum time to wait for the next chunk.
     pull_timeout: Duration,
-    /// Backoff for a clean end of the stream.
-    cfg_retry_gap: Duration,
+    /// Backoff and rebuild policy shared by the worker's stream phases.
+    policy: &'a SharedPullPolicy,
 }
 
 /// Drain `stream` into the push queue until the range is complete, the stream
@@ -714,7 +621,7 @@ where
                     // `select!` above (a supervisor aborts this task, which
                     // cancels its token); this yield is only what lets the
                     // runtime — or a single-core one — run that canceller, the
-                    // watchdog and the other workers.
+                    // stall timer and the other workers.
                     tokio::task::yield_now().await;
                     continue;
                 }
@@ -789,35 +696,46 @@ where
                 // server that keeps answering with an empty body would otherwise
                 // be hit once per request round trip. A zero gap still yields,
                 // because an immediately-ready stream would leave the stall
-                // watchdog — and cancellation — no chance to run on a
+                // timer — and cancellation — no chance to run on a
                 // single-threaded runtime.
                 drop(stream);
-                if wait_cancellable(ctx.worker_token, ctx.cfg_retry_gap).await {
+                let StreamDecision::ClaimAfter { gap, rebuild } = ctx.policy.stream_ended() else {
+                    unreachable!("a clean end always claims again");
+                };
+                if wait_cancellable(ctx.worker_token, gap).await {
                     return StreamExit::Cancelled;
                 }
                 // A *clean* end is not a failure of the client, so the puller is
-                // kept: `pull` issues a fresh request anyway. Rebuilding here
-                // would cost a new TLS/connection pool per empty body and rotate
-                // the local source address for a non-failure. Only the error
-                // paths rebuild.
-                return StreamExit::Claim { rebuild: false };
+                // kept by the policy (`rebuild == false`): `pull` issues a fresh
+                // request anyway. Rebuilding here would cost a new
+                // TLS/connection pool per empty body and rotate the local source
+                // address for a non-failure. Only the error paths rebuild.
+                return StreamExit::Claim { rebuild };
             }
             Err((e, retry_gap)) => {
                 let is_irrecoverable = e.is_irrecoverable();
                 let _ = ctx.tx.send(Event::PullError(ctx.id, e));
-                let gap = resolve_retry_gap(retry_gap, ctx.cfg_retry_gap);
-                if wait_cancellable(ctx.worker_token, gap).await {
-                    return StreamExit::Cancelled;
+                match ctx.policy.stream_failed(is_irrecoverable, retry_gap) {
+                    StreamDecision::ContinueAfter { gap } => {
+                        // A recoverable error leaves the stream usable: keep
+                        // reading it after the cancellable wait instead of
+                        // requesting the range again.
+                        if wait_cancellable(ctx.worker_token, gap).await {
+                            return StreamExit::Cancelled;
+                        }
+                    }
+                    StreamDecision::ClaimAfter { gap, rebuild } => {
+                        if wait_cancellable(ctx.worker_token, gap).await {
+                            return StreamExit::Cancelled;
+                        }
+                        // Nothing left in this stream: the attempt is abandoned
+                        // and (for an irrecoverable error) the puller is rebuilt
+                        // so the retry leaves the current client and source IP
+                        // behind. This only re-requests the range; it does not
+                        // end the session.
+                        return StreamExit::Claim { rebuild };
+                    }
                 }
-                if is_irrecoverable {
-                    // Nothing left in this stream: the attempt is abandoned.
-                    // Rebuild the puller so the retry leaves the current client
-                    // and source IP behind. As with a recoverable error this
-                    // only re-requests the range; it does not end the session.
-                    return StreamExit::Claim { rebuild: true };
-                }
-                // A recoverable error leaves the stream usable: keep reading it
-                // instead of requesting the range again.
             }
         }
     }
@@ -945,8 +863,7 @@ mod tests {
             tx_push,
             clock: Arc::new(ProgressClock::new()),
             token,
-            retry_gap: Duration::ZERO,
-            attempts: Attempts::new(0),
+            policy: PullPolicy::new(0, Duration::ZERO),
             downloaded: 0,
         });
         (mode, rx)
@@ -1022,44 +939,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn resolve_retry_gap_never_shortens_the_configured_gap() {
-        let configured = Duration::from_millis(50);
-        assert_eq!(resolve_retry_gap(None, configured), configured);
-        assert_eq!(
-            resolve_retry_gap(Some(Duration::ZERO), configured),
-            configured,
-            "Retry-After: 0 must not clear the configured backoff"
-        );
-        assert_eq!(
-            resolve_retry_gap(Some(Duration::from_millis(10)), configured),
-            configured
-        );
-        assert_eq!(
-            resolve_retry_gap(Some(Duration::from_secs(5)), configured),
-            Duration::from_secs(5)
-        );
-    }
-
-    #[test]
-    fn attempts_u32_max_gives_up_on_the_next_unproductive_attempt() {
-        let token = CancellationToken::new();
-        let mut attempts = Attempts::new(u32::MAX);
-        attempts.unproductive = u32::MAX - 1;
-        assert!(
-            !attempts.note(0, &token),
-            "the u32::MAX-th unproductive attempt is tolerated"
-        );
-        assert_eq!(attempts.unproductive, u32::MAX);
-        assert!(!token.is_cancelled());
-        assert!(
-            attempts.note(0, &token),
-            "the next unproductive attempt must give up"
-        );
-        assert!(token.is_cancelled());
-        assert_eq!(attempts.unproductive, u32::MAX);
-    }
-
     #[derive(Debug)]
     struct FatalStreamError;
 
@@ -1104,9 +983,9 @@ mod tests {
         let token = CancellationToken::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<FatalStreamError, ()>>();
         let (tx_push, _rx_push) = spsc::bounded_async_blocking::<(ProgressEntry, Bytes)>(4);
-        let mut attempts = Attempts::new(1);
+        let mut policy = PullPolicy::new(1, Duration::from_secs(60));
         assert!(
-            !attempts.note(0, &token),
+            matches!(policy.request_failed(0, None), PullDecision::Backoff { .. }),
             "seed one tolerated unproductive attempt"
         );
         let mut mode = Mode::Sequential(Sequential {
@@ -1116,8 +995,7 @@ mod tests {
             tx_push,
             clock: Arc::new(ProgressClock::new()),
             token: token.clone(),
-            retry_gap: Duration::from_secs(60),
-            attempts,
+            policy,
             downloaded: 0,
         });
         let started = std::time::Instant::now();
@@ -1144,7 +1022,6 @@ mod tests {
         let token = CancellationToken::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<FatalStreamError, ()>>();
         let (tx_push, _rx_push) = spsc::bounded_async_blocking::<(ProgressEntry, Bytes)>(4);
-        let attempts = Attempts::new(1);
         let mut mode = Mode::Sequential(Sequential {
             puller: CatchUnwindDrop::with_token(FailingStreamPuller, token.clone()),
             prefetched: CatchUnwindDrop::with_token(None, token.clone()),
@@ -1152,8 +1029,7 @@ mod tests {
             tx_push,
             clock: Arc::new(ProgressClock::new()),
             token: token.clone(),
-            retry_gap: Duration::from_millis(120),
-            attempts,
+            policy: PullPolicy::new(1, Duration::from_millis(120)),
             downloaded: 0,
         });
         let started = std::time::Instant::now();
