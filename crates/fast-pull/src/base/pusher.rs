@@ -200,9 +200,8 @@ pub trait Pusher: Send + 'static {
     /// [`max_unproductive_pushes`](crate::single::DownloadOptions::max_unproductive_pushes)
     /// for the sequential engine,
     /// [`max_unproductive_pushes`](crate::multi::DownloadOptions::max_unproductive_pushes)
-    /// for the concurrent one (three in `fast-down-api`'s `Config` by default;
-    /// neither `DownloadOptions` type has a `Default`, so they have no default of
-    /// their own). Giving up cancels the
+    /// for the concurrent one (neither `DownloadOptions` type has a `Default`,
+    /// so they have no default of their own). Giving up cancels the
     /// session and skips the flush, so the download is reported as aborted rather
     /// than retried forever. A sink that keeps persisting a prefix and then
     /// failing does not hit that bound: the written prefix counts as progress
