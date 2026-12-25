@@ -6,8 +6,9 @@ use bytes::Bytes;
 /// A callback invoked whenever bytes reach the destination (disk / memory).
 ///
 /// It reports what was written, not what was accepted: a whole chunk for
-/// `MmapFilePusher` and `MemPusher`, but one call per underlying `write` for
-/// `StdFilePusher`. One [`Pusher::push`] may therefore fire it zero, one or
+/// `MemPusher` and the memory-mapped `MmapFilePusher`, but one call per
+/// underlying `write` for `StdFilePusher` (both file pushers are behind the
+/// `file` feature). One [`Pusher::push`] may therefore fire it zero, one or
 /// several times — before `push` returns, and even when `push` then returns
 /// `Err` with the unwritten remainder, because the prefix it reported is really
 /// on disk. Consumers that need one report per chunk must merge the ranges
@@ -359,9 +360,10 @@ impl BoxPusher {
     ///
     /// Use this instead of [`new`](Self::new) when `pusher` is itself a
     /// [`BoxPusher`] (or any pusher with `Error = Box<dyn AnyError>`). The
-    /// single-layer form keeps the concrete error reachable through
-    /// `TaskError::downcast_ref`; `new` still works because the API unwraps
-    /// nested boxes, but it costs an extra allocation and an extra level to walk.
+    /// single-layer form keeps the concrete error reachable by one box unwrap
+    /// when downcasting; `new` still works when a caller unwraps nested
+    /// `Box<dyn AnyError>` layers, but it costs an extra allocation and an
+    /// extra level to walk.
     #[must_use]
     pub fn from_boxed(pusher: Box<dyn Pusher<Error = Box<dyn AnyError>>>) -> Self {
         Self { pusher }

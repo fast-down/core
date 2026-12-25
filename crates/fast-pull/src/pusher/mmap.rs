@@ -4,9 +4,10 @@ use crate::{ProgressEntry, ProgressListener, Pusher};
 use bytes::Bytes;
 use memmap2::MmapMut;
 
-/// File pusher using memory-mapped I/O for zero-copy writes.
+/// File pusher using memory-mapped I/O instead of per-write syscalls.
 ///
-/// Delegates writes to the OS via `MmapMut`. The file size is fixed at
+/// Delegates writes to the OS via `MmapMut` (each `push` copies its bytes into
+/// the mapping). The file size is fixed at
 /// construction time via `file.set_len(size)`, which also **truncates or
 /// extends** an existing file, so stale bytes past `size` do not survive.
 /// On [`flush`](Pusher::flush) the mapping's dirty pages are pushed to the file

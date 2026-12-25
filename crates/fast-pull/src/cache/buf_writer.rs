@@ -1,5 +1,8 @@
 //! A `std::io::BufWriter`-style contiguous write buffer for
 //! [`Pusher`](crate::Pusher)s.
+//!
+//! The file-backed types named below (`CacheFilePusher`, `StdFilePusher`) are
+//! available with the `file` feature.
 
 use crate::{ProgressEntry, ProgressListener, Pusher};
 use bytes::{Bytes, BytesMut};
@@ -14,9 +17,9 @@ use bytes::{Bytes, BytesMut};
 /// not contiguous with the buffered run.
 ///
 /// This keeps the whole write chain in the `Pusher` abstraction: any `Pusher` (for
-/// example a raw file sink such as `crate::StdFilePusher`) can be
-/// wrapped to gain syscall / inner-call batching without depending on
-/// `std::io::BufWriter`.
+/// example a raw file sink such as `crate::StdFilePusher` with the `file`
+/// feature) can be wrapped to gain syscall / inner-call batching without
+/// depending on `std::io::BufWriter`.
 ///
 /// # Position tracking
 /// The decorator derives the logical next-write position as `run_start + buf.len()`

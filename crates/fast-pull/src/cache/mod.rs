@@ -10,7 +10,7 @@
 //! contiguous buffer, and [`CacheSeqPusher`](crate::CacheSeqPusher) writes in
 //! ascending offset order across gaps and finishes the contiguous run it is on.
 //! Only `CacheSeqPusher` is used by the built-in file pipeline
-//! ([`CacheFilePusher`](crate::CacheFilePusher)).
+//! (`CacheFilePusher`, available with the `file` feature).
 //! [`BufWriterPusher`](crate::BufWriterPusher) instead mimics
 //! `std::io::BufWriter` with a fixed-size contiguous `BytesMut`: it coalesces
 //! only writes that continue the buffered run and flushes on a gap or overflow.

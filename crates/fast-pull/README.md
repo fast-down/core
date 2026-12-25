@@ -26,7 +26,7 @@ byte ranges from any source to any sink.
    failing.
 3. **💾 Multiple write paths** (`file` is feature-gated; `mem` is always available)
    - `file` — `StdFilePusher` (raw `std::fs::File` random-access writes) and
-     `MmapFilePusher` (memory-mapped zero-copy writes), plus the ready-made
+     `MmapFilePusher` (memory-mapped writes), plus the ready-made
      `CacheFilePusher` stack.
    - `mem` — `MemPusher`, an in-memory sink backed by a shared `Vec<u8>` (always available, no feature gate).
 4. **🧩 Out-of-order & buffered writes**
