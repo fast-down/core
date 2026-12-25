@@ -161,7 +161,9 @@ mod tests {
     fn an_unpark_without_cancellation_does_not_end_the_wait() {
         // An `unpark` (or a spurious wake) must only make `Waiter::park` re-check
         // the token: without a cancellation it recomputes the remaining time
-        // from the deadline and keeps waiting.
+        // from the deadline and keeps waiting. Repeatedly unpark the waiter
+        // while it runs so the result does not depend on catching the thread at
+        // one exact parked instant.
         let token = CancellationToken::new();
         let gap = Duration::from_millis(200);
         let waiter = std::thread::spawn(move || {
@@ -170,8 +172,12 @@ mod tests {
             Waiter::new(&token).park(plan);
             (started.elapsed(), token.is_cancelled())
         });
-        std::thread::sleep(Duration::from_millis(20));
-        waiter.thread().unpark();
+        // Keep waking the waiter while it runs; the deadline is still in the
+        // future, so it must re-park until the whole gap has passed.
+        while !waiter.is_finished() {
+            waiter.thread().unpark();
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let (elapsed, cancelled) = waiter.join().unwrap();
         assert!(
             elapsed >= gap,
