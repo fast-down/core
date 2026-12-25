@@ -114,7 +114,7 @@ impl HttpHeaders for HeaderMap {
 ///
 /// The header is untrusted input. A server answering `503` with
 /// `Retry-After: 86400` would otherwise park the retry for a day: the download
-/// engine sleeps for the returned gap, so the stall watchdog is the only thing
+/// engine sleeps for the returned gap, so the stall timer is the only thing
 /// left to end the session, and with `stall_timeout` disabled it never does.
 /// The wait is advisory, so it is clamped here, at the single point both the
 /// download and the prefetch read it through. A parsed value is a server hint

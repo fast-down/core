@@ -304,7 +304,7 @@ async fn is_support_range<Client: HttpClient>(
                 // reason. Reporting range support here would open the fast path
                 // only for every range pull to fail with `ContentEncoding`,
                 // which the engine treats as retryable: the file would stall
-                // until the stall watchdog instead of degrading to one stream.
+                // until the stall timer instead of degrading to one stream.
                 //
                 // The connection is abandoned, so the drain is only the byte the
                 // probe asked for: a coded `200` here is the whole resource, and
@@ -857,7 +857,7 @@ mod tests {
     /// A coded `206` names a range but its bytes are not the resource's bytes at
     /// those offsets, so the downloader refuses it and the engine retries that
     /// failure. Reading it as range support would open the fast path only for
-    /// every range pull to fail, stalling until the watchdog. It must degrade to
+    /// every range pull to fail, stalling until the stall timer. It must degrade to
     /// the single stream instead.
     #[tokio::test]
     async fn a_coded_probe_answer_does_not_open_the_fast_path() {

@@ -249,7 +249,7 @@ pub struct Config {
     /// sink, every byte its flush reports as written): a flush that keeps
     /// reporting a prefix is never cut off, and one that reports nothing is
     /// abandoned after `stall_timeout`, reporting [`Event::Stalled`](crate::Event::Stalled)
-    /// like the watchdog. When this window is disabled, a flush that keeps
+    /// like the stall timer. When this window is disabled, a flush that keeps
     /// failing without moving anything is still bounded by
     /// [`Config::max_unproductive_pushes`]. A flush ended by that bound ends with
     /// [`TerminationReason::Failed`](crate::TerminationReason::Failed) when

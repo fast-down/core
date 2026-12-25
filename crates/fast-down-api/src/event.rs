@@ -335,7 +335,7 @@ pub enum TerminationReason {
     /// Also the ending when every byte was already recorded but the engine gave
     /// up — a permanent push or flush error, more than
     /// [`crate::Config::max_unproductive_pushes`] pushes or flush attempts in a
-    /// row without progress, or the stall watchdog firing after the record was
+    /// row without progress, or the stall timer firing after the record was
     /// complete. The bytes are on disk, so there is nothing left to resume; only
     /// finalising the file did not happen.
     Failed,

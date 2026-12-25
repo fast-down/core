@@ -517,7 +517,7 @@ async fn drive(
 /// complete record means every byte was already recorded and the engine gave up
 /// — on the final flush (a permanent flush error, or the zero-progress bound),
 /// on a permanent push error or the zero-progress push bound, or because the
-/// stall watchdog fired after the record was complete — which is
+/// stall timer fired after the record was complete — which is
 /// [`TerminationReason::Failed`]: there is nothing left to resume.
 /// `None` means the run completed normally and may be renamed.
 const fn give_up_reason(record_complete: bool, engine_aborted: bool) -> Option<TerminationReason> {
