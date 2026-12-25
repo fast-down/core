@@ -162,6 +162,23 @@ impl OptionalTask {
     }
 }
 
+impl Drop for OptionalTask {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+/// Unparks the write driver when the supervisor exits, including by unwinding.
+struct UnparkDriver(Arc<OnceLock<Thread>>);
+
+impl Drop for UnparkDriver {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.get() {
+            thread.unpark();
+        }
+    }
+}
+
 /// Spawn the session supervisor.
 ///
 /// Watches the push driver (and the sequential pull task when one is passed),
@@ -172,9 +189,9 @@ impl OptionalTask {
 /// `None` for the pull task. On exit the pull task is aborted and a parked push
 /// driver is unparked.
 ///
-/// The supervisor's completion guard cancels the token if the supervisor future
-/// is dropped before finishing, unless the write driver already marked the
-/// session complete.
+/// The supervisor's completion guard claims `aborted`/cancels if the supervisor
+/// future is dropped before finishing, unless the write driver already marked
+/// the session complete.
 pub fn spawn_supervisor<RE, WE>(
     control: Arc<SessionControl<RE, WE>>,
     pull_handle: Option<JoinHandle<()>>,
@@ -185,10 +202,25 @@ where
     RE: Send + Unpin + 'static,
     WE: Send + Unpin + 'static,
 {
+    // The clock starts when the supervisor starts watching, not before the
+    // engine has finished building its worker pool and spawning tasks.
+    control.clock().beat();
+    // Build both cleanup guards *before* spawning: if the task is dropped
+    // before its first poll (a runtime shutdown or an immediate abort), its
+    // body never runs, so only values captured by the `async move` block drop.
+    // Capturing the guards keeps the pull task aborted and the write driver
+    // woken on every drop path.
+    let pull = OptionalTask(pull_handle);
+    let unpark = UnparkDriver(push_thread);
     let guard = CompletionGuard::new(control.clone());
     let token = control.token().clone();
     tokio::spawn(ArmedFuture::new(guard, async move {
-        let mut pull = OptionalTask(pull_handle);
+        // Move the captured guards into body locals in the original order:
+        // `pull` drops before the unpark guard, so an aborted pull task lands
+        // before a parked driver is woken. The captured values cover a drop
+        // before the first poll.
+        let _unpark = unpark;
+        let mut pull = pull;
         let mut pull_done = pull.0.is_none();
         let mut push_done = false;
         // Watch both sides. The push driver is the only sink for pulled
@@ -214,7 +246,12 @@ where
                         break true;
                     }
                 }
-                () = token.cancelled() => break false,
+                () = token.cancelled() => {
+                    // A direct token cancellation (for example from a guard
+                    // that only holds the token) still claims `aborted` here.
+                    control.abort();
+                    break false;
+                }
                 () = wait::sleep_until_or_pending(control.stall_deadline()) => {
                     if control.on_stall_timeout(Instant::now()) {
                         break false;
@@ -226,16 +263,146 @@ where
             }
         };
         if failed {
-            token.cancel();
-        }
-        // Always drop the pull task. The push driver may win the race above by
-        // returning as soon as it sees the cancelled token, and the pull task
-        // owns the event sender: leaving it detached would keep the stream open
-        // and hang the caller's drain loop. Aborting an already finished task
-        // is a no-op.
-        pull.abort();
-        if let Some(t) = push_thread.get() {
-            t.unpark();
+            control.abort();
         }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::session::control::SessionState;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_the_supervisor_claims_aborted_and_aborts_the_pull_task() {
+        let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let token = CancellationToken::new();
+        let clock = Arc::new(ProgressClock::new());
+        let control = Arc::new(SessionControl::new(
+            &tx,
+            token.clone(),
+            clock,
+            Duration::from_secs(60),
+        ));
+
+        let pull_dropped = Arc::new(AtomicBool::new(false));
+        let flag = pull_dropped.clone();
+        let pull_handle = tokio::spawn(async move {
+            let _flag = DropFlag(flag);
+            std::future::pending::<()>().await;
+        });
+        let push_handle = tokio::spawn(std::future::pending::<()>());
+        let supervisor = spawn_supervisor(
+            control.clone(),
+            Some(pull_handle),
+            push_handle,
+            Arc::new(OnceLock::new()),
+        );
+        // Let the supervisor enter its watch loop before dropping it.
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        supervisor.abort();
+        let joined = supervisor.await;
+        assert!(joined.is_err(), "the supervisor task was aborted");
+
+        assert_eq!(control.state(), SessionState::ABORTED);
+        assert!(
+            token.is_cancelled(),
+            "a dropped supervisor must cancel the session"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !pull_dropped.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a dropped supervisor must abort the pull task");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn spawning_the_supervisor_restarts_the_stall_window() {
+        let stall_timeout = Duration::from_millis(50);
+        let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let token = CancellationToken::new();
+        let clock = Arc::new(ProgressClock::new());
+        let control = Arc::new(SessionControl::new(
+            &tx,
+            token.clone(),
+            clock.clone(),
+            stall_timeout,
+        ));
+
+        // Setup took longer than the whole stall window.
+        std::thread::sleep(stall_timeout + Duration::from_millis(20));
+        assert!(
+            clock.idle_at(Instant::now()) >= stall_timeout,
+            "the clock must look idle before the supervisor starts"
+        );
+
+        let push_handle = tokio::spawn(std::future::pending::<()>());
+        let supervisor = spawn_supervisor(
+            control.clone(),
+            None,
+            push_handle,
+            Arc::new(OnceLock::new()),
+        );
+        let deadline = control
+            .stall_deadline()
+            .expect("a running session with a timeout has a deadline");
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            remaining > Duration::from_millis(5),
+            "setup time must not count against the stall window: remaining {remaining:?}"
+        );
+        assert_eq!(control.state(), SessionState::RUNNING);
+        assert!(!token.is_cancelled());
+
+        supervisor.abort();
+        let _ = supervisor.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_supervisor_unparks_a_driver_thread() {
+        let push_thread = Arc::new(OnceLock::new());
+        let cell = push_thread.clone();
+        let (set_tx, set_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = cell.set(std::thread::current());
+            set_tx.send(()).unwrap();
+            std::thread::park();
+            done_tx.send(()).unwrap();
+        });
+        set_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the driver thread must publish its handle");
+
+        let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let token = CancellationToken::new();
+        let clock = Arc::new(ProgressClock::new());
+        let control = Arc::new(SessionControl::new(
+            &tx,
+            token,
+            clock,
+            Duration::from_secs(60),
+        ));
+        let push_handle = tokio::spawn(std::future::pending::<()>());
+        let supervisor = spawn_supervisor(control, None, push_handle, push_thread);
+        supervisor.abort();
+        let _ = supervisor.await;
+
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("a dropped supervisor must unpark the write driver");
+    }
 }
