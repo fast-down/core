@@ -147,16 +147,18 @@ made before it was introduced.
 - **`fast-pull`**: a failing flush stops when the stall window expires instead of
   sleeping a longer `retry_gap` past it.
 - **`fast-pull`**: a source that keeps delivering empty chunks no longer pins the
-  sequential pull task inside one poll. The empty-chunk branch yields and the
-  sequential loop checks its token, so `abort()` and the stall watchdog end the
-  session; the shared engine's empty-chunk branch yields too, so it cannot starve
+  sequential pull task inside one poll. The empty-chunk branch yields and a
+  long run of ready non-empty chunks yields periodically, so the supervisor can
+  abort the pull task and `abort()` or the stall timer end the session; the
+  shared engine's pull loops yield on the same schedule so they cannot starve
   a single-threaded runtime.
 - **`fast-pull`**: the sequential engine stops pulling once the push queue
   disconnects (the write driver exited) instead of reading the rest of the source
   into a queue nobody drains.
-- **`fast-pull`**: the stall watchdog and the final flush can no longer both
-  decide the end of a session. A watchdog that loses to a flush already running
-  no longer cancels it, and a flush that lost to the watchdog does not run.
+- **`fast-pull`**: the stall timer and the final flush can no longer both
+  decide the end of a session. A stall timer that loses to a flush already
+  running no longer cancels it, and a flush that lost to the stall timer does not
+  run.
 - **`fast-pull`**: a shared worker whose range a twin already drained stops at
   the first chunk instead of reading the rest of the body only to catch up with a
   cursor that has nothing left to claim.
@@ -208,12 +210,13 @@ made before it was introduced.
   unwinding (a runtime shutdown) cancels the session, instead of letting the
   truncated download end as a clean one.
 - **`fast-pull`**: an `abort()` claims the flush/stall decision, so a flush or
-  watchdog that is about to report `Stalled` no longer attributes the caller's
+  stall timer that is about to report `Stalled` no longer attributes the caller's
   end to the engine.
 - **`fast-pull`**: `StdFilePusher` and `MmapFilePusher` validate the range of an
   empty payload instead of accepting a reversed or over-long one.
-- **`fast-pull`**: the stall watchdog checks a very short `stall_timeout` on a
-  1 ms tick instead of waiting up to 10 ms.
+- **`fast-pull`**: the stall timer wakes at the exact stall deadline instead of
+  polling on a fixed tick, so a very short `stall_timeout` is not delayed by the
+  tick interval.
 
 ## [fast-down 9.0.0] - 2026-11-19
 
