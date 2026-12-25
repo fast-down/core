@@ -67,14 +67,6 @@ where
         let mut gap_start = self.prev_end;
         let mut last_end = gap_start;
         for range in self.iter.by_ref() {
-            // Only the ordering precondition is checked here. A reversed range
-            // (`start > end`) is a tolerated no-op and must therefore not trip
-            // this assertion.
-            debug_assert!(
-                range.start >= last_end,
-                "InvertIter requires sorted, non-overlapping ranges, but got {range:?} \
-                 after a range ending at {last_end}; merge the input first"
-            );
             // A `.fd` written for a larger file (or a hand-built range) may run
             // past the source. Clamping both ends keeps every emitted gap inside
             // `0..total_size`, so a worker never requests a range the server
@@ -82,13 +74,22 @@ where
             let start = range.start.min(self.total_size);
             let end = range.end.min(self.total_size);
             // A reversed entry covers nothing, and neither does one that clamps
-            // to an empty range past `total_size`. Skip both before touching the
-            // cursor: with `window == 0` the zero length used to pass
-            // `len >= window` and move the cursor *backwards*, emitting gaps that
-            // overlap each other and re-download bytes already on disk.
+            // to an empty range past `total_size`. Skip both before checking the
+            // ordering precondition or touching the cursor: a reversed entry is
+            // a tolerated no-op (even when its `start` is below the previous
+            // range's end), and with `window == 0` the zero length used to pass
+            // `len >= window` and move the cursor *backwards*, emitting gaps
+            // that overlap each other and re-download bytes already on disk.
             if start >= end {
                 continue;
             }
+            // Only ranges that cover bytes are subject to the ordering
+            // precondition.
+            debug_assert!(
+                range.start >= last_end,
+                "InvertIter requires sorted, non-overlapping ranges, but got {range:?} \
+                 after a range ending at {last_end}; merge the input first"
+            );
             last_end = range.end;
             if start == gap_start {
                 gap_start = end;
@@ -315,6 +316,22 @@ mod tests {
         // Reversed entries are tolerated anywhere in the stream, not just first.
         let reversed = core::ops::Range { start: 30, end: 5 };
         assert_eq!(invert_vec(&[0..10, reversed], 50, 1), [10..50]);
+    }
+
+    #[test]
+    fn invert_reversed_entry_starting_before_the_cursor_is_still_tolerated() {
+        // A reversed no-op must be skipped before the ordering assertion: its
+        // `start` can be below the previous range's end even though it covers
+        // nothing.
+        let reversed = core::ops::Range { start: 5, end: 3 };
+        assert_eq!(invert_vec(&[0..10, reversed], 20, 1), [10..20]);
+        let reversed = core::ops::Range { start: 5, end: 3 };
+        assert_eq!(invert_vec(&[0..10, reversed], 20, 0), [10..20]);
+
+        // Clamped-empty entries past `total_size` are skipped for the same
+        // reason, even when their raw `start` falls below the previous raw end.
+        assert_eq!(invert_vec(&[0..30, 25..28], 20, 1), []);
+        assert_eq!(invert_vec(&[0..30, 25..28], 20, 0), []);
     }
 
     #[test]
