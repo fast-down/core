@@ -269,9 +269,9 @@ where
     /// awaited. Dropping the last handle cancels the session and drops the
     /// receiver with it.
     ///
-    /// The receiver is **single-consumer**, and every clone of the handle shares
-    /// it: concurrent `recv` calls on clones split the events between them, each
-    /// event going to exactly one caller.
+    /// The receiver is shared by every clone of the handle: concurrent `recv`
+    /// calls on clones split the events between them, each event going to
+    /// exactly one caller.
     #[must_use]
     pub fn event_chain(&self) -> &MAsyncRx<mpmc::List<Event<RE, WE>>> {
         &self.inner.event_chain
@@ -503,8 +503,8 @@ mod tests {
         let _ = format!("{result:?}");
         // Exercises the forwarding and the inner task-queue adjustment.
         result.set_threads(4);
-        // Await completion by draining `event_chain` (it disconnects once the
-        // push driver drops its sender) — this replaces `join()`.
+        // Await completion by draining `event_chain`: it disconnects once
+        // every sender is gone.
         while result.event_chain().recv().await.is_ok() {}
         assert_eq!(&**receive.lock(), mock_data);
     }
@@ -839,13 +839,13 @@ mod tests {
 
         result.abort();
         result.set_threads(8);
-        // Await termination by draining `event_chain` (replaces `join()`); the
-        // timeout guards against a hang.
+        // Await termination by draining `event_chain`; the timeout guards
+        // against a hang.
         timeout(Duration::from_secs(10), async {
             while result.event_chain().recv().await.is_ok() {}
         })
         .await
-        .expect("join() hung after abort followed by growth");
+        .expect("the session hung after abort followed by growth");
         assert!(
             receive.lock().len() < mock_data.len(),
             "an aborted session must not be resumed by a later resize"

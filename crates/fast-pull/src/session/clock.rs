@@ -109,7 +109,7 @@ mod tests {
     #[test]
     fn progress_clock_beat_never_moves_the_stamp_backwards() {
         // A beat from a thread that sampled the clock earlier must not overwrite
-        // a newer stamp: with a plain `store`, `idle()` would jump forward and
+        // a newer stamp: with a plain `store`, `idle_at` would jump forward and
         // the stall timer could cancel a session that is still moving.
         let clock = ProgressClock::new();
         clock.last_ms.store(1_000_000, Ordering::Relaxed);
