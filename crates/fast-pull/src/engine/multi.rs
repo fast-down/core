@@ -1,10 +1,12 @@
 //! Multi-threaded concurrent download with work-stealing.
 
 use crate::engine;
+use crate::engine::PrefetchedSlot;
 use crate::engine::wait::PUSH_POLL;
 use crate::engine::write::Received;
 use crate::session::assembly::{self, SessionParts};
 use crate::session::clock::ProgressClock;
+use crate::session::control::{SessionControl, SessionGuard};
 use crate::session::panic::{ArmedFuture, CatchUnwindDrop, CompletionGuard};
 use crate::{DownloadResult, Event, ProgressEntry, Puller, Pusher, WorkerId};
 use bytes::Bytes;
@@ -131,9 +133,10 @@ pub struct DownloadOptions {
     /// Progress is a pulled chunk, a completed write, or the prefix a failed
     /// write already persisted (a leaf sink also reports every partial write
     /// through its progress listener); errors and new attempts are not progress
-    /// by themselves. The window starts when the session starts, so
-    /// `stall_timeout` has to exceed the time to first byte (DNS, connect, TLS),
-    /// or the first request of every range is killed before it can deliver
+    /// by themselves. The window starts when the session's supervisor starts
+    /// watching, after initialization completes, so setup time is not counted;
+    /// `stall_timeout` still has to exceed the time to first byte (DNS, connect,
+    /// TLS), or the first request of every range is killed before it can deliver
     /// anything.
     ///
     /// The stall timer observes this wall-clock window for the whole session,
@@ -164,7 +167,9 @@ pub struct DownloadOptions {
     ///
     /// A nonzero timeout arms the supervisor's stall timer, so the runtime must
     /// have a time driver enabled (`enable_time` or `enable_all`); zero
-    /// constructs no timer and needs none.
+    /// constructs no timer and needs none. A timeout so large that adding the
+    /// remaining window to the current instant overflows `Instant` (for example
+    /// `Duration::MAX`) never fires, like a disabled timer.
     pub stall_timeout: Duration,
     /// Minimum size (bytes) of a range handed to a worker when stealing.
     ///
@@ -222,21 +227,33 @@ pub struct DownloadOptions {
 /// up a caller's drain. When other senders are still alive the release happens at
 /// the same point, but the channel stays open until they exit.
 ///
-/// A user `Drop` that panics is caught: the session token is cancelled before
-/// anything escapes, and while the thread is already unwinding the panic is
-/// swallowed so it cannot abort the process.
-struct ReleasePrefetched<T> {
+/// A user `Drop` that panics is caught: the session is aborted before anything
+/// escapes, and while the thread is already unwinding the panic is swallowed so
+/// it cannot abort the process.
+struct ReleasePrefetched<T, RE, WE>
+where
+    RE: Send + Unpin + 'static,
+    WE: Send + Unpin + 'static,
+{
     slot: Arc<Mutex<Option<T>>>,
-    token: CancellationToken,
+    control: Arc<SessionControl<RE, WE>>,
 }
 
-impl<T> ReleasePrefetched<T> {
-    const fn new(slot: Arc<Mutex<Option<T>>>, token: CancellationToken) -> Self {
-        Self { slot, token }
+impl<T, RE, WE> ReleasePrefetched<T, RE, WE>
+where
+    RE: Send + Unpin + 'static,
+    WE: Send + Unpin + 'static,
+{
+    const fn new(slot: Arc<Mutex<Option<T>>>, control: Arc<SessionControl<RE, WE>>) -> Self {
+        Self { slot, control }
     }
 }
 
-impl<T> Drop for ReleasePrefetched<T> {
+impl<T, RE, WE> Drop for ReleasePrefetched<T, RE, WE>
+where
+    RE: Send + Unpin + 'static,
+    WE: Send + Unpin + 'static,
+{
     fn drop(&mut self) {
         // The temporary lock guard is released at the end of this statement;
         // `value` then drops below, outside the lock.
@@ -244,10 +261,10 @@ impl<T> Drop for ReleasePrefetched<T> {
         let Some(value) = value else {
             return;
         };
-        // `CatchUnwindDrop` owns the panicking-destructor rules: cancel the
-        // token before a normal-path panic escapes, and swallow a second panic
-        // while the thread is already unwinding.
-        drop(CatchUnwindDrop::with_cancel(value, self.token.clone()));
+        // `CatchUnwindDrop` owns the panicking-destructor rules: claim the
+        // session's aborted end state before a normal-path panic escapes, and
+        // swallow a second panic while the thread is already unwinding.
+        drop(CatchUnwindDrop::with_cancel(value, self.control.clone()));
     }
 }
 
@@ -344,15 +361,21 @@ impl<T> Drop for ReleasePrefetched<T> {
 /// [`stall_timeout`](DownloadOptions::stall_timeout)) uses `tokio::time`
 /// timers when it is used, which require the runtime to have a time driver
 /// enabled (`enable_time` or `enable_all`); without one the timer panics (in a
-/// worker or the supervisor). Zero values never construct a timer, so the
-/// all-zero configuration runs on a runtime without a time driver.
+/// worker or the supervisor), and the task's guard aborts the session. Zero
+/// values never construct a timer, so the all-zero configuration runs on a
+/// runtime without a time driver.
 #[allow(clippy::too_many_lines)]
 pub fn download_multi<R: Puller, W: Pusher>(
     puller: R,
     prefetched: Option<R::Prefetched>,
-    mut pusher: W,
+    pusher: W,
     options: DownloadOptions,
 ) -> DownloadResult<TokioExecutor<R, W::Error>, R::Error, W::Error> {
+    // Guard the user values through every fallible initialization step before
+    // they have a shared session control: a panic would otherwise drop them
+    // while unwinding, and a panicking destructor would abort the process.
+    let puller = CatchUnwindDrop::new(puller);
+    let mut pusher = CatchUnwindDrop::new(pusher);
     // Move the ranges out and build the work queue before touching the sink or
     // spawning any task: `TaskQueue::new` asserts every range is not inverted
     // (`start > end`). A panic here must not leave a spawned write driver that
@@ -371,12 +394,6 @@ pub fn download_multi<R: Puller, W: Pusher>(
             .any(|range| range.start == 0 && range.start < range.end)
     });
     let prefetched = Arc::new(Mutex::new(prefetched));
-    // Guard the shared slot through every fallible initialization step (the
-    // work-queue build, `set_listener`, `spawn_blocking`, `set_threads`). A
-    // panic during setup would otherwise drop the last `Arc` while unwinding,
-    // and a panicking `Prefetched::drop` would abort the process. The guard
-    // holds its own strong reference until every safe owner is in place, then
-    // disarms before returning.
     let prefetched = CatchUnwindDrop::new(prefetched);
     let task_queue = TaskQueue::new(tasks.into_iter());
 
@@ -395,11 +412,18 @@ pub fn download_multi<R: Puller, W: Pusher>(
     let (tx_push, rx_push) =
         mpsc::bounded_async_blocking::<(WorkerId, ProgressEntry, Bytes)>(push_queue_cap);
     let executor_tx = tx.downgrade();
+    let puller = CatchUnwindDrop::with_cancel(puller.disarm(), control.clone());
+    let prefetched = CatchUnwindDrop::with_cancel(prefetched.disarm(), control.clone());
+    let pusher = CatchUnwindDrop::with_cancel(pusher.disarm(), control.clone());
+    // Claim `aborted` and cancel the session if a later setup step panics.
+    // Declared after `tx_push` so it drops (cancelling) before the queue sender
+    // disconnects and could let the write driver enter its flush.
+    let mut setup_guard = CompletionGuard::new(control.clone());
     let prefetched_for_driver = Arc::clone(&prefetched);
     let (push_handle, push_thread) = assembly::spawn_write_driver(
         control.clone(),
         tx,
-        pusher,
+        pusher.disarm(),
         move || match rx_push.recv_timeout(PUSH_POLL) {
             Ok((id, spin, data)) => Received::Item((id, spin, data)),
             Err(RecvTimeoutError::Timeout) => Received::Timeout,
@@ -407,27 +431,25 @@ pub fn download_multi<R: Puller, W: Pusher>(
         },
         options.retry_gap,
         options.max_unproductive_pushes,
-        move |token: &CancellationToken| {
+        move |driver_control: &Arc<SessionControl<R::Error, W::Error>>| {
             // Release an unused prefetched response even if the driver panics:
             // the normal return drops this guard at the end. An
             // already-consumed value left the slot, so the take is a no-op
             // then. Built inside the blocking task so an earlier panic (no
             // runtime, a panicking listener) still drops the guarded slot
             // through `CatchUnwindDrop` only.
-            ReleasePrefetched::new(prefetched_for_driver, token.clone())
+            ReleasePrefetched::new(prefetched_for_driver, driver_control.clone())
         },
     );
-
-    let _supervisor = assembly::spawn_supervisor(control.clone(), None, push_handle, push_thread);
 
     let min_chunk_size = Arc::new(AtomicU64::new(options.min_chunk_size.max(1)));
     let rt = tokio::runtime::Handle::current();
     let executor: TokioExecutor<R, W::Error> = TokioExecutor {
-        token: token.clone(),
+        control: control.clone(),
         tx: executor_tx,
         tx_push: tx_push.downgrade(),
         puller,
-        prefetched: Arc::clone(&prefetched),
+        prefetched,
         id: AtomicUsize::new(0),
         retry_gap: options.retry_gap,
         pull_timeout: options.pull_timeout,
@@ -437,17 +459,16 @@ pub fn download_multi<R: Puller, W: Pusher>(
         rt,
     };
     let _ = task_queue.set_threads(options.concurrent, options.min_chunk_size, Some(&executor));
-
-    // Every safe owner (the push driver and the executor) now holds its own
-    // strong reference, so the initialization guard is no longer needed.
-    let _prefetched_slot = prefetched.disarm();
-    DownloadResult::with_control(
+    let _supervisor = assembly::spawn_supervisor(control.clone(), None, push_handle, push_thread);
+    let result = DownloadResult::with_control(
         event_chain,
         Some((executor, task_queue)),
         token,
         Some(min_chunk_size),
         control,
-    )
+    );
+    setup_guard.complete();
+    result
 }
 
 /// A [`Handle`] implementation whose cancellation is a worker-local
@@ -496,16 +517,17 @@ where
 {
     tx: WeakTx<mpmc::List<Event<R::Error, WE>>>,
     tx_push: WeakTx<mpsc::Array<(WorkerId, ProgressEntry, Bytes)>>,
-    /// Session-wide cancellation token, shared with the push driver and with
-    /// [`DownloadResult::abort`]. Cancelling it broadcasts to every linked
-    /// worker token (including ones spawned after the cancel call), so a worker
-    /// only has to observe the cancel once to know the session is over.
-    token: CancellationToken,
-    puller: R,
+    /// Session end-state control, shared with the push driver, supervisor and
+    /// [`DownloadResult::abort`]. Its root token broadcasts cancellation to
+    /// every linked worker token (including ones spawned after the cancel
+    /// call), so a worker only has to observe the cancel once to know the
+    /// session is over.
+    control: Arc<SessionControl<R::Error, WE>>,
+    puller: SessionGuard<R, R::Error, WE>,
     /// The prefetched response, shared with every worker: only the task whose
     /// range starts at byte 0 takes it, and an unused one is released when the
     /// session's write driver exits (see [`download_multi`]).
-    prefetched: Arc<Mutex<Option<R::Prefetched>>>,
+    prefetched: SessionGuard<PrefetchedSlot<R>, R::Error, WE>,
     retry_gap: Duration,
     pull_timeout: Duration,
     /// Fed by every worker when a chunk is accepted; read by the session's
@@ -532,7 +554,7 @@ where
     type Handle = TokioHandle;
     fn execute(&self, task: ArmedTask, task_queue: TaskQueue<Self::Handle>) -> Self::Handle {
         let id = self.id.fetch_add(1, Ordering::SeqCst);
-        let token = self.token.child_token();
+        let token = self.control.token().child_token();
 
         let tx: Option<MTx<_>> = self.tx.upgrade();
         let tx_push: Option<MAsyncTx<_>> = self.tx_push.upgrade();
@@ -540,8 +562,6 @@ where
             return TokioHandle { token };
         };
 
-        let puller = self.puller.clone();
-        let prefetched = self.prefetched.clone();
         let min_chunk_size = self.min_chunk_size.clone();
         let pull_timeout = self.pull_timeout;
         let retry_gap = self.retry_gap;
@@ -556,12 +576,15 @@ where
         //
         // The outer guard is armed before the spawn and owned by `ArmedFuture`,
         // whose field order drops it **before** the future: a worker future
-        // dropped **before its first poll** then cancels the token before its
-        // captured senders go away, without relying on the compiler's capture
-        // drop order.
-        let completion_guard = CompletionGuard::new(self.token.clone());
-        let worker_guard_token = self.token.clone();
-        let session_token = self.token.clone();
+        // dropped **before its first poll** then claims `aborted` and cancels
+        // the token before its captured senders go away, without relying on the
+        // compiler's capture drop order.
+        let completion_guard = CompletionGuard::new(self.control.clone());
+        let worker_guard_control = self.control.clone();
+        let session_control = self.control.clone();
+        let puller = CatchUnwindDrop::with_cancel(R::clone(&self.puller), self.control.clone());
+        let prefetched =
+            CatchUnwindDrop::with_cancel(Arc::clone(&self.prefetched), self.control.clone());
         // Spawn on the session's runtime handle rather than through the
         // thread-local context: `set_threads` calls this while the caller may be
         // a plain OS thread (a GUI thread, for example), where `tokio::spawn`
@@ -569,8 +592,8 @@ where
         self.rt
             .spawn(ArmedFuture::new(completion_guard, async move {
                 let mut mode = engine::Mode::Shared(engine::Shared {
-                    puller: CatchUnwindDrop::with_cancel(puller, session_token.clone()),
-                    prefetched: CatchUnwindDrop::with_cancel(prefetched, session_token.clone()),
+                    puller,
+                    prefetched,
                     task,
                     task_queue,
                     id,
@@ -578,19 +601,19 @@ where
                     tx_push,
                     clock,
                     token: worker_token,
-                    session_token,
+                    control: session_control,
                     pull_timeout,
                     policy: engine::SharedPullPolicy::new(retry_gap),
                     min_chunk_size,
                     max_speculative,
                     current: 0..0,
                 });
-                // A body-local guard declared after `mode` cancels before the
-                // mode drops its senders on a panic/unwind after polling; the
-                // outer `ArmedFuture` guard covers drops before the first poll
-                // and while pending. On a normal exit `complete` makes both
-                // drops no-ops.
-                let mut completion_guard = CompletionGuard::new(worker_guard_token);
+                // A body-local guard declared after `mode` claims aborted and
+                // cancels before the mode drops its senders on a panic/unwind
+                // after polling; the outer `ArmedFuture` guard covers drops
+                // before the first poll and while pending. On a normal exit
+                // `complete` makes both drops no-ops.
+                let mut completion_guard = CompletionGuard::new(worker_guard_control);
                 mode.drive().await;
                 completion_guard.complete();
             }));
@@ -2686,6 +2709,19 @@ mod tests {
         drop(result);
     }
 
+    fn release_control() -> (CancellationToken, Arc<SessionControl<(), ()>>) {
+        let (tx, _rx) = mpmc::unbounded_async::<Event<(), ()>>();
+        let token = CancellationToken::new();
+        let clock = Arc::new(ProgressClock::new());
+        let control = Arc::new(SessionControl::new(
+            &tx,
+            token.clone(),
+            clock,
+            Duration::ZERO,
+        ));
+        (token, control)
+    }
+
     /// The guard the write driver installs must release an unconsumed prefetch
     /// while it unwinds, and must drop the value *after* the slot's lock is
     /// released: a slow user `Drop` may not hold the mutex a worker takes the
@@ -2713,8 +2749,8 @@ mod tests {
             dropped: dropped.clone(),
             unlocked_on_drop: unlocked_on_drop.clone(),
         });
-        let token = CancellationToken::new();
-        let guard = ReleasePrefetched::new(slot.clone(), token.clone());
+        let (token, control) = release_control();
+        let guard = ReleasePrefetched::new(slot.clone(), control);
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _guard = guard;
             panic!("write driver panic");
@@ -2731,8 +2767,21 @@ mod tests {
         );
         assert!(slot.lock().is_none(), "the slot must be empty afterwards");
         assert!(
-            !token.is_cancelled(),
-            "a Drop that returns normally must not cancel the session"
+            token.is_cancelled(),
+            "the enclosing unwind must cancel even though the value drop returns normally"
+        );
+
+        let (normal_token, normal_control) = release_control();
+        *slot.lock() = Some(Probe {
+            slot: slot.clone(),
+            dropped,
+            unlocked_on_drop,
+        });
+        drop(ReleasePrefetched::new(slot.clone(), normal_control));
+        assert!(slot.lock().is_none(), "a normal drop must release too");
+        assert!(
+            !normal_token.is_cancelled(),
+            "a Drop outside an unwind must not cancel the session"
         );
     }
 
@@ -2741,7 +2790,7 @@ mod tests {
     // one of the last two strong senders and the channel closes *during* the
     // unwind; the supervisor only observes the `JoinHandle` error after the
     // blocking task completes, which is strictly later. Without the driver's own
-    // `PanicGuard`, `is_aborted()` would therefore still read `false` exactly
+    // unwind guard, `is_aborted()` would therefore still read `false` exactly
     // when a caller's drain sees the close, and a session whose sink failed to
     // flush would look like a clean download.
     #[tokio::test(flavor = "multi_thread")]
@@ -3740,8 +3789,8 @@ mod tests {
         let drops = Arc::new(AtomicUsize::new(0));
         let slot: Arc<Mutex<Option<PanickingDrop>>> =
             Arc::new(Mutex::new(Some(PanickingDrop(drops.clone()))));
-        let token = CancellationToken::new();
-        let guard = ReleasePrefetched::new(slot.clone(), token.clone());
+        let (token, control) = release_control();
+        let guard = ReleasePrefetched::new(slot.clone(), control.clone());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(guard)));
         assert!(
             result.is_err(),
@@ -3751,6 +3800,11 @@ mod tests {
         assert!(
             token.is_cancelled(),
             "the session must be cancelled before the panic escapes"
+        );
+        assert_eq!(
+            control.state(),
+            crate::session::control::SessionState::ABORTED,
+            "the session must be claimed aborted before the panic escapes"
         );
         assert!(slot.lock().is_none(), "the slot must be empty afterwards");
     }
@@ -3770,8 +3824,8 @@ mod tests {
         let drops = Arc::new(AtomicUsize::new(0));
         let slot: Arc<Mutex<Option<PanickingDrop>>> =
             Arc::new(Mutex::new(Some(PanickingDrop(drops.clone()))));
-        let token = CancellationToken::new();
-        let guard = ReleasePrefetched::new(slot.clone(), token.clone());
+        let (token, control) = release_control();
+        let guard = ReleasePrefetched::new(slot.clone(), control.clone());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _guard = guard;
             panic!("write driver panic");
@@ -3781,6 +3835,11 @@ mod tests {
         assert!(
             token.is_cancelled(),
             "the drop panic must still cancel the session"
+        );
+        assert_eq!(
+            control.state(),
+            crate::session::control::SessionState::ABORTED,
+            "a panicking drop during unwind must still claim aborted"
         );
         assert!(slot.lock().is_none(), "the slot must be empty afterwards");
     }
@@ -4187,6 +4246,59 @@ mod tests {
     }
 
     #[test]
+    fn a_nonzero_stall_timeout_without_a_time_driver_aborts_the_multi_session() {
+        // The supervisor's stall timer needs a time driver; on a runtime
+        // without one its task panics. The supervisor guard must cancel the
+        // session, the worker must leave its pending stream, and the event
+        // channel must close instead of hanging the caller's drain.
+        #[derive(Clone)]
+        struct PendingPuller;
+        impl crate::Puller for PendingPuller {
+            type Error = std::convert::Infallible;
+            type Prefetched = ();
+            fn pull(
+                &mut self,
+                _range: Option<&ProgressEntry>,
+                _prefetched: Option<()>,
+            ) -> impl Future<
+                Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
+            > + Send {
+                std::future::ready(Ok(stream::pending::<
+                    crate::PullResult<Bytes, std::convert::Infallible>,
+                >()))
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a current-thread runtime without a time driver");
+        let result = rt.block_on(async {
+            let result = download_multi(
+                PendingPuller,
+                None,
+                MemPusher::with_capacity(0),
+                DownloadOptions {
+                    concurrent: 1,
+                    retry_gap: Duration::ZERO,
+                    push_queue_cap: 16,
+                    download_chunks: vec![0..16],
+                    pull_timeout: Duration::ZERO,
+                    stall_timeout: Duration::from_secs(60),
+                    min_chunk_size: 1,
+                    max_speculative: 1,
+                    max_unproductive_pushes: 3,
+                },
+            );
+            while result.event_chain().recv().await.is_ok() {}
+            result
+        });
+        assert!(
+            result.is_aborted(),
+            "the supervisor's timer panic must abort the session"
+        );
+    }
+
+    #[test]
     fn a_panicking_prefetched_drop_during_multi_initialization_does_not_abort() {
         // Run in a child process: a double panic aborts the process, which a
         // parent test cannot catch with `catch_unwind`. Two initialization
@@ -4291,6 +4403,104 @@ mod tests {
         .is_err();
         assert!(rejected, "the panicking listener must still panic");
         assert_eq!(drops.load(Ordering::SeqCst), 2);
+    }
+
+    #[derive(Clone)]
+    struct SetupDropPanicPuller(MockPuller);
+
+    impl crate::Puller for SetupDropPanicPuller {
+        type Error = std::convert::Infallible;
+        type Prefetched = ();
+
+        fn pull(
+            &mut self,
+            range: Option<&ProgressEntry>,
+            prefetched: Option<()>,
+        ) -> impl Future<
+            Output = crate::PullResult<impl crate::PullStream<Self::Error>, Self::Error>,
+        > + Send {
+            self.0.pull(range, prefetched)
+        }
+    }
+
+    impl Drop for SetupDropPanicPuller {
+        fn drop(&mut self) {
+            panic!("puller drop panic");
+        }
+    }
+
+    struct SetupDropPanicPusher;
+
+    impl Pusher for SetupDropPanicPusher {
+        type Error = std::io::Error;
+
+        fn set_listener(&mut self, _: crate::ProgressListener) {}
+
+        fn push(&mut self, _: &ProgressEntry, _: Bytes) -> Result<(), (Self::Error, Bytes)> {
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    impl Drop for SetupDropPanicPusher {
+        fn drop(&mut self) {
+            panic!("pusher drop panic");
+        }
+    }
+
+    #[test]
+    fn panicking_puller_and_pusher_drops_during_multi_initialization_do_not_abort() {
+        // A valid setup that panics in `spawn_blocking` (no runtime) unwinds
+        // through the wrapped puller and pusher; their panicking destructors
+        // must not turn that unwind into a process abort. Run in a child
+        // process because an abort cannot be caught by the parent test.
+        const CHILD_ENV: &str = "FAST_PULL_MULTI_SETUP_DROP_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("test executable");
+            let output = std::process::Command::new(exe)
+                .arg("--exact")
+                .arg(
+                    "engine::multi::tests::\
+                     panicking_puller_and_pusher_drops_during_multi_initialization_do_not_abort",
+                )
+                .arg("--nocapture")
+                .env(CHILD_ENV, "1")
+                .output()
+                .expect("spawn child test process");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "child test failed (a double panic would abort it) or did not run: status {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status,
+            );
+            return;
+        }
+
+        let data = build_mock_data(256);
+        let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = download_multi(
+                SetupDropPanicPuller(MockPuller::new(&data)),
+                None,
+                SetupDropPanicPusher,
+                DownloadOptions {
+                    concurrent: 1,
+                    retry_gap: Duration::ZERO,
+                    push_queue_cap: 16,
+                    download_chunks: vec![0..data.len() as u64],
+                    pull_timeout: Duration::ZERO,
+                    stall_timeout: Duration::ZERO,
+                    min_chunk_size: 1,
+                    max_speculative: 1,
+                    max_unproductive_pushes: 3,
+                },
+            );
+        }))
+        .is_err();
+        assert!(rejected, "calling outside a runtime must still panic");
     }
 
     #[derive(Clone)]

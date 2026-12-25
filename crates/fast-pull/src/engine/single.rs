@@ -70,9 +70,10 @@ pub struct DownloadOptions {
     /// Progress is a pulled chunk, a completed write, or the prefix a failed
     /// write already persisted (a leaf sink also reports every partial write
     /// through its progress listener); errors and new attempts are not progress
-    /// by themselves. The window starts when the session starts, so
-    /// `stall_timeout` has to exceed the time to first byte (DNS, connect, TLS),
-    /// or the first request is killed before it can deliver anything.
+    /// by themselves. The window starts when the session's supervisor starts
+    /// watching, after initialization completes, so setup time is not counted;
+    /// `stall_timeout` still has to exceed the time to first byte (DNS, connect,
+    /// TLS), or the first request is killed before it can deliver anything.
     ///
     /// The supervisor's stall timer observes this wall-clock window for the
     /// whole session, including a `push` call that is blocked inside the sink:
@@ -98,7 +99,9 @@ pub struct DownloadOptions {
     /// [`Duration::ZERO`] disables the guard. A nonzero timeout arms the
     /// supervisor's stall timer, so the runtime must have a time driver enabled
     /// (`enable_time` or `enable_all`); a zero timeout never constructs a timer
-    /// and needs none.
+    /// and needs none. A timeout so large that adding the remaining window to
+    /// the current instant overflows `Instant` (for example `Duration::MAX`)
+    /// never fires, like a disabled timer.
     pub stall_timeout: Duration,
     /// How many consecutive unproductive restarts are tolerated before the
     /// session is cancelled.
@@ -222,23 +225,24 @@ pub struct DownloadOptions {
 /// Any nonzero timeout or backoff ([`retry_gap`](DownloadOptions::retry_gap),
 /// [`stall_timeout`](DownloadOptions::stall_timeout)) uses `tokio::time`
 /// timers when it is used, which require the runtime to have a time driver
-/// enabled (`enable_time` or `enable_all`); without one the timer panics. Zero
+/// enabled (`enable_time` or `enable_all`); without one the timer panics inside
+/// the task (the supervisor here), and its guard aborts the session. Zero
 /// values never construct a timer, so the all-zero configuration runs on a
 /// runtime without a time driver.
 #[allow(clippy::too_many_lines)]
 pub fn download_single<R: Puller, W: Pusher>(
     puller: R,
     prefetched: Option<R::Prefetched>,
-    mut pusher: W,
+    pusher: W,
     options: DownloadOptions,
 ) -> DownloadResult<TokioExecutor<R, W::Error>, R::Error, W::Error> {
     const ID: usize = 0;
-    // Guard the prefetched value through every fallible initialization step:
-    // a panic (no runtime for `spawn_blocking`, a panicking sink listener)
-    // would otherwise drop the user value while unwinding, and a panicking
-    // `Prefetched::drop` would abort the process. It is disarmed when the value
-    // moves into the pull future.
+    // Guard the user values through every fallible initialization step before
+    // the session control exists. A panic during setup would otherwise drop
+    // them while unwinding, and a panicking destructor would abort the process.
+    let puller = CatchUnwindDrop::new(puller);
     let prefetched = CatchUnwindDrop::new(prefetched);
+    let mut pusher = CatchUnwindDrop::new(pusher);
     let SessionParts {
         control,
         event_chain,
@@ -253,10 +257,17 @@ pub fn download_single<R: Puller, W: Pusher>(
     // the crate's own limit instead; see `MAX_PUSH_QUEUE_SLOTS`.
     let push_queue_cap = engine::push_queue_slots(options.push_queue_cap);
     let (tx_push, rx_push) = spsc::bounded_async_blocking::<(ProgressEntry, Bytes)>(push_queue_cap);
+    let puller = CatchUnwindDrop::with_cancel(puller.disarm(), control.clone());
+    let prefetched = CatchUnwindDrop::with_cancel(prefetched.disarm(), control.clone());
+    let pusher = CatchUnwindDrop::with_cancel(pusher.disarm(), control.clone());
+    // Claim `aborted` and cancel the session if a later setup step panics.
+    // Declared after `tx_push` so it drops (cancelling) before the queue sender
+    // disconnects and could let the write driver enter its flush.
+    let mut setup_guard = CompletionGuard::new(control.clone());
     let (push_handle, push_thread) = assembly::spawn_write_driver(
         control.clone(),
         tx.clone(),
-        pusher,
+        pusher.disarm(),
         move || match rx_push.recv_timeout(PUSH_POLL) {
             Ok((spin, data)) => Received::Item((ID, spin, data)),
             Err(RecvTimeoutError::Timeout) => Received::Timeout,
@@ -267,15 +278,16 @@ pub fn download_single<R: Puller, W: Pusher>(
         |_| (),
     );
 
-    let pull_token = token.clone();
-    let inner_guard_token = pull_token.clone();
     // The outer guard is armed before the spawn and owned by `ArmedFuture`,
     // whose field order drops it **before** the future: a pull future dropped
     // **before its first poll** (a runtime shut down right after
-    // `download_single` returns) then cancels the token before its captured
-    // senders go away, without relying on the compiler's capture drop order.
-    let pull_guard = CompletionGuard::new(token.clone());
-    let prefetched = prefetched.disarm();
+    // `download_single` returns) then claims `aborted` and cancels the token
+    // before its captured senders go away, without relying on the compiler's
+    // capture drop order. The user values are already wrapped in
+    // `CatchUnwindDrop` before they are captured, so their destructors stay
+    // guarded even when the body never runs.
+    let pull_guard = CompletionGuard::new(control.clone());
+    let pull_control = control.clone();
     let pull_handle = tokio::spawn(ArmedFuture::new(pull_guard, async move {
         // An attempt that fails irrecoverably restarts from byte 0, so a
         // puller that always delivers the same prefix and then fails would
@@ -285,27 +297,29 @@ pub fn download_single<R: Puller, W: Pusher>(
         // they pile up; `max_unproductive_attempts` of `0` keeps the old
         // retry-forever behaviour and leaves the stall timer as the only bound.
         let mut mode = engine::Mode::Sequential(engine::Sequential {
-            puller: CatchUnwindDrop::with_cancel(puller, pull_token.clone()),
-            prefetched: CatchUnwindDrop::with_cancel(prefetched, pull_token.clone()),
+            puller,
+            prefetched,
             tx,
             tx_push,
             clock,
-            token: pull_token,
+            control: pull_control.clone(),
             policy: engine::PullPolicy::new(options.max_unproductive_attempts, options.retry_gap),
             downloaded: 0,
         });
-        // A body-local guard declared after `mode` cancels before the mode
-        // drops its senders on a panic/unwind after polling; the outer
-        // `ArmedFuture` guard covers drops before the first poll and while
-        // pending. On a normal exit `complete` makes both drops no-ops.
-        let mut completion_guard = CompletionGuard::new(inner_guard_token);
+        // A body-local guard declared after `mode` claims `aborted` and cancels
+        // before the mode drops its senders on a panic/unwind after polling;
+        // the outer `ArmedFuture` guard covers drops before the first poll and
+        // while pending. On a normal exit `complete` makes both drops no-ops.
+        let mut completion_guard = CompletionGuard::new(pull_control);
         mode.drive().await;
         completion_guard.complete();
     }));
 
     let _supervisor =
         assembly::spawn_supervisor(control.clone(), Some(pull_handle), push_handle, push_thread);
-    DownloadResult::with_control(event_chain, None, token, None, control)
+    let result = DownloadResult::with_control(event_chain, None, token, None, control);
+    setup_guard.complete();
+    result
 }
 
 #[cfg(test)]
@@ -2695,7 +2709,7 @@ mod tests {
     // is one of the last two strong senders and the channel closes *during* the
     // unwind; the supervisor only observes the `JoinHandle` error after the
     // blocking task completes, which is strictly later. Without the driver's own
-    // `PanicGuard`, `is_aborted()` would therefore still read `false` exactly
+    // unwind guard, `is_aborted()` would therefore still read `false` exactly
     // when a caller's drain sees the close, and a session whose sink failed to
     // flush would look like a clean download.
     #[tokio::test(flavor = "multi_thread")]
@@ -3247,6 +3261,56 @@ mod tests {
         assert_eq!(&**receive.lock(), expected);
     }
 
+    #[derive(Clone)]
+    struct NeverPuller;
+
+    impl Puller for NeverPuller {
+        type Error = std::convert::Infallible;
+        type Prefetched = ();
+
+        fn pull(
+            &mut self,
+            _range: Option<&ProgressEntry>,
+            _prefetched: Option<()>,
+        ) -> impl Future<Output = PullResult<impl PullStream<Self::Error>, Self::Error>> + Send
+        {
+            std::future::ready(Ok(stream::pending::<
+                PullResult<Bytes, std::convert::Infallible>,
+            >()))
+        }
+    }
+
+    #[test]
+    fn a_nonzero_stall_timeout_without_a_time_driver_aborts_instead_of_hanging() {
+        // A nonzero stall timer constructs a tokio timer in the supervisor, so
+        // a runtime without `enable_time` panics inside that task. The
+        // supervisor's completion guard must still abort the session and let
+        // the event channel close instead of leaving a pending pull alive.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a current-thread runtime without a time driver");
+        let result = rt.block_on(async {
+            let result = download_single(
+                NeverPuller,
+                None,
+                MemPusher::with_capacity(0),
+                DownloadOptions {
+                    retry_gap: Duration::ZERO,
+                    push_queue_cap: 16,
+                    stall_timeout: Duration::from_secs(60),
+                    max_unproductive_attempts: 3,
+                    max_unproductive_pushes: 3,
+                },
+            );
+            while result.event_chain().recv().await.is_ok() {}
+            result
+        });
+        assert!(
+            result.is_aborted(),
+            "the supervisor's timer panic must abort the session"
+        );
+    }
+
     #[test]
     fn a_panicking_prefetched_drop_during_single_initialization_does_not_abort() {
         // Run in a child process: a double panic aborts the process, which a
@@ -3308,6 +3372,93 @@ mod tests {
                 PanickingPrefetchPuller,
                 Some(PanickingDrop),
                 MemPusher::with_capacity(3),
+                DownloadOptions {
+                    retry_gap: Duration::ZERO,
+                    push_queue_cap: 16,
+                    stall_timeout: Duration::ZERO,
+                    max_unproductive_attempts: 3,
+                    max_unproductive_pushes: 3,
+                },
+            );
+        }))
+        .is_err();
+        assert!(panicked, "calling outside a runtime must still panic");
+    }
+
+    #[test]
+    fn panicking_puller_and_pusher_drops_during_single_initialization_do_not_abort() {
+        // Run in a child process: a second panic while unwinding aborts the
+        // process, which the parent cannot catch. Calling `download_single`
+        // outside a runtime panics in `spawn_blocking` after the user values
+        // were wrapped; both user destructors panic during the unwind and must
+        // be contained by the setup guards.
+        #[derive(Clone)]
+        struct DropPanicPuller;
+        impl Puller for DropPanicPuller {
+            type Error = std::convert::Infallible;
+            type Prefetched = ();
+            fn pull(
+                &mut self,
+                _range: Option<&ProgressEntry>,
+                _prefetched: Option<()>,
+            ) -> impl Future<Output = PullResult<impl PullStream<Self::Error>, Self::Error>> + Send
+            {
+                std::future::ready(Ok(stream::empty::<
+                    PullResult<Bytes, std::convert::Infallible>,
+                >()))
+            }
+        }
+        impl Drop for DropPanicPuller {
+            fn drop(&mut self) {
+                panic!("puller drop panic");
+            }
+        }
+
+        struct DropPanicPusher;
+        impl Pusher for DropPanicPusher {
+            type Error = std::io::Error;
+            fn set_listener(&mut self, _: crate::ProgressListener) {}
+            fn push(&mut self, _: &ProgressEntry, _: Bytes) -> Result<(), (Self::Error, Bytes)> {
+                Ok(())
+            }
+            fn flush(&mut self) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+        impl Drop for DropPanicPusher {
+            fn drop(&mut self) {
+                panic!("pusher drop panic");
+            }
+        }
+
+        const CHILD_ENV: &str = "FAST_PULL_SINGLE_SETUP_DROP_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("test executable");
+            let output = std::process::Command::new(exe)
+                .arg("--exact")
+                .arg(
+                    "engine::single::tests::\
+                     panicking_puller_and_pusher_drops_during_single_initialization_do_not_abort",
+                )
+                .arg("--nocapture")
+                .env(CHILD_ENV, "1")
+                .output()
+                .expect("spawn child test process");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "child test failed (a double panic would abort it) or did not run: status {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status,
+            );
+            return;
+        }
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = download_single(
+                DropPanicPuller,
+                None,
+                DropPanicPusher,
                 DownloadOptions {
                     retry_gap: Duration::ZERO,
                     push_queue_cap: 16,

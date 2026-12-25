@@ -24,6 +24,7 @@ use crate::engine::policy::{PullDecision, PullPolicy, SharedPullPolicy, StreamDe
 use crate::engine::wait::{sleep_or_pending, sleep_or_yield, wait_cancellable};
 use crate::multi::TokioHandle;
 use crate::session::clock::ProgressClock;
+use crate::session::control::{SessionControl, SessionGuard};
 use crate::session::panic::CatchUnwindDrop;
 use crate::{Event, ProgressEntry, PullStream, Puller, PullerError, WorkerId};
 use bytes::Bytes;
@@ -35,6 +36,9 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio_util::sync::CancellationToken;
+
+/// Shared slot holding the session's prefetched response for workers.
+pub type PrefetchedSlot<R> = Arc<Mutex<Option<<R as Puller>::Prefetched>>>;
 
 /// Worker id reported by the one pull task of a sequential session.
 const SEQUENTIAL_ID: usize = 0;
@@ -207,21 +211,21 @@ where
 pub struct Sequential<R: Puller, WE: Send + Unpin + 'static> {
     /// Rebuilt between attempts that failed; the source may not support Range,
     /// so there is no cursor to resume from. Wrapped so a panicking destructor
-    /// cancels the session before the senders below drop.
-    pub puller: CatchUnwindDrop<R>,
+    /// aborts the session before the senders below drop.
+    pub puller: SessionGuard<R, R::Error, WE>,
     /// The prefetched response handed to the first attempt. Every attempt of a
     /// sequential download starts at byte 0, so the first one consumes it (if
     /// it is still there) and later attempts get `None`. Wrapped like `puller`.
-    pub prefetched: CatchUnwindDrop<Option<R::Prefetched>>,
+    pub prefetched: SessionGuard<Option<R::Prefetched>, R::Error, WE>,
     /// Session event channel.
     pub tx: MTx<mpmc::List<Event<R::Error, WE>>>,
     /// Pull → push queue.
     pub tx_push: AsyncTx<spsc::Array<(ProgressEntry, Bytes)>>,
     /// Progress clock, beaten for every accepted chunk.
     pub clock: Arc<ProgressClock>,
-    /// Session cancellation; the sequential pull policy cancels it when an
+    /// Session end-state control; the sequential pull policy aborts it when an
     /// attempt bound gives up (the supervisor force-aborts the task otherwise).
-    pub token: CancellationToken,
+    pub control: Arc<SessionControl<R::Error, WE>>,
     /// Retry and consecutive-unproductive-restart policy; the session gives up
     /// when it passes the configured tolerance.
     pub policy: PullPolicy,
@@ -265,7 +269,7 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
                 // with `stall_timeout` off).
                 return match self.policy.request_failed(self.downloaded, retry_gap) {
                     PullDecision::GiveUp => {
-                        self.token.cancel();
+                        self.control.abort();
                         Outcome::Done
                     }
                     PullDecision::Backoff { gap, rebuild } => Outcome::Backoff { gap, rebuild },
@@ -324,7 +328,7 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
                             Outcome::Done
                         }
                         PullDecision::GiveUp => {
-                            self.token.cancel();
+                            self.control.abort();
                             Outcome::Done
                         }
                         PullDecision::Backoff { gap, rebuild } => {
@@ -353,10 +357,10 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
                             // attempt would repeat the same prefix again. The
                             // policy decided before any sleep, so a long
                             // `Retry-After` cannot delay the end or let the
-                            // stall timer fire first. Cancel the session; the
+                            // stall timer fire first. Abort the session; the
                             // caller sees `is_aborted()` and the API reports
                             // the download as incomplete.
-                            self.token.cancel();
+                            self.control.abort();
                             return Outcome::Done;
                         }
                         PullDecision::Backoff { gap, rebuild } => {
@@ -384,7 +388,7 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
 
     fn rebuild(&mut self) {
         let puller = R::clone(&self.puller);
-        self.puller = CatchUnwindDrop::with_cancel(puller, self.token.clone());
+        self.puller = CatchUnwindDrop::with_cancel(puller, self.control.clone());
     }
 }
 
@@ -396,14 +400,14 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
 pub struct Shared<R: Puller, WE: Send + Unpin + 'static> {
     /// Rebuilt between attempts that failed, so a retry leaves the rejected or
     /// wedged client and source IP behind. Wrapped so a panicking destructor
-    /// cancels the session before the senders below drop.
-    pub puller: CatchUnwindDrop<R>,
+    /// aborts the session before the senders below drop.
+    pub puller: SessionGuard<R, R::Error, WE>,
     /// The prefetched response, taken by the worker whose task starts at byte 0.
     /// Every worker shares it; once taken no other pull can consume it. If no
     /// task starts at 0 the session drops it before spawning anyone, and a value
     /// kept for a task is released when the write driver exits. Wrapped like
     /// `puller`.
-    pub prefetched: CatchUnwindDrop<Arc<Mutex<Option<R::Prefetched>>>>,
+    pub prefetched: SessionGuard<PrefetchedSlot<R>, R::Error, WE>,
     /// The armed task this worker fills.
     pub task: ArmedTask,
     /// Queue the completed range is deregistered from and fresh work is stolen
@@ -419,8 +423,9 @@ pub struct Shared<R: Puller, WE: Send + Unpin + 'static> {
     pub clock: Arc<ProgressClock>,
     /// Worker-local cancellation token.
     pub token: CancellationToken,
-    /// Session-wide cancellation token, used by the user-field drop guards.
-    pub session_token: CancellationToken,
+    /// Session end-state control, shared by the user-field drop guards and
+    /// abort signals.
+    pub control: Arc<SessionControl<R::Error, WE>>,
     /// Maximum time to wait for the request and for each next chunk.
     pub pull_timeout: Duration,
     /// Backoff and rebuild policy for this worker.
@@ -545,7 +550,7 @@ impl<R: Puller, WE: Send + Unpin + 'static> Shared<R, WE> {
 
     fn rebuild(&mut self) {
         let puller = R::clone(&self.puller);
-        self.puller = CatchUnwindDrop::with_cancel(puller, self.session_token.clone());
+        self.puller = CatchUnwindDrop::with_cancel(puller, self.control.clone());
     }
 }
 
@@ -853,16 +858,23 @@ mod tests {
         shape: Shape,
         reads: Arc<AtomicUsize>,
         tx_push: AsyncTx<spsc::Array<(ProgressEntry, Bytes)>>,
-        token: CancellationToken,
+        token: &CancellationToken,
     ) -> (Mode<DirectPuller, ()>, DirectEvents) {
         let (tx, rx) = mpmc::unbounded_async::<Event<Infallible, ()>>();
+        let clock = Arc::new(ProgressClock::new());
+        let control = Arc::new(SessionControl::new(
+            &tx,
+            token.clone(),
+            clock.clone(),
+            Duration::ZERO,
+        ));
         let mode = Mode::Sequential(Sequential {
-            puller: CatchUnwindDrop::with_cancel(DirectPuller { shape, reads }, token.clone()),
-            prefetched: CatchUnwindDrop::with_cancel(None, token.clone()),
+            puller: CatchUnwindDrop::with_cancel(DirectPuller { shape, reads }, control.clone()),
+            prefetched: CatchUnwindDrop::with_cancel(None, control.clone()),
             tx,
             tx_push,
-            clock: Arc::new(ProgressClock::new()),
-            token,
+            clock,
+            control,
             policy: PullPolicy::new(0, Duration::ZERO),
             downloaded: 0,
         });
@@ -887,7 +899,7 @@ mod tests {
             limit: 200,
         };
         let (tx_push, _rx_push) = spsc::bounded_async_blocking::<(ProgressEntry, Bytes)>(4);
-        let (mut mode, _events) = drive_sequential(shape, reads.clone(), tx_push, token.clone());
+        let (mut mode, _events) = drive_sequential(shape, reads.clone(), tx_push, &token);
         tokio::time::timeout(Duration::from_secs(5), mode.drive())
             .await
             .expect("an empty-chunk loop must end at the stream's own bound");
@@ -914,7 +926,7 @@ mod tests {
         let (tx_push, rx_push) = spsc::bounded_async_blocking::<(ProgressEntry, Bytes)>(4);
         // The driver is gone: close the receiving end before the pull starts.
         drop(rx_push);
-        let (mut mode, events) = drive_sequential(shape, reads.clone(), tx_push, token.clone());
+        let (mut mode, events) = drive_sequential(shape, reads.clone(), tx_push, &token);
         tokio::time::timeout(Duration::from_secs(5), mode.drive())
             .await
             .expect("a disconnected push queue must end the pull");
@@ -983,18 +995,25 @@ mod tests {
         let token = CancellationToken::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<FatalStreamError, ()>>();
         let (tx_push, _rx_push) = spsc::bounded_async_blocking::<(ProgressEntry, Bytes)>(4);
+        let clock = Arc::new(ProgressClock::new());
+        let control = Arc::new(SessionControl::new(
+            &tx,
+            token.clone(),
+            clock.clone(),
+            Duration::ZERO,
+        ));
         let mut policy = PullPolicy::new(1, Duration::from_secs(60));
         assert!(
             matches!(policy.request_failed(0, None), PullDecision::Backoff { .. }),
             "seed one tolerated unproductive attempt"
         );
         let mut mode = Mode::Sequential(Sequential {
-            puller: CatchUnwindDrop::with_cancel(FailingStreamPuller, token.clone()),
-            prefetched: CatchUnwindDrop::with_cancel(None, token.clone()),
+            puller: CatchUnwindDrop::with_cancel(FailingStreamPuller, control.clone()),
+            prefetched: CatchUnwindDrop::with_cancel(None, control.clone()),
             tx,
             tx_push,
-            clock: Arc::new(ProgressClock::new()),
-            token: token.clone(),
+            clock,
+            control,
             policy,
             downloaded: 0,
         });
@@ -1022,13 +1041,20 @@ mod tests {
         let token = CancellationToken::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<FatalStreamError, ()>>();
         let (tx_push, _rx_push) = spsc::bounded_async_blocking::<(ProgressEntry, Bytes)>(4);
+        let clock = Arc::new(ProgressClock::new());
+        let control = Arc::new(SessionControl::new(
+            &tx,
+            token.clone(),
+            clock.clone(),
+            Duration::ZERO,
+        ));
         let mut mode = Mode::Sequential(Sequential {
-            puller: CatchUnwindDrop::with_cancel(FailingStreamPuller, token.clone()),
-            prefetched: CatchUnwindDrop::with_cancel(None, token.clone()),
+            puller: CatchUnwindDrop::with_cancel(FailingStreamPuller, control.clone()),
+            prefetched: CatchUnwindDrop::with_cancel(None, control.clone()),
             tx,
             tx_push,
-            clock: Arc::new(ProgressClock::new()),
-            token: token.clone(),
+            clock,
+            control,
             policy: PullPolicy::new(1, Duration::from_millis(120)),
             downloaded: 0,
         });

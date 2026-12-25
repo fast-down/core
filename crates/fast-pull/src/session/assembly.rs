@@ -79,9 +79,11 @@ where
 ///
 /// `make_release` runs inside the blocking task on entry and returns a value
 /// kept alive until the driver exits (used by the multi engine to release an
-/// unused prefetched response on both the normal and panic paths). It is
-/// declared before the driver's event sender, so the sender drops and closes
-/// the channel before a slow/blocking user destructor runs.
+/// unused prefetched response on both the normal and panic paths). It receives
+/// the session control so a panicking user destructor can claim the aborted
+/// end state. The release value is declared before the driver's event sender,
+/// so the sender drops and closes the channel before a slow/blocking user
+/// destructor runs.
 ///
 /// The pusher is wrapped in a [`CatchUnwindDrop`] before the blocking task is
 /// spawned, so a panic in the spawn itself (for example, no runtime) cannot
@@ -104,7 +106,7 @@ where
     W: Pusher<Error = WE>,
     F: FnMut() -> Received + Send + 'static,
     R: Send + 'static,
-    M: FnOnce(&CancellationToken) -> R + Send + 'static,
+    M: FnOnce(&Arc<SessionControl<RE, WE>>) -> R + Send + 'static,
 {
     let push_thread = Arc::new(OnceLock::new());
     let pusher = CatchUnwindDrop::with_cancel(pusher, control.clone());
@@ -112,10 +114,9 @@ where
         let push_thread = push_thread.clone();
         move || {
             let _ = push_thread.set(std::thread::current());
-            let token = control.token();
             // Declared before the event sender below so it drops after the
             // channel has already closed on every exit path.
-            let _release = make_release(token);
+            let _release = make_release(&control);
             // Move the captured sender into a body local declared *after* the
             // release guard: locals drop in reverse declaration order, so on
             // both the normal path and during an unwind this sender — the last
