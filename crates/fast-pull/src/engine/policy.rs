@@ -674,6 +674,11 @@ mod tests {
             FlushPolicy::new(Duration::from_secs(10), Duration::from_millis(10), 0, 0, 0);
         assert_eq!(policy.next(t0, false), FlushStep::TryFlush);
         assert_eq!(
+            policy.next(t0 + Duration::from_secs(3600), false),
+            FlushStep::TryFlush,
+            "no failure has started a window yet"
+        );
+        assert_eq!(
             policy.on_failure(t0, false, 0, 0),
             FlushStep::Retry {
                 wait: Duration::from_millis(10)
@@ -710,6 +715,52 @@ mod tests {
             FlushStep::GiveUp,
             "the second zero-progress failure crosses the window and exhausts \
              the bound: the bound decides, without `Stalled`"
+        );
+    }
+
+    #[test]
+    fn flush_policy_truncates_the_retry_wait_to_the_remaining_window_but_keeps_the_floor() {
+        let t0 = Instant::now();
+        // A huge `retry_gap` must not sleep past the stall window.
+        let mut policy =
+            FlushPolicy::new(Duration::from_secs(10), Duration::from_millis(10), 0, 0, 0);
+        assert_eq!(
+            policy.on_failure(t0, false, 0, 0),
+            FlushStep::Retry {
+                wait: Duration::from_millis(10)
+            },
+            "the first retry is capped at the whole remaining window"
+        );
+        assert_eq!(
+            policy.on_failure(t0 + Duration::from_millis(6), false, 0, 0),
+            FlushStep::Retry {
+                wait: Duration::from_millis(4)
+            },
+            "the retry is capped at the remaining 4 ms"
+        );
+        assert_eq!(
+            policy.on_failure(t0 + Duration::from_micros(9_500), false, 0, 0),
+            FlushStep::Retry {
+                wait: Duration::from_millis(1)
+            },
+            "a sub-millisecond remaining window is raised to the retry floor"
+        );
+        assert_eq!(
+            policy.on_failure(t0 + Duration::from_millis(10), false, 0, 0),
+            FlushStep::Stalled
+        );
+    }
+
+    #[test]
+    fn flush_policy_applies_the_retry_floor_to_a_zero_gap() {
+        let t0 = Instant::now();
+        let mut policy = FlushPolicy::new(Duration::ZERO, Duration::from_secs(1), 0, 0, 0);
+        assert_eq!(
+            policy.on_failure(t0, false, 0, 0),
+            FlushStep::Retry {
+                wait: Duration::from_millis(1)
+            },
+            "a zero retry gap is raised to the 1 ms flush floor"
         );
     }
 
