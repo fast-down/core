@@ -5726,6 +5726,79 @@ mod tests {
         assert_eq!(caller.get(), 100..110);
     }
 
+    /// A `Handle` whose `Drop` panics once: the queue drops handles while
+    /// holding its lock. The unwind must release the lock and leave the queue
+    /// consistent and usable.
+    struct PanicDropHandle {
+        panicked: Arc<AtomicBool>,
+    }
+    impl Handle for PanicDropHandle {
+        fn abort(&mut self) {}
+    }
+    impl Drop for PanicDropHandle {
+        fn drop(&mut self) {
+            assert!(
+                self.panicked.swap(true, Ordering::SeqCst),
+                "handle drop panicked"
+            );
+        }
+    }
+
+    #[test]
+    fn a_panicking_drop_in_cancel_task_leaves_the_queue_usable() {
+        let panicked = Arc::new(AtomicBool::new(false));
+        let q: TaskQueue<PanicDropHandle> = TaskQueue::new(core::iter::empty());
+        let mut caller = ArmedTask::new(0..10);
+        let mut twin = ArmedTask::new(0..0);
+        twin.share_state(caller.as_task());
+        {
+            let mut guard = q.inner.lock();
+            guard.running.push_back((
+                caller.handle(),
+                PanicDropHandle {
+                    panicked: panicked.clone(),
+                },
+            ));
+            guard.running.push_back((
+                twin.handle(),
+                PanicDropHandle {
+                    panicked: panicked.clone(),
+                },
+            ));
+        }
+        assert!(q.add(Task::new(100..110)), "a live worker exists");
+
+        let panicked_drop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            q.cancel_task(&caller);
+        }))
+        .is_err();
+        assert!(
+            panicked_drop,
+            "the handle's drop panic must escape `cancel_task`"
+        );
+        assert!(
+            panicked.load(Ordering::SeqCst),
+            "the twin's handle was dropped"
+        );
+
+        {
+            let guard = q.inner.lock();
+            assert_eq!(guard.running.len(), 1, "the twin is deregistered");
+            assert!(
+                guard.running[0].0.same_identity(caller.as_task()),
+                "the caller's own registration survived"
+            );
+            assert_eq!(guard.cancelled.len(), 1, "the twin is parked in cancelled");
+            assert_eq!(guard.waiting.len(), 1, "the queued task is untouched");
+        }
+        assert_eq!(
+            q.steal(&mut caller, 1, 1),
+            StealOutcome::Refilled,
+            "the queue must still be usable after the unwind"
+        );
+        assert_eq!(caller.get(), 100..110);
+    }
+
     /// An executor whose handles panic on `abort`, for the shrink path.
     struct PanicAbortExecutor {
         slots: Arc<Mutex<Vec<Option<ArmedTask>>>>,
