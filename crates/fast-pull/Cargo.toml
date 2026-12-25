@@ -22,12 +22,12 @@ fast-steal.workspace = true
 futures.workspace = true
 memmap2 = { version = "0.9", optional = true }
 parking_lot.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
 tokio-util = "0.7"
 
 [dev-dependencies]
 tempfile = "3.1"
-tokio = { workspace = true, features = ["io-util", "rt-multi-thread", "test-util"] }
+tokio = { workspace = true, features = ["io-util", "rt-multi-thread", "sync", "test-util"] }
 
 [features]
 file = ["dep:memmap2", "tokio/fs"]
