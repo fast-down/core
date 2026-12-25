@@ -32,12 +32,18 @@
 
 use crate::Event;
 use crate::session::clock::ProgressClock;
-use crate::session::panic::CancelOnIncompleteDrop;
+use crate::session::panic::{CancelOnIncompleteDrop, CatchUnwindDrop};
 use crossfire::{MTx, WeakTx, mpmc};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
+
+/// User state wrapped so a panicking destructor aborts the session.
+///
+/// The guard claims `aborted` and cancels the root token before the panic
+/// escapes, and swallows a second panic while the thread is already unwinding.
+pub type SessionGuard<T, RE, WE> = CatchUnwindDrop<T, Arc<SessionControl<RE, WE>>>;
 
 /// A snapshot of the session's end-of-download phase.
 ///
@@ -304,6 +310,24 @@ where
     fn cancel_on_incomplete_drop(&self) {
         self.on_incomplete_drop();
     }
+
+    fn cancel_on_panic(&self) {
+        self.abort();
+    }
+}
+
+impl<RE, WE> CancelOnIncompleteDrop for &SessionControl<RE, WE>
+where
+    RE: Send + Unpin + 'static,
+    WE: Send + Unpin + 'static,
+{
+    fn cancel_on_incomplete_drop(&self) {
+        (*self).on_incomplete_drop();
+    }
+
+    fn cancel_on_panic(&self) {
+        (*self).abort();
+    }
 }
 
 #[cfg(test)]
@@ -557,6 +581,27 @@ mod tests {
         drop(CompletionGuard::new(other.clone()));
         assert!(other.is_cancelled());
         assert_eq!(other.state(), SessionState::ABORTED);
+    }
+
+    #[test]
+    fn a_panicking_unwind_cancels_even_a_completed_session() {
+        let (control, _tx, _rx) = new_control(Duration::from_secs(1));
+        assert!(control.begin_flush());
+        assert!(control.complete());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = crate::session::panic::CatchUnwindDrop::with_cancel((), control.clone());
+            panic!("write driver panic");
+        }));
+        assert!(result.is_err(), "the panic must still unwind");
+        assert_eq!(
+            control.state(),
+            SessionState::COMPLETED,
+            "a panic must not rewrite the state of a finished session"
+        );
+        assert!(
+            control.is_cancelled(),
+            "a panicking unwind must cancel the token even after completion"
+        );
     }
 
     #[test]

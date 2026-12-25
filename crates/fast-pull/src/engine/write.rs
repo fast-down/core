@@ -99,7 +99,7 @@ where
         // already unwinding would abort the process before the driver's panic
         // guard can cancel the session. The wrapper swallows that second panic
         // and cancels `token` before the unwind continues.
-        let mut pusher = CatchUnwindDrop::with_token(pusher, self.control.token().clone());
+        let mut pusher = CatchUnwindDrop::with_cancel(pusher, self.control);
         let mut policy = PushPolicy::new(self.retry_gap, self.max_unproductive_pushes);
         let waiter = Waiter::new(self.control.token());
         let clock = self.control.clock();

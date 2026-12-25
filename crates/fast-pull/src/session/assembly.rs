@@ -9,7 +9,7 @@ use crate::engine::wait;
 use crate::engine::write::{self, Received};
 use crate::session::clock::ProgressClock;
 use crate::session::control::SessionControl;
-use crate::session::panic::{ArmedFuture, CompletionGuard, PanicGuard};
+use crate::session::panic::{ArmedFuture, CatchUnwindDrop, CompletionGuard};
 use crate::{Event, PushError, Pusher};
 use crossfire::{MAsyncRx, MTx, mpmc};
 use std::sync::{Arc, OnceLock};
@@ -83,6 +83,10 @@ where
 /// declared before the driver's event sender, so the sender drops and closes
 /// the channel before a slow/blocking user destructor runs.
 ///
+/// The pusher is wrapped in a [`CatchUnwindDrop`] before the blocking task is
+/// spawned, so a panic in the spawn itself (for example, no runtime) cannot
+/// turn a panicking sink destructor into a process abort.
+///
 /// Returns the join handle and the cell holding the blocking thread handle so
 /// the supervisor can `unpark` a driver waiting in the retry gap.
 pub fn spawn_write_driver<RE, WE, W, F, R, M>(
@@ -103,6 +107,7 @@ where
     M: FnOnce(&CancellationToken) -> R + Send + 'static,
 {
     let push_thread = Arc::new(OnceLock::new());
+    let pusher = CatchUnwindDrop::with_cancel(pusher, control.clone());
     let handle = tokio::task::spawn_blocking({
         let push_thread = push_thread.clone();
         move || {
@@ -117,15 +122,16 @@ where
             // strong one once every worker is gone — is dropped before the
             // release guard runs its user-state destructor.
             let _driver_tx = tx;
-            // The write driver's own panic guard. A panic here must abort the
+            // The write driver's own unwind guard. A panic here must abort the
             // session *before* the event sender drops: once the final flush
             // runs every worker is gone and the event channel closes during
             // this unwind, while the supervisor only sees the `JoinHandle`
             // error after the blocking task completes. Declared after the
             // sender so it is dropped first during the unwind; on a normal
-            // return it is a no-op, because `Drop` only cancels while
-            // panicking.
-            let _panic_guard = PanicGuard(token.clone());
+            // return it is a no-op, because `CatchUnwindDrop` only notifies
+            // while unwinding (its unit value cannot panic).
+            let _unwind_guard = CatchUnwindDrop::with_cancel((), control.clone());
+            let pusher = pusher.disarm();
             write::Ctx {
                 control: control.as_ref(),
                 retry_gap,

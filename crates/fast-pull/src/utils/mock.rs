@@ -50,7 +50,7 @@ impl Puller for MockPuller {
     ) -> impl Future<Output = PullResult<impl PullStream<Self::Error>, Self::Error>> {
         let data = match range {
             Some(r) => {
-                // A `PanicGuard` would turn a bare slice panic into a session
+                // An unwind guard would turn a bare slice panic into a session
                 // abort, hiding which range was wrong. Report it with the range
                 // and the source length instead.
                 let start = usize::try_from(r.start)
@@ -141,7 +141,7 @@ mod tests {
     #[should_panic(expected = "out of bounds for a 10 byte source")]
     fn mock_puller_out_of_bounds_range_names_the_range_and_source() {
         // A bare slice panic is swallowed and re-reported as an aborted session
-        // by `PanicGuard`, so the message must say what went wrong.
+        // by an unwind guard, so the message must say what went wrong.
         let data = build_mock_data(10);
         let mut puller = MockPuller::new(&data);
         drop(puller.pull(Some(&(5..20)), None));

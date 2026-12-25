@@ -384,7 +384,7 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
 
     fn rebuild(&mut self) {
         let puller = R::clone(&self.puller);
-        self.puller = CatchUnwindDrop::with_token(puller, self.token.clone());
+        self.puller = CatchUnwindDrop::with_cancel(puller, self.token.clone());
     }
 }
 
@@ -545,7 +545,7 @@ impl<R: Puller, WE: Send + Unpin + 'static> Shared<R, WE> {
 
     fn rebuild(&mut self) {
         let puller = R::clone(&self.puller);
-        self.puller = CatchUnwindDrop::with_token(puller, self.session_token.clone());
+        self.puller = CatchUnwindDrop::with_cancel(puller, self.session_token.clone());
     }
 }
 
@@ -857,8 +857,8 @@ mod tests {
     ) -> (Mode<DirectPuller, ()>, DirectEvents) {
         let (tx, rx) = mpmc::unbounded_async::<Event<Infallible, ()>>();
         let mode = Mode::Sequential(Sequential {
-            puller: CatchUnwindDrop::with_token(DirectPuller { shape, reads }, token.clone()),
-            prefetched: CatchUnwindDrop::with_token(None, token.clone()),
+            puller: CatchUnwindDrop::with_cancel(DirectPuller { shape, reads }, token.clone()),
+            prefetched: CatchUnwindDrop::with_cancel(None, token.clone()),
             tx,
             tx_push,
             clock: Arc::new(ProgressClock::new()),
@@ -989,8 +989,8 @@ mod tests {
             "seed one tolerated unproductive attempt"
         );
         let mut mode = Mode::Sequential(Sequential {
-            puller: CatchUnwindDrop::with_token(FailingStreamPuller, token.clone()),
-            prefetched: CatchUnwindDrop::with_token(None, token.clone()),
+            puller: CatchUnwindDrop::with_cancel(FailingStreamPuller, token.clone()),
+            prefetched: CatchUnwindDrop::with_cancel(None, token.clone()),
             tx,
             tx_push,
             clock: Arc::new(ProgressClock::new()),
@@ -1023,8 +1023,8 @@ mod tests {
         let (tx, _rx) = mpmc::unbounded_async::<Event<FatalStreamError, ()>>();
         let (tx_push, _rx_push) = spsc::bounded_async_blocking::<(ProgressEntry, Bytes)>(4);
         let mut mode = Mode::Sequential(Sequential {
-            puller: CatchUnwindDrop::with_token(FailingStreamPuller, token.clone()),
-            prefetched: CatchUnwindDrop::with_token(None, token.clone()),
+            puller: CatchUnwindDrop::with_cancel(FailingStreamPuller, token.clone()),
+            prefetched: CatchUnwindDrop::with_cancel(None, token.clone()),
             tx,
             tx_push,
             clock: Arc::new(ProgressClock::new()),

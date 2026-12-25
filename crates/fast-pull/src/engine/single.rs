@@ -285,8 +285,8 @@ pub fn download_single<R: Puller, W: Pusher>(
         // they pile up; `max_unproductive_attempts` of `0` keeps the old
         // retry-forever behaviour and leaves the stall timer as the only bound.
         let mut mode = engine::Mode::Sequential(engine::Sequential {
-            puller: CatchUnwindDrop::with_token(puller, pull_token.clone()),
-            prefetched: CatchUnwindDrop::with_token(prefetched, pull_token.clone()),
+            puller: CatchUnwindDrop::with_cancel(puller, pull_token.clone()),
+            prefetched: CatchUnwindDrop::with_cancel(prefetched, pull_token.clone()),
             tx,
             tx_push,
             clock,

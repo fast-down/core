@@ -247,7 +247,7 @@ impl<T> Drop for ReleasePrefetched<T> {
         // `CatchUnwindDrop` owns the panicking-destructor rules: cancel the
         // token before a normal-path panic escapes, and swallow a second panic
         // while the thread is already unwinding.
-        drop(CatchUnwindDrop::with_token(value, self.token.clone()));
+        drop(CatchUnwindDrop::with_cancel(value, self.token.clone()));
     }
 }
 
@@ -569,8 +569,8 @@ where
         self.rt
             .spawn(ArmedFuture::new(completion_guard, async move {
                 let mut mode = engine::Mode::Shared(engine::Shared {
-                    puller: CatchUnwindDrop::with_token(puller, session_token.clone()),
-                    prefetched: CatchUnwindDrop::with_token(prefetched, session_token.clone()),
+                    puller: CatchUnwindDrop::with_cancel(puller, session_token.clone()),
+                    prefetched: CatchUnwindDrop::with_cancel(prefetched, session_token.clone()),
                     task,
                     task_queue,
                     id,
