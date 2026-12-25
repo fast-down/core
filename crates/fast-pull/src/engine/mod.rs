@@ -43,6 +43,16 @@ pub type PrefetchedSlot<R> = Arc<Mutex<Option<<R as Puller>::Prefetched>>>;
 /// Worker id reported by the one pull task of a sequential session.
 const SEQUENTIAL_ID: usize = 0;
 
+/// Number of immediately ready non-empty chunks a pull loop handles before
+/// yielding so the runtime can schedule other tasks.
+///
+/// An always-ready stream and a push queue with free slots make both `await`
+/// points inside the loop complete without suspending. Without this periodic
+/// yield the loop would hold its runtime thread inside one poll: other tasks
+/// (including the session supervisor) could not run and the supervisor's
+/// `JoinHandle::abort` would never find a suspension point to land on.
+const STREAM_YIELD_INTERVAL: u32 = 16;
+
 /// Upper bound on the pull→push queue's slot count.
 ///
 /// The queue allocates every slot when the session is built, not as chunks
@@ -277,6 +287,7 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
                 };
             }
         };
+        let mut ready_chunks: u32 = 0;
         loop {
             match stream.try_next().await {
                 Ok(Some(chunk)) => {
@@ -292,6 +303,14 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
                         // cancellation token it polls itself.
                         tokio::task::yield_now().await;
                         continue;
+                    }
+                    ready_chunks = ready_chunks.wrapping_add(1);
+                    if ready_chunks.is_multiple_of(STREAM_YIELD_INTERVAL) {
+                        // An always-ready non-empty stream with room in the
+                        // push queue never suspends on either await below, so
+                        // periodically yield for the same reason as the empty
+                        // branch.
+                        tokio::task::yield_now().await;
                     }
                     let len = chunk.len() as u64;
                     let span = self.downloaded..(self.downloaded + len);
@@ -603,6 +622,7 @@ where
     E: PullerError,
     WE: Send + Unpin + 'static,
 {
+    let mut ready_chunks: u32 = 0;
     loop {
         let t = tokio::select! {
             () = ctx.worker_token.cancelled() => return StreamExit::Cancelled,
@@ -629,6 +649,14 @@ where
                     // stall timer and the other workers.
                     tokio::task::yield_now().await;
                     continue;
+                }
+                ready_chunks = ready_chunks.wrapping_add(1);
+                if ready_chunks.is_multiple_of(STREAM_YIELD_INTERVAL) {
+                    // An always-ready non-empty stream with room in the push
+                    // queue never suspends on the `tx_push.send` below, so
+                    // periodically yield to let the runtime schedule other
+                    // workers, the supervisor and its cancellation wakeups.
+                    tokio::task::yield_now().await;
                 }
                 let len = chunk.len() as u64;
                 let (span, last) = match ctx.task.safe_add_start(start, len) {
@@ -911,6 +939,36 @@ mod tests {
         assert!(
             token.is_cancelled(),
             "the stream cancelled the token, and the loop simply did not watch it"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_ready_non_empty_stream_yields_to_other_tasks() {
+        // An always-ready non-empty stream plus a push queue with free space
+        // makes both awaits in the sequential attempt complete without
+        // suspending. The loop must still yield periodically or a sibling task,
+        // the session supervisor and a pending `abort()` would never run.
+        let reads = Arc::new(AtomicUsize::new(0));
+        let token = CancellationToken::new();
+        let chunks = 1024usize;
+        let (tx_push, _rx_push) =
+            spsc::bounded_async_blocking::<(ProgressEntry, Bytes)>(chunks + 1);
+        let (mut mode, _events) =
+            drive_sequential(Shape::Data(chunks), reads.clone(), tx_push, &token);
+
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let observed = reads.clone();
+        tokio::spawn(async move {
+            let _ = seen_tx.send(observed.load(Ordering::SeqCst));
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), mode.drive())
+            .await
+            .expect("the bounded stream must finish");
+        let seen = seen_rx.await.expect("the sibling task must report");
+        assert!(
+            seen < chunks,
+            "the pull loop never yielded to the runtime: sibling saw {seen} of {chunks} chunks"
         );
     }
 

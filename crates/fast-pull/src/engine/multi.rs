@@ -2943,6 +2943,70 @@ mod tests {
         );
     }
 
+    /// An always-ready non-empty stream with free queue slots makes every await
+    /// in the worker streaming loop complete without suspending. The loop must
+    /// still yield periodically so other runtime tasks can run.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_ready_non_empty_stream_yields_from_the_worker_loop() {
+        use std::convert::Infallible;
+
+        let chunks = 1024u64;
+        let queue = TaskQueue::new(std::iter::once(0..chunks));
+        let executor = RetainedTaskExecutor {
+            task: Mutex::new(None),
+        };
+        let _ = queue.set_threads(1, 1, Some(&executor));
+        let task = executor
+            .task
+            .lock()
+            .take()
+            .expect("the queue must hand the worker its task");
+
+        let (tx, _events) = mpmc::unbounded_async::<Event<Infallible, Infallible>>();
+        let (tx_push, _rx_push) =
+            mpsc::bounded_async_blocking::<(WorkerId, ProgressEntry, Bytes)>((chunks as usize) + 1);
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let policy = crate::engine::SharedPullPolicy::new(Duration::ZERO);
+        let ctx = crate::engine::StreamCtx {
+            task: &task,
+            task_queue: &queue,
+            id: 0,
+            tx: &tx,
+            tx_push: &tx_push,
+            clock: &clock,
+            worker_token: &token,
+            pull_timeout: Duration::ZERO,
+            policy: &policy,
+        };
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = reads.clone();
+        let stream = stream::iter(
+            (0..chunks).map(|_| Ok::<_, (Infallible, Option<Duration>)>(Bytes::from_static(b"ab"))),
+        )
+        .inspect(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let observed = reads.clone();
+        tokio::spawn(async move {
+            let _ = seen_tx.send(observed.load(Ordering::SeqCst));
+        });
+
+        let exit = crate::engine::run_stream(stream, 0, &ctx).await;
+        assert!(matches!(
+            exit,
+            crate::engine::StreamExit::Claim { rebuild: false }
+        ));
+        let seen = seen_rx.await.expect("the sibling task must report");
+        assert!(
+            seen < chunks as usize,
+            "the worker loop never yielded to the runtime: sibling saw {seen} of {chunks} chunks"
+        );
+    }
+
     /// A twin can be ahead of the local cursor: the shared cursor then starts
     /// past the bytes the body is about to deliver. That is not an end — once
     /// the local cursor catches up, later chunks can still claim the remaining
