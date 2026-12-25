@@ -839,6 +839,48 @@ mod tests {
         assert_eq!(control.state(), SessionState::STALLED);
     }
 
+    #[test]
+    fn the_flush_branch_rejects_a_session_the_stall_timer_already_won() {
+        // Exercise `Ctx::flush`'s `begin_flush()` rejection directly: a
+        // stalled session must not announce `Flushing` or touch the sink.
+        let timeout = Duration::from_millis(50);
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+        let control = SessionControl::new(&tx, token, clock, timeout);
+        assert!(
+            control.on_stall_timeout(Instant::now() + timeout + Duration::from_millis(1)),
+            "the stall timer decides first"
+        );
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let ctx = Ctx {
+            control: &control,
+            retry_gap: Duration::ZERO,
+            max_unproductive_pushes: 0,
+        };
+        let mut pusher = CountingFlush {
+            flushes: flushes.clone(),
+        };
+        assert!(
+            !ctx.flush(&mut pusher),
+            "a stalled session must not claim the final flush"
+        );
+        assert_eq!(
+            flushes.load(Ordering::SeqCst),
+            0,
+            "the sink must not be flushed"
+        );
+        assert_eq!(control.state(), SessionState::STALLED);
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert!(
+            matches!(events.as_slice(), [Event::Stalled(t)] if *t == timeout),
+            "only the stall event may be reported, got: {events:?}"
+        );
+    }
+
     /// Blocks inside `flush` until the test releases it.
     struct BlockingFlush {
         entered: std::sync::mpsc::Sender<()>,

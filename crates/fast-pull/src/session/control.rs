@@ -18,10 +18,12 @@
 //!   bytes nobody will finalise.
 //! * [`expire_flush_window`](SessionControl::expire_flush_window) (`flushing` →
 //!   `stalled`) — the flush gave up on its own window; it may report `Stalled`.
-//! * [`abort`](SessionControl::abort) (`running` or `flushing` → `aborted`) — the
-//!   session ended without a stall decision (a caller's `abort()`/drop, or the
-//!   write driver giving up on a sink), so neither the stall timer nor the flush
-//!   may report it as an engine stall.
+//! * [`on_incomplete_drop`](SessionControl::on_incomplete_drop) (or the
+//!   private claim behind [`abort`](SessionControl::abort), `running` or
+//!   `flushing` → `aborted`) — the session ended without a stall decision (a
+//!   caller's `abort()`/drop, a guard whose task ended incomplete, or the write
+//!   driver giving up on a sink), so neither the stall timer nor the flush may
+//!   report it as an engine stall.
 //! * [`complete`](SessionControl::complete) (`flushing` → `completed`) — the
 //!   final flush succeeded; a supervisor dropped afterwards must not cancel the
 //!   finished session.
@@ -174,10 +176,15 @@ where
     /// Mark the session complete after the final flush succeeded and the sink
     /// has been dropped.
     ///
-    /// Returns `true` when the flush still owned the session. A caller abort
-    /// that already claimed `aborted` is left alone (the cancelled token still
-    /// reports the session as aborted).
+    /// Returns `true` when the flush still owned the session. If the token is
+    /// already cancelled (a caller's abort or a guard), or the session left
+    /// `flushing` in the meantime, the session is not completed and this
+    /// returns `false` (a running/flushing state is claimed `aborted`).
     pub fn complete(&self) -> bool {
+        if self.token.is_cancelled() {
+            self.claim_aborted();
+            return false;
+        }
         self.state
             .transition(SessionState::FLUSHING, SessionState::COMPLETED)
     }
@@ -198,11 +205,15 @@ where
         self.token.cancel();
     }
 
-    /// Cancel a session whose supervisor was dropped without completing it.
+    /// Claim that a guarded task (the supervisor, the setup guard, a pull task
+    /// or a worker) ended without completing.
     ///
-    /// A completed session stays complete; any other state is cancelled so an
-    /// interrupted supervisor cannot leave a truncated download looking alive.
-    pub fn on_supervisor_dropped(&self) {
+    /// The state is claimed `aborted` if the session is still running or
+    /// flushing, so a concurrent `complete()` loses. The root token is then
+    /// cancelled, unless `complete()` already won and the session is
+    /// `completed`.
+    pub fn on_incomplete_drop(&self) {
+        self.claim_aborted();
         if self.state() != SessionState::COMPLETED {
             self.token.cancel();
         }
@@ -211,9 +222,10 @@ where
     /// When the supervisor's stall timer should next wake, or `None` when the
     /// stall window does not apply right now.
     ///
-    /// `None` covers a disabled timeout and every phase other than `running`:
-    /// a final flush is protected, and a finished, stalled or aborted session
-    /// needs no timer.
+    /// `None` covers a disabled timeout, every phase other than `running`, and
+    /// a timeout too large to add to `now` without overflowing `Instant` (such
+    /// a deadline never fires, like a disabled timer). A final flush is
+    /// protected, and a finished, stalled or aborted session needs no timer.
     #[must_use]
     pub fn stall_deadline(&self) -> Option<Instant> {
         if self.stall_timeout.is_zero() || self.state() != SessionState::RUNNING {
@@ -227,10 +239,16 @@ where
     /// Judge a fired stall timer.
     ///
     /// Only a still-`running` session with an idle clock for the whole window
-    /// can win: the state moves to `stalled`, [`Event::Stalled`] is emitted
-    /// with the configured window, and the root token is cancelled. Returns
-    /// `true` when this call decided the stall.
+    /// and a live token can win: the state moves to `stalled`,
+    /// [`Event::Stalled`] is emitted with the configured window, and the root
+    /// token is cancelled. Returns `true` when this call decided the stall. A
+    /// token cancelled directly in the meantime claims `aborted` instead and
+    /// suppresses `Event::Stalled`.
     pub fn on_stall_timeout(&self, now: Instant) -> bool {
+        if self.token.is_cancelled() {
+            self.claim_aborted();
+            return false;
+        }
         if self.stall_timeout.is_zero() || self.clock.idle_at(now) < self.stall_timeout {
             return false;
         }
@@ -284,7 +302,7 @@ where
     WE: Send + Unpin + 'static,
 {
     fn cancel_on_incomplete_drop(&self) {
-        self.on_supervisor_dropped();
+        self.on_incomplete_drop();
     }
 }
 
@@ -311,6 +329,12 @@ mod tests {
         (control, tx, rx)
     }
 
+    /// A point in time at which a session with `window` has been idle for the
+    /// whole window, without sleeping in the test.
+    fn after(window: Duration) -> Instant {
+        Instant::now() + window + Duration::from_millis(1)
+    }
+
     #[test]
     fn a_stall_claim_wins_stalls_and_cancels() {
         let timeout = Duration::from_millis(20);
@@ -320,8 +344,7 @@ mod tests {
             "a fresh clock is not idle for the whole window"
         );
         assert_eq!(control.state(), SessionState::RUNNING);
-        std::thread::sleep(timeout + Duration::from_millis(10));
-        assert!(control.on_stall_timeout(Instant::now()));
+        assert!(control.on_stall_timeout(after(timeout)));
         assert_eq!(control.state(), SessionState::STALLED);
         assert!(control.is_cancelled());
         assert!(matches!(rx.try_recv(), Ok(Event::Stalled(t)) if t == timeout));
@@ -332,9 +355,8 @@ mod tests {
         let timeout = Duration::from_millis(20);
         let (control, _tx, rx) = new_control(timeout);
         assert!(control.begin_flush(), "the writer claims a fresh session");
-        std::thread::sleep(timeout + Duration::from_millis(10));
         assert!(
-            !control.on_stall_timeout(Instant::now()),
+            !control.on_stall_timeout(after(timeout)),
             "an idle clock must not end a session whose final flush is running"
         );
         assert_eq!(control.state(), SessionState::FLUSHING);
@@ -347,14 +369,30 @@ mod tests {
         let timeout = Duration::from_millis(20);
         let (control, _tx, rx) = new_control(timeout);
         control.abort();
-        std::thread::sleep(timeout + Duration::from_millis(10));
         assert!(
-            !control.on_stall_timeout(Instant::now()),
+            !control.on_stall_timeout(after(timeout)),
             "a caller abort must not be reported as a stall"
         );
         assert_eq!(control.state(), SessionState::ABORTED);
         assert!(control.is_cancelled());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_direct_token_cancel_suppresses_the_stall_claim() {
+        // A guard or sink that cancels the root token directly (without
+        // going through `abort`) must still claim `aborted` and stay silent
+        // instead of being reported as an engine stall.
+        let timeout = Duration::from_millis(20);
+        let (control, _tx, rx) = new_control(timeout);
+        control.token().cancel();
+        assert!(
+            !control.on_stall_timeout(after(timeout)),
+            "a cancelled token must not be judged as a stall"
+        );
+        assert_eq!(control.state(), SessionState::ABORTED);
+        assert!(control.is_cancelled());
+        assert!(rx.try_recv().is_err(), "no `Stalled` may be emitted");
     }
 
     #[test]
@@ -403,22 +441,21 @@ mod tests {
     fn the_stall_claim_is_one_shot() {
         let timeout = Duration::from_millis(20);
         let (control, _tx, _rx) = new_control(timeout);
-        std::thread::sleep(timeout + Duration::from_millis(10));
-        assert!(control.on_stall_timeout(Instant::now()));
+        assert!(control.on_stall_timeout(after(timeout)));
         assert_eq!(control.state(), SessionState::STALLED);
         assert!(
             !control.begin_flush(),
             "a stalled session has no flush to run"
         );
-        assert!(!control.on_stall_timeout(Instant::now()));
+        assert!(!control.on_stall_timeout(after(timeout)));
+        assert_eq!(control.state(), SessionState::STALLED);
     }
 
     #[test]
     fn a_zero_timeout_disables_the_stall_timer() {
         let (control, _tx, rx) = new_control(Duration::ZERO);
         assert_eq!(control.stall_deadline(), None);
-        std::thread::sleep(Duration::from_millis(10));
-        assert!(!control.on_stall_timeout(Instant::now()));
+        assert!(!control.on_stall_timeout(after(Duration::from_millis(10))));
         assert_eq!(control.state(), SessionState::RUNNING);
         assert!(!control.is_cancelled());
         assert!(rx.try_recv().is_err());
@@ -426,6 +463,18 @@ mod tests {
             control.begin_flush(),
             "a later flush still owns the session"
         );
+    }
+
+    #[test]
+    fn a_stall_timeout_too_large_for_an_instant_never_fires() {
+        // `Instant::checked_add` overflows for such a window; the deadline is
+        // treated like a disabled timer rather than silently wrapping or
+        // firing immediately.
+        let (control, _tx, _rx) = new_control(Duration::MAX);
+        assert_eq!(control.stall_deadline(), None);
+        assert!(!control.on_stall_timeout(after(Duration::from_secs(60))));
+        assert_eq!(control.state(), SessionState::RUNNING);
+        assert!(!control.is_cancelled());
     }
 
     #[test]
@@ -452,7 +501,7 @@ mod tests {
         let (control, _tx, _rx) = new_control(Duration::from_millis(10));
         assert!(control.begin_flush());
         assert!(control.complete(), "the flush owns the session");
-        control.on_supervisor_dropped();
+        control.on_incomplete_drop();
         assert!(
             !control.is_cancelled(),
             "a completed session must stay complete when its supervisor is dropped"
@@ -463,11 +512,35 @@ mod tests {
         assert!(!control.on_stall_timeout(Instant::now()));
 
         let (incomplete, _tx, _rx) = new_control(Duration::from_millis(10));
-        incomplete.on_supervisor_dropped();
+        incomplete.on_incomplete_drop();
         assert!(
             incomplete.is_cancelled(),
             "an incomplete session must still be cancelled"
         );
+        assert_eq!(incomplete.state(), SessionState::ABORTED);
+
+        // An incomplete drop while the final flush is running claims
+        // `aborted` before cancelling, so a concurrent `complete()` loses.
+        let (flushing, _tx, _rx) = new_control(Duration::from_millis(10));
+        assert!(flushing.begin_flush());
+        flushing.on_incomplete_drop();
+        assert_eq!(flushing.state(), SessionState::ABORTED);
+        assert!(flushing.is_cancelled());
+        assert!(!flushing.complete());
+        assert_eq!(flushing.state(), SessionState::ABORTED);
+    }
+
+    #[test]
+    fn a_token_cancelled_before_completion_keeps_the_session_aborted() {
+        let (control, _tx, rx) = new_control(Duration::from_millis(10));
+        assert!(control.begin_flush());
+        control.token().cancel();
+        assert!(
+            !control.complete(),
+            "a flush cannot complete a session whose token was cancelled"
+        );
+        assert_eq!(control.state(), SessionState::ABORTED);
+        assert!(rx.try_recv().is_err(), "no `Stalled` may be emitted");
     }
 
     #[test]
@@ -483,6 +556,7 @@ mod tests {
         let (other, _tx, _rx) = new_control(Duration::from_secs(1));
         drop(CompletionGuard::new(other.clone()));
         assert!(other.is_cancelled());
+        assert_eq!(other.state(), SessionState::ABORTED);
     }
 
     #[test]
