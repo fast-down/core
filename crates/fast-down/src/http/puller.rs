@@ -2257,15 +2257,16 @@ mod tests {
         );
     }
 
-    /// When the backend exposes a status, a whole-file request requires `200`,
-    /// a ranged request accepts `200` or a `206` with a valid `Content-Range`,
-    /// and every other status is refused instead of streamed as an error page.
+    /// When the backend exposes a status, a whole-file request requires `200`
+    /// (or a terminal bodyless `204`/`205` for a zero-byte resource), a ranged
+    /// request accepts `200` or a `206` with a valid `Content-Range`, and every
+    /// other status is refused instead of streamed as an error page.
     #[tokio::test]
     async fn unexpected_statuses_are_refused_when_status_is_known() {
         let url = Arc::new(Url::parse("http://localhost").unwrap());
         let range = 0..10u64;
 
-        for status in [404u16, 500] {
+        for status in [202u16, 404, 500] {
             let mut puller = HttpPuller::new(
                 url.clone(),
                 EndingClient::new(10, None).with_status(status),

@@ -1874,19 +1874,21 @@ mod tests {
             let redirect_client =
                 SmartRedirectClient::new(client, None, None, None, None, None, 10);
             let url = Url::parse(&format!("{}/status", server.url())).unwrap();
-            let err = redirect_client
-                .get(url, None)
-                .send()
-                .await
-                .expect_err("only 200 and 206 are valid download responses");
-            assert!(
-                matches!(
-                    err.0,
-                    ReqwestResponseError::StatusCode(ref resp) if resp.status() == status
+            let result = redirect_client.get(url, None).send().await;
+            match (accepted, result) {
+                (true, Ok(resp)) => assert_eq!(resp.status().as_u16(), status),
+                (false, Err(err)) => assert!(
+                    matches!(
+                        err.0,
+                        ReqwestResponseError::StatusCode(ref resp) if resp.status() == status
+                    ),
+                    "expected StatusCode({status}), got {:?}",
+                    err.0
                 ),
-                "expected StatusCode({status}), got {:?}",
-                err.0
-            );
+                (accepted, result) => panic!(
+                    "unexpected result for status {status} (accepted={accepted}): {result:?}"
+                ),
+            }
         }
     }
 

@@ -682,10 +682,18 @@ mod tests {
             !debug.contains("hunter2"),
             "RequestError Debug leaked a credential: {debug}"
         );
+        assert!(
+            debug.contains(&format!("{addr}/x?token=<redacted>&x=<redacted>")),
+            "RequestError Debug must keep the redacted URL: {debug}"
+        );
         let shown = wrapped.to_string();
         assert!(
             !shown.contains("hunter2"),
             "RequestError Display leaked a credential: {shown}"
+        );
+        assert!(
+            shown.contains(&format!("{addr}/x?token=<redacted>&x=<redacted>")),
+            "RequestError Display must keep the redacted URL: {shown}"
         );
         let mut source = std::error::Error::source(&wrapped);
         while let Some(error) = source {
@@ -697,8 +705,8 @@ mod tests {
             source = error.source();
         }
 
-        // The prefetch path goes through the request sites, which drop the URL
-        // before wrapping, so neither rendering has one to leak.
+        // The prefetch path goes through the request sites, which strip the raw
+        // URL before wrapping while retaining its redacted rendering.
         let (err, _) = client
             .prefetch(url, options())
             .await
@@ -708,38 +716,138 @@ mod tests {
             !shown.contains("hunter2"),
             "Display leaked a credential: {shown}"
         );
+        assert!(
+            shown.contains("/x?token=<redacted>&x=<redacted>"),
+            "Display must keep the redacted URL: {shown}"
+        );
         let debug = format!("{err:?}");
         assert!(
             !debug.contains("hunter2"),
             "Debug leaked a credential: {debug}"
         );
+        assert!(
+            debug.contains("/x?token=<redacted>&x=<redacted>"),
+            "Debug must keep the redacted URL: {debug}"
+        );
     }
 
-    /// Other `2xx` statuses pass `is_success()` but are not resource bodies;
-    /// only `200 OK` and `206 Partial Content` may be returned as responses.
+    /// `202 Accepted` passes `is_success()` but is only an acknowledgement, not
+    /// a completed resource body; it must remain a status error. `204 No
+    /// Content` and `205 Reset Content` are terminal bodyless successes and
+    /// become a zero-byte resource, while a `416` range refusal makes prefetch
+    /// fall back to a single stream instead of failing.
     #[tokio::test]
-    async fn non_200_206_success_statuses_become_status_errors() {
-        for status in [202u16, 204, 205] {
+    async fn status_202_is_refused_and_empty_successes_are_zero_byte_resources() {
+        let mut server = mockito::Server::new_async().await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let _mock = server
+            .mock("GET", "/status")
+            .with_status(202)
+            .create_async()
+            .await;
+        let url = Url::parse(&format!("{}/status", server.url())).unwrap();
+        let (err, _) = client
+            .prefetch(url, options())
+            .await
+            .expect_err("202 Accepted is not a completed resource response");
+        match err {
+            HttpError::Request(ReqwestResponseError::StatusCode(resp)) => {
+                assert_eq!(resp.status(), 202);
+            }
+            other => panic!("expected StatusCode(202), got {other:?}"),
+        }
+
+        for status in [204u16, 205] {
             let mut server = mockito::Server::new_async().await;
             let client = Client::builder().no_proxy().build().unwrap();
             let _mock = server
-                .mock("GET", "/status")
+                .mock("GET", "/empty")
                 .with_status(status as usize)
                 .create_async()
                 .await;
-
-            let url = Url::parse(&format!("{}/status", server.url())).unwrap();
-            let (err, _) = client
+            let url = Url::parse(&format!("{}/empty", server.url())).unwrap();
+            let (info, _resp) = client
                 .prefetch(url, options())
                 .await
-                .expect_err("only 200 and 206 are valid download responses");
-            match err {
-                HttpError::Request(ReqwestResponseError::StatusCode(resp)) => {
-                    assert_eq!(resp.status(), status);
-                }
-                other => panic!("expected StatusCode({status}), got {other:?}"),
-            }
+                .unwrap_or_else(|(e, _)| panic!("HTTP {status} must be an empty success: {e:?}"));
+            assert_eq!(info.size, 0, "HTTP {status} is a zero-byte resource");
+            assert!(
+                !info.fast_download,
+                "a zero-byte resource stays on the single-stream path"
+            );
+            assert_eq!(info.range_probe, crate::RangeProbe::Unsupported);
         }
+    }
+
+    /// A 0-byte `200 OK` resource whose range probe is answered `416` must
+    /// still yield a usable zero-byte task, with one probe and a single-stream
+    /// fallback, rather than failing the prefetch.
+    #[tokio::test]
+    async fn zero_byte_200_with_416_probe_falls_back_to_single_stream() {
+        let mut server = mockito::Server::new_async().await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let range_probe = server
+            .mock("GET", "/empty")
+            .match_header("range", "bytes=0-0")
+            .with_status(416)
+            .with_header("content-range", "bytes */0")
+            .expect(1)
+            .create_async()
+            .await;
+        let metadata = server
+            .mock("GET", "/empty")
+            .match_header("range", mockito::Matcher::Missing)
+            .with_status(200)
+            .with_header("content-length", "0")
+            .expect(1)
+            .create_async()
+            .await;
+        let url = Url::parse(&format!("{}/empty", server.url())).unwrap();
+        let (info, _resp) = client
+            .prefetch(url, options())
+            .await
+            .unwrap_or_else(|(e, _)| panic!("a 416 probe must fall back: {e:?}"));
+        assert_eq!(info.size, 0);
+        assert!(!info.fast_download);
+        assert_eq!(info.range_probe, crate::RangeProbe::Unsupported);
+        range_probe.assert_async().await;
+        metadata.assert_async().await;
+    }
+
+    /// A non-empty resource whose server refuses the probe with `416` falls
+    /// back to the metadata response (single stream) after exactly one probe;
+    /// it must not retry the refused range or fail the prefetch.
+    #[tokio::test]
+    async fn non_empty_416_probe_falls_back_to_single_stream_once() {
+        let mut server = mockito::Server::new_async().await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let range_probe = server
+            .mock("GET", "/file")
+            .match_header("range", "bytes=0-0")
+            .with_status(416)
+            .with_header("content-range", "bytes */4")
+            .expect(1)
+            .create_async()
+            .await;
+        let metadata = server
+            .mock("GET", "/file")
+            .match_header("range", mockito::Matcher::Missing)
+            .with_status(200)
+            .with_header("content-length", "4")
+            .with_body("data")
+            .expect(1)
+            .create_async()
+            .await;
+        let url = Url::parse(&format!("{}/file", server.url())).unwrap();
+        let (info, _resp) = client
+            .prefetch(url, options())
+            .await
+            .unwrap_or_else(|(e, _)| panic!("a 416 probe must fall back: {e:?}"));
+        assert_eq!(info.size, 4);
+        assert!(!info.fast_download);
+        assert_eq!(info.range_probe, crate::RangeProbe::Unsupported);
+        range_probe.assert_async().await;
+        metadata.assert_async().await;
     }
 
     /// A `206` is a valid range answer, so the transport accepts it, but a

@@ -276,15 +276,17 @@ enum ProbeAnswer<Client: HttpClient> {
     /// The server answered with a usable `Content-Range`.
     Supported(ContentRange),
     /// The server answered, but the answer is not a ranged body this layer can
-    /// use: it carried no `Content-Range`, the body was content-coded, or the
-    /// status was not `206 Partial Content`. Such a server cannot serve the
-    /// chunk offsets the fast path would ask for.
+    /// use: it carried no `Content-Range`, the body was content-coded, it was a
+    /// `200` that ignored `Range`, a `204`/`205` terminal empty answer, or a
+    /// `416`/`400` refusing the range. Such a server cannot serve the chunk
+    /// offsets the fast path would ask for, so the download falls back to one
+    /// stream.
     Unsupported,
     /// Every attempt failed without an answer, so range support is unknown.
     Unknown,
-    /// The response itself violates the protocol (an unexpected status, or a
-    /// repeated/malformed `Content-Range`). This is not a valid "no ranges"
-    /// answer and is reported to the caller.
+    /// The response itself violates the protocol (a genuine unexpected status
+    /// such as 404/500, or a repeated/malformed `Content-Range`). This is not a
+    /// valid "no ranges" answer and is reported to the caller.
     Error(HttpError<Client>),
 }
 
@@ -346,17 +348,6 @@ async fn is_support_range<Client: HttpClient>(
         };
         match answer {
             Ok(Ok(mut resp)) => {
-                // A status is only trusted when the backend exposes one. Any
-                // status other than `200`/`206` is a protocol error, not a
-                // "no ranges" answer: a custom backend that turns a 404/500
-                // into `Ok` must not open or silently close the fast path.
-                let status = resp.status();
-                if let Some(status) = status
-                    && status != 200
-                    && status != 206
-                {
-                    return ProbeAnswer::Error(HttpError::UnexpectedStatus { status, resp });
-                }
                 // A coded body is not the resource's bytes at the offsets the
                 // probe asked for, and the downloader refuses one for the same
                 // reason. Reporting range support here would open the fast path
@@ -372,14 +363,32 @@ async fn is_support_range<Client: HttpClient>(
                     discard_body(&mut resp, Some(1), deadline).await;
                     return ProbeAnswer::Unsupported;
                 }
-                // Only a `206 Partial Content` carrying a valid `Content-Range`
-                // can prove range support. A `200` answer (even with a stray
-                // header) means the server ignored `Range` and sent the whole
-                // resource; a legacy backend with `status() == None` keeps the
-                // old header-only path.
-                if status == Some(200) {
-                    return ProbeAnswer::Unsupported;
+                // Statuses that answer "this server will not serve this range":
+                // a `200` ignored `Range` and sent the whole resource, `204` /
+                // `205` are terminal empty responses, and `416` / `400` reject
+                // the range request itself (`416` is what a zero-byte resource
+                // or a server with no range support returns for `bytes=0-0`).
+                // All of them degrade to the single-stream path, without
+                // retrying: a `416` is an answer, not a transient failure, and
+                // must not be reported as a protocol error. A custom backend
+                // that returns a genuine error status as `Ok` (404/500) still
+                // fails the prefetch instead of silently closing the fast path.
+                let status = resp.status();
+                if let Some(status) = status {
+                    match status {
+                        200 | 204 | 205 | 400 | 416 => return ProbeAnswer::Unsupported,
+                        206 => {}
+                        _ => {
+                            return ProbeAnswer::Error(HttpError::UnexpectedStatus {
+                                status,
+                                resp,
+                            });
+                        }
+                    }
                 }
+                // Only a `206 Partial Content` (or a legacy backend with
+                // `status() == None`) carrying a valid `Content-Range` can prove
+                // range support.
                 let parsed = parse_content_range_header(resp.headers());
                 match parsed {
                     ContentRangeHeader::Invalid(range) => {
@@ -1143,23 +1152,97 @@ mod tests {
         );
     }
 
-    /// Other `2xx` statuses are not the resource's bytes either: `204`, `202`,
-    /// and `205` all pass `is_success()` but carry no resource representation.
+    /// `202 Accepted` is only an acknowledgement that processing was accepted,
+    /// not a completed resource representation; it must be refused even though
+    /// it passes `is_success()`.
     #[tokio::test]
-    async fn non_200_metadata_success_statuses_are_refused() {
-        for status in [204, 202, 205] {
-            let client = ProbeFixture::new(0, true).with_metadata_status(Some(status));
+    async fn metadata_202_is_refused() {
+        let client = ProbeFixture::new(0, true).with_metadata_status(Some(202));
+        let url = Url::parse("http://example.com/file.bin").unwrap();
+
+        let err = match prefetch_within(&client, url, options()).await {
+            Ok(_) => panic!("HTTP 202 must not be accepted as metadata"),
+            Err((e, _)) => e,
+        };
+
+        assert!(
+            matches!(err, HttpError::UnexpectedStatus { status: 202, .. }),
+            "expected UnexpectedStatus(202), got {err:?}"
+        );
+    }
+
+    /// `204 No Content` and `205 Reset Content` are terminal bodyless success
+    /// responses: they describe a zero-byte resource, so metadata is accepted
+    /// with size 0 and the download stays on the single-stream path.
+    #[tokio::test]
+    async fn empty_success_metadata_statuses_yield_a_zero_byte_resource() {
+        for status in [204u16, 205] {
+            let client = ProbeFixture::new(0, false)
+                .chunked_metadata()
+                .with_metadata_status(Some(status))
+                .with_probe_status(Some(status));
+            let url = Url::parse("http://example.com/empty").unwrap();
+
+            let (info, _resp) = prefetch_within(&client, url, options())
+                .await
+                .unwrap_or_else(|(e, _)| panic!("HTTP {status} must be accepted as empty: {e:?}"));
+
+            assert_eq!(info.size, 0, "HTTP {status} declares an empty resource");
+            assert!(
+                !info.fast_download,
+                "an empty resource has no chunks to download in parallel"
+            );
+            assert_eq!(info.range_probe, RangeProbe::Unsupported);
+        }
+    }
+
+    /// A zero-byte `200` resource answers a `Range: bytes=0-0` probe with
+    /// `416`: that is an answer ("no range here"), not a protocol error, and
+    /// must fall back to the single stream after one probe.
+    #[tokio::test]
+    async fn zero_byte_resource_with_416_probe_falls_back_to_single_stream() {
+        let client = ProbeFixture::new(0, true)
+            .with_metadata_length(Some("0"))
+            .with_probe_status(Some(416));
+        let url = Url::parse("http://example.com/empty").unwrap();
+
+        let (info, _resp) = prefetch_within(&client, url, options())
+            .await
+            .unwrap_or_else(|(e, _)| {
+                panic!("a 416 probe must not fail a zero-byte prefetch: {e:?}")
+            });
+
+        assert_eq!(
+            client.probes(),
+            1,
+            "416 is an answer, not a transient failure"
+        );
+        assert_eq!(info.size, 0);
+        assert!(!info.fast_download);
+        assert_eq!(info.range_probe, RangeProbe::Unsupported);
+    }
+
+    /// A server that rejects the probe with `416` (or `400`) on a non-empty
+    /// resource degrades to the already-fetched whole-file response instead of
+    /// retrying forever or failing the prefetch.
+    #[tokio::test]
+    async fn rejected_probe_status_falls_back_to_single_stream_once() {
+        for status in [416u16, 400] {
+            let client = ProbeFixture::new(0, true).with_probe_status(Some(status));
             let url = Url::parse("http://example.com/file.bin").unwrap();
 
-            let err = match prefetch_within(&client, url, options()).await {
-                Ok(_) => panic!("HTTP {status} must not be accepted as metadata"),
-                Err((e, _)) => e,
-            };
+            let (info, _resp) = prefetch_within(&client, url, options())
+                .await
+                .unwrap_or_else(|(e, _)| panic!("HTTP {status} probe must fall back: {e:?}"));
 
-            assert!(
-                matches!(err, HttpError::UnexpectedStatus { status: got, .. } if got == status),
-                "expected UnexpectedStatus({status}), got {err:?}"
+            assert_eq!(
+                client.probes(),
+                1,
+                "HTTP {status} is an answer and must not be retried"
             );
+            assert_eq!(info.size, 1024, "the metadata size must be kept");
+            assert!(!info.fast_download);
+            assert_eq!(info.range_probe, RangeProbe::Unsupported);
         }
     }
 
