@@ -97,15 +97,15 @@ pub trait Handle {
     /// already been removed from the running set and parked for the sharer count
     /// before the first `abort` runs, so an unwind there cannot leave one
     /// registered (and no range is at risk either: the twins share the caller's
-    /// cursor, which the caller keeps). In the shrink
-    /// branch the drained tasks are still on the stack (in a local buffer and
-    /// inside the `Drain` iterator) and are only pushed back onto the waiting queue
-    /// after the loop, so an unwind there drops every one of them: the ranges
-    /// those workers had not claimed are lost for the rest of the session. That is
-    /// worse than a panic in [`Executor::execute`], whose growth path hands the
-    /// range it was about to spawn back to `waiting` on unwind and leaves only a
-    /// partially grown pool. Both still escape a queue operation whose callers
-    /// have no reason to expect a panic.
+    /// cursor, which the caller keeps). In the shrink branch every drained `Task`
+    /// is back in `waiting` before the first `abort` runs, so an unwind loses no
+    /// unclaimed range: the handles the loop had not reached are dropped with the
+    /// unwind and their workers are not signalled, but their registrations stay
+    /// in `waiting`. In [`cancel_task`](crate::TaskQueue::cancel_task) the
+    /// handles `abort` was not reached for are likewise dropped without being
+    /// aborted; their registrations remain parked in `cancelled`. Either way the
+    /// panic escapes a queue operation whose callers have no reason to expect it
+    /// to be fallible.
     ///
     /// **Cancellation must not lose progress the worker already claimed but has
     /// not published yet.** A worker advances its cursor with
@@ -129,22 +129,25 @@ pub trait Handle {
     ///
     /// # Dropping the handle
     ///
-    /// The queue owns each handle and drops it while holding its lock: when a
-    /// liveness sweep removes a dead registration, when
+    /// The queue owns each handle. Whenever it drops one from a queue
+    /// operation it holds its lock: when a liveness sweep removes a dead
+    /// registration, when
     /// [`steal`](crate::TaskQueue::steal) retires a worker with
     /// [`NoWork`](crate::StealOutcome::NoWork), when
     /// [`cancel_task`](crate::TaskQueue::cancel_task) deregisters a twin, and when
     /// [`set_threads`](crate::TaskQueue::set_threads) shrinks the pool (each
-    /// surplus handle is dropped right after `abort`). `Drop` is therefore under
-    /// the same rules as [`abort`](Self::abort): cheap, non-blocking, never
-    /// panicking, and never calling back into the queue. A blocking drop spins the
-    /// pool under `spin`. An unwind from it loses ranges only where the queue holds
-    /// them in a local buffer: `sweep_dead` (the reclaimed ranges are pushed to
-    /// `waiting` only after the round) and the shrink's drain (the `temp` buffer
-    /// and the `Drain` are dropped). [`steal`](crate::TaskQueue::steal)'s `NoWork`
-    /// retires an exhausted worker, and
-    /// [`cancel_task`](crate::TaskQueue::cancel_task) only drops twins that share
-    /// the caller's cursor, so neither has a range to lose.
+    /// surplus handle is dropped right after `abort`). The exception is dropping
+    /// the last [`TaskQueue`](crate::TaskQueue) clone: that drops the shared inner
+    /// state without taking the lock, so any handles still in `running` are
+    /// dropped with it. `Drop` is therefore under the same rules as
+    /// [`abort`](Self::abort): cheap, non-blocking, never panicking, and never
+    /// calling back into the queue. A blocking drop spins the pool under `spin`.
+    /// An unwind from it cannot lose ranges: `sweep_dead` writes each reclaimed
+    /// range to `waiting` before dropping that entry's handle, and the shrink
+    /// parks its drained tasks in `waiting` before aborting any handle.
+    /// [`steal`](crate::TaskQueue::steal)'s `NoWork` retires an exhausted worker,
+    /// and [`cancel_task`](crate::TaskQueue::cancel_task) only drops twins that
+    /// share the caller's cursor, so neither has a range to lose.
     fn abort(&mut self);
 }
 

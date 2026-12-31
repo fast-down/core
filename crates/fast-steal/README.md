@@ -262,8 +262,9 @@ size, and an optional executor:
   to `waiting` for the survivors. `Handle::abort` must be cooperative — it may
   signal the worker but must not synchronously terminate a future that has
   already claimed a span, because that span is past the cursor and no sweep can
-  reclaim it — and it must not panic: the drained ranges are still on the stack,
-  and an unwind loses them.
+  reclaim it — and it must not panic: the drained ranges are already back in
+  `waiting` when an unwind happens, but the handles it had not reached are
+  dropped without aborting their workers.
 - `Executor::execute` is called while the queue's lock is held, for both the
   `waiting` drain and every split, so it must not re-enter the queue.
 

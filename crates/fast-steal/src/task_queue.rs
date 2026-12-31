@@ -417,18 +417,22 @@ impl<H: Handle> TaskQueueInner<H> {
             // from true to false. Each round therefore removes at least one entry
             // and the loop ends within `running.len()` rounds.
             debug_assert!(!dead.is_empty(), "liveness is monotone");
-            let mut reclaimed = Vec::new();
             for i in dead.into_iter().rev() {
-                if let Some((task, _)) = self.running.remove(i)
-                    && !live_cursors.contains(&task.cursor_key())
+                let Some((task, handle)) = self.running.remove(i) else {
+                    continue;
+                };
+                if !live_cursors.contains(&task.cursor_key())
                     && let Some(range) = task.take()
                 {
-                    reclaimed.push(Task::new(range));
+                    // Write the reclaimed range straight back to `waiting` before
+                    // the entry's handle is dropped: a panicking `Handle::drop`
+                    // must not take an already-reclaimed range down with it. Dead
+                    // entries not reached before the panic stay in `running` for
+                    // the next sweep.
+                    self.waiting.push_back(Task::new(range));
+                    reclaimed_any = true;
                 }
-            }
-            if !reclaimed.is_empty() {
-                reclaimed_any = true;
-                self.waiting.extend(reclaimed);
+                drop(handle);
             }
         }
     }
@@ -989,16 +993,16 @@ impl<H: Handle> TaskQueue<H> {
     ///   so keeps the remainder, and [`cancel_task`](TaskQueue::cancel_task), whose
     ///   twins share the caller's cursor and are left for the caller to keep.
     /// - **[`Handle::abort`] must not panic.** The surplus registrations are
-    ///   drained out of `running` into a local `Vec` (and the still-undrained rest
-    ///   sits inside the `Drain`), and they are pushed back onto `waiting` only
-    ///   after the loop. An unwind inside `abort` therefore drops every one of
-    ///   those tasks: the ranges those workers had not claimed are gone, and no
-    ///   sweep can recover them. That is this method's loss boundary: the lock
-    ///   survives an unwind (neither backend poisons it), so the queue stays
-    ///   usable, but those ranges do not come back. [`Executor::execute`] carries
-    ///   the same warning for the same reason -- user code called with the queue's
-    ///   state half moved -- although growth hands its range back to `waiting` on
-    ///   unwind.
+    ///   moved out of `running` into a local buffer, and every drained `Task` is
+    ///   pushed back onto `waiting` before the first `abort` runs. An unwind
+    ///   inside `abort` (or in a surplus handle's `Drop`) therefore cannot lose
+    ///   any of those ranges: they are already back in `waiting`, with nothing
+    ///   pushed twice, while the handles the loop had not reached are dropped
+    ///   with the unwind without their workers being signalled. The lock survives
+    ///   an unwind (neither backend poisons it), so the queue stays usable.
+    ///   [`Executor::execute`] carries the same warning for the same reason --
+    ///   user code called with the queue's state half moved -- although growth
+    ///   hands its range back to `waiting` on unwind.
     /// - **[`Executor::execute`] is called while the queue's lock is held** (both for
     ///   the `waiting` drain and for each split), so an executor must not re-enter
     ///   the queue synchronously from it.
@@ -1035,9 +1039,14 @@ impl<H: Handle> TaskQueue<H> {
             let executor = executor?;
             guard.grow(threads, min_chunk_size, executor, self);
         } else if len > threads {
-            let mut temp = Vec::with_capacity(len - threads);
-            let iter = guard.running.drain(threads..);
-            for (task, mut handle) in iter {
+            // Move the surplus out of `running` without running user code, then
+            // park every drained `Task` in `waiting` before the first `abort`.
+            // If an `abort` (or a handle's drop) unwinds, the tasks are already
+            // safely in `waiting`; nothing was pushed twice, and the handles the
+            // loop had not reached simply drop with the unwind.
+            let surplus = guard.running.split_off(threads);
+            let mut handles = Vec::with_capacity(surplus.len());
+            for (task, handle) in surplus {
                 // Only *unclaimed* work survives below: `task` here is the
                 // registration, and its cursor still starts at the first byte
                 // the worker had not claimed. Anything the worker claimed past
@@ -1045,10 +1054,12 @@ impl<H: Handle> TaskQueue<H> {
                 // `sweep_dead`, so `Handle::abort` must be cooperative -- it may
                 // signal the worker but must not tear down a future that has
                 // already claimed a span.
-                temp.push(task);
+                guard.waiting.push_back(task);
+                handles.push(handle);
+            }
+            for mut handle in handles {
                 handle.abort();
             }
-            guard.waiting.extend(temp);
             // A worker the shrink kept can exit between the sweep above and this
             // drain (nothing waits for it), leaving a dead registration in the
             // prefix. `running.len()` would then equal `threads` while fewer
@@ -1133,9 +1144,10 @@ impl<H: Handle> TaskQueue<H> {
     /// the first [`Handle::abort`] runs, so a panicking `abort` (a contract
     /// violation) cannot leave a deregistered-looking twin registered: the queue
     /// is consistent even then. The handles `abort` was not reached for are
-    /// dropped with the unwind, but each twin's `Task` registration stays parked
-    /// in `cancelled`, counted by `live_sharers` until its worker dies and a
-    /// later sweep prunes it.
+    /// dropped with the unwind without being aborted (no `no_std` build can catch
+    /// the panic), but each twin's `Task` registration stays parked in
+    /// `cancelled`, counted by `live_sharers` until its worker dies and a later
+    /// sweep prunes it.
     ///
     /// # Caller obligations
     ///
@@ -5799,6 +5811,85 @@ mod tests {
         assert_eq!(caller.get(), 100..110);
     }
 
+    /// A panicking `Handle::drop` in `sweep_dead` must not cost the sweep the
+    /// ranges it has already reclaimed: each range is written back to `waiting`
+    /// before its entry's handle is dropped. Entries not yet removed stay in
+    /// `running` for a later sweep, and nothing is pushed twice.
+    #[test]
+    fn a_panicking_drop_in_sweep_dead_keeps_reclaimed_ranges() {
+        let q: TaskQueue<PanicDropHandle> = TaskQueue::new(core::iter::empty());
+        let first_dead = ArmedTask::new(0..10);
+        let panicking_dead = ArmedTask::new(20..30);
+        let last_dead = ArmedTask::new(40..50);
+        let first_registration = first_dead.handle();
+        let panicking_registration = panicking_dead.handle();
+        let last_registration = last_dead.handle();
+        drop(first_dead);
+        drop(panicking_dead);
+        drop(last_dead);
+        {
+            let mut guard = q.inner.lock();
+            // Removal runs in reverse index order: `last_dead` is reclaimed
+            // cleanly, then `panicking_dead`'s handle panics on drop, and
+            // `first_dead` is not reached.
+            guard.running.push_back((
+                first_registration.clone(),
+                PanicDropHandle {
+                    panicked: Arc::new(AtomicBool::new(true)),
+                },
+            ));
+            guard.running.push_back((
+                panicking_registration,
+                PanicDropHandle {
+                    panicked: Arc::new(AtomicBool::new(false)),
+                },
+            ));
+            guard.running.push_back((
+                last_registration,
+                PanicDropHandle {
+                    panicked: Arc::new(AtomicBool::new(true)),
+                },
+            ));
+        }
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            q.inner.lock().sweep_dead();
+        }))
+        .is_err();
+        assert!(panicked, "the handle's drop panic must escape `sweep_dead`");
+
+        {
+            let guard = q.inner.lock();
+            assert_eq!(
+                guard.running.len(),
+                1,
+                "the unreached dead entry stays in `running`"
+            );
+            assert!(
+                guard.running[0].0.same_identity(&first_registration),
+                "the entry not reached before the panic is still registered"
+            );
+            let waiting: Vec<_> = guard.waiting.iter().map(Task::get).collect();
+            assert_eq!(
+                waiting,
+                [40..50, 20..30],
+                "every range reclaimed before the panic must already be in `waiting`"
+            );
+        }
+
+        // The remaining dead entry is still collectable by a later sweep; its
+        // handle no longer panics because its `panicked` flag is already set.
+        let mut guard = q.inner.lock();
+        assert!(
+            guard.sweep_dead(),
+            "the remaining dead entry is collected and reclaimed"
+        );
+        assert!(guard.running.is_empty(), "no zombie entry survived");
+        let mut waiting: Vec<_> = guard.waiting.iter().map(Task::get).collect();
+        waiting.sort_by_key(|range| range.start);
+        assert_eq!(waiting, [0..10, 20..30, 40..50]);
+    }
+
     /// An executor whose handles panic on `abort`, for the shrink path.
     struct PanicAbortExecutor {
         slots: Arc<Mutex<Vec<Option<ArmedTask>>>>,
@@ -5814,12 +5905,12 @@ mod tests {
         }
     }
 
-    /// A `Handle::abort` panic inside the shrink branch is *not* lossless: the
-    /// `temp` buffer and the `Drain` drop the ranges the queue was about to push
-    /// back. What must survive is the queue itself -- the lock is not poisoned, the
-    /// kept prefix is consistent, and a survivor can still `steal`.
+    /// A `Handle::abort` panic inside the shrink branch must not cost the queue
+    /// any of the drained ranges: every surplus `Task` is parked in `waiting`
+    /// before the first `abort` runs, so the unwind leaves the ranges queued
+    /// (exactly once each), the kept prefix registered, and the queue usable.
     #[test]
-    fn a_panicking_abort_in_a_shrink_leaves_the_queue_usable() {
+    fn a_panicking_abort_in_a_shrink_keeps_the_drained_ranges() {
         let slots = Arc::new(Mutex::new(Vec::new()));
         let aborts = Arc::new(Mutex::new(0));
         let ex = PanicAbortExecutor {
@@ -5839,24 +5930,122 @@ mod tests {
 
         let mut worker = {
             let guard = q.inner.lock();
-            // Only the kept prefix survived: the drained entries were unwound
-            // with `temp` and the `Drain`, which is this path's loss boundary.
             assert_eq!(guard.running.len(), 1, "the kept prefix survived");
-            assert!(
-                guard.waiting.is_empty(),
-                "the drained ranges are the documented loss"
+            let waiting: Vec<_> = guard.waiting.iter().map(Task::get).collect();
+            assert_eq!(
+                waiting,
+                [50..75, 75..100, 25..50],
+                "every drained range returned to `waiting` once"
             );
             drop(guard);
             slots.lock().unwrap()[0]
                 .take()
                 .expect("the kept worker still holds its task")
         };
-        assert!(q.add(Task::new(500..510)));
+        assert_eq!(
+            all_ranges(&q),
+            [0..25, 25..50, 50..75, 75..100],
+            "the unwind must lose no range and duplicate none"
+        );
         assert_eq!(
             q.steal(&mut worker, 1, 1),
             StealOutcome::Refilled,
             "the queue must still be usable after the unwind"
         );
-        assert_eq!(worker.get(), 500..510);
+        assert_eq!(
+            worker.get(),
+            50..75,
+            "the survivor steals the first parked range"
+        );
+        assert_eq!(all_ranges(&q), [0..25, 25..50, 50..75, 75..100]);
+    }
+
+    /// An executor whose handles panic on `Drop`, for the shrink path.
+    struct PanicDropExecutor {
+        slots: Arc<Mutex<Vec<Option<ArmedTask>>>>,
+        panicked: Arc<AtomicBool>,
+    }
+    impl Executor for PanicDropExecutor {
+        type Handle = PanicDropHandle;
+        fn execute(&self, task: ArmedTask, _q: TaskQueue<Self::Handle>) -> Self::Handle {
+            self.slots.lock().unwrap().push(Some(task));
+            PanicDropHandle {
+                panicked: self.panicked.clone(),
+            }
+        }
+    }
+
+    /// A surplus handle whose `Drop` panics inside the shrink branch must not
+    /// cost the queue any of the drained ranges: every surplus `Task` is parked
+    /// in `waiting` before the first handle is aborted or dropped, so the unwind
+    /// leaves the ranges queued (exactly once each), the kept prefix registered,
+    /// and the queue usable.
+    #[test]
+    fn a_panicking_drop_in_a_shrink_keeps_the_drained_ranges() {
+        let slots = Arc::new(Mutex::new(Vec::new()));
+        let panicked = Arc::new(AtomicBool::new(false));
+        let ex = PanicDropExecutor {
+            slots: slots.clone(),
+            panicked: panicked.clone(),
+        };
+        let q = TaskQueue::new(core::iter::once(0..100));
+        q.set_threads(4, 1, Some(&ex)).unwrap();
+        assert_eq!(q.inner.lock().running.len(), 4);
+
+        let panicked_drop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            q.set_threads(1, 1, Some(&ex))
+        }))
+        .is_err();
+        assert!(
+            panicked_drop,
+            "the surplus handle's drop panic must escape `set_threads`"
+        );
+        assert!(
+            panicked.load(Ordering::SeqCst),
+            "a surplus handle was dropped"
+        );
+
+        let mut worker = {
+            let guard = q.inner.lock();
+            assert_eq!(guard.running.len(), 1, "the kept prefix survived");
+            let waiting: Vec<_> = guard.waiting.iter().map(Task::get).collect();
+            assert_eq!(
+                waiting,
+                [50..75, 75..100, 25..50],
+                "every drained range returned to `waiting` in order once"
+            );
+            drop(guard);
+            slots.lock().unwrap()[0]
+                .take()
+                .expect("the kept worker still holds its task")
+        };
+        {
+            let guard = q.inner.lock();
+            assert_eq!(
+                guard.running.len(),
+                1,
+                "only the kept registration remains in `running`"
+            );
+            assert!(
+                guard.running[0].0.same_identity(worker.as_task()),
+                "the kept prefix's registration survived the unwind"
+            );
+        }
+        assert_eq!(
+            all_ranges(&q),
+            [0..25, 25..50, 50..75, 75..100],
+            "the unwind must lose no range and duplicate none"
+        );
+        assert_eq!(
+            q.steal(&mut worker, 1, 1),
+            StealOutcome::Refilled,
+            "the queue must still be usable after the unwind"
+        );
+        assert_eq!(
+            worker.get(),
+            50..75,
+            "the survivor steals the first parked range"
+        );
+        assert_eq!(all_ranges(&q), [0..25, 25..50, 50..75, 75..100]);
     }
 }
