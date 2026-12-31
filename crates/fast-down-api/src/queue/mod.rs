@@ -49,9 +49,11 @@
 //! # }
 //! ```
 
-// The queue's critical sections are short and synchronous, and tasks are spawned
-// while the lock is held so a freed slot is filled before any other operation can
-// observe it. This mirrors `fast-steal`'s task queue.
+// The queue's critical sections are short and synchronous, and slot
+// bookkeeping is updated under the lock so the limit is never exceeded. Task
+// spawning itself happens outside the lock (see `pump`) so a runtime that drops
+// a spawned future synchronously cannot re-enter `finish` while the lock is
+// held.
 #![allow(clippy::significant_drop_tightening)]
 
 mod event;
@@ -118,6 +120,10 @@ struct QueueState<K> {
     pending: VecDeque<(K, PendingRun)>,
     /// Keys holding a slot, with the token that cancels the running task.
     running: HashMap<K, CancellationToken>,
+    /// Whether a thread is currently admitting tasks. Re-entrant pumps (a
+    /// `SlotGuard::drop` caused by a closed runtime dropping a future inside
+    /// `Handle::spawn`) return immediately and let the outer loop continue.
+    pumping: bool,
 }
 
 /// Everything needed to run a task, kept as plain data so a waiting task holds
@@ -148,6 +154,7 @@ where
                 limit: concurrency.max(1),
                 pending: VecDeque::new(),
                 running: HashMap::new(),
+                pumping: false,
             })),
             tx,
         }
@@ -177,40 +184,65 @@ where
             state,
             policy: policy.into(),
         };
-        let mut guard = self.state.lock();
-        if guard.running.contains_key(&id) || guard.pending.iter().any(|(key, _)| *key == id) {
-            return Err(QueueError::AlreadyQueued);
+        {
+            let mut guard = self.state.lock();
+            if guard.running.contains_key(&id) || guard.pending.iter().any(|(key, _)| *key == id) {
+                return Err(QueueError::AlreadyQueued);
+            }
+            let _ = self.tx.send(QueueEvent::Queued(id.clone()));
+            guard.pending.push_back((id, run));
         }
-        let _ = self.tx.send(QueueEvent::Queued(id.clone()));
-        guard.pending.push_back((id, run));
-        self.spawn_ready(&mut guard);
+        self.pump();
         Ok(())
     }
 
-    /// Start as many waiting tasks as the limit allows.
+    /// Admit as many waiting tasks as the limit allows.
     ///
-    /// The slot guard is created before the task is spawned and moved into it:
-    /// a runtime that shuts down can drop the future before its first poll, and
-    /// a guard created inside the future would then never exist, leaving the
-    /// key — and one concurrency slot — held forever. Spawning through the
-    /// runtime handle captured here also keeps a release triggered while the
-    /// runtime is going away from panicking.
-    fn spawn_ready(&self, state: &mut QueueState<K>) {
+    /// Slot bookkeeping and `Started` happen under the lock, but spawning is
+    /// done outside it: a runtime that is shutting down drops a spawned future
+    /// synchronously, and its [`SlotGuard`] then calls [`finish`](Self::finish),
+    /// which takes the queue lock. Holding the lock across `Handle::spawn`
+    /// would deadlock on that re-entry. A `pumping` flag makes that re-entrant
+    /// pump a no-op while this loop re-checks the freed slot itself.
+    fn pump(&self) {
         let Ok(handle) = Handle::try_current() else {
             // Nothing can run right now. Keep the tasks queued: the next
             // `push`/`finish` inside a runtime starts them.
             return;
         };
-        while state.running.len() < state.limit {
-            let Some((id, run)) = state.pending.pop_front() else {
-                break;
+        {
+            let mut state = self.state.lock();
+            if state.pumping {
+                return;
+            }
+            state.pumping = true;
+        }
+        loop {
+            let next = {
+                let mut state = self.state.lock();
+                if state.running.len() >= state.limit {
+                    state.pumping = false;
+                    return;
+                }
+                let Some((id, run)) = state.pending.pop_front() else {
+                    state.pumping = false;
+                    return;
+                };
+                state.running.insert(id.clone(), run.ctx.token().clone());
+                // Emit `Started` before the future is spawned. A task dropped
+                // before its first poll (for example when the runtime shuts
+                // down) then still has a `Started` before the `SlotGuard`
+                // reports its terminal event, instead of an orphaned
+                // `Terminated` for a task that never started.
+                let _ = self.tx.send(QueueEvent::Started(id.clone()));
+                let slot = SlotGuard {
+                    queue: self.clone(),
+                    id: id.clone(),
+                    armed: true,
+                };
+                (slot, id, run)
             };
-            state.running.insert(id.clone(), run.ctx.token().clone());
-            let slot = SlotGuard {
-                queue: self.clone(),
-                id: id.clone(),
-                armed: true,
-            };
+            let (slot, id, run) = next;
             handle.spawn(self.clone().drive(slot, id, run));
         }
     }
@@ -246,29 +278,44 @@ where
 
     /// Run one task from slot acquisition to release.
     ///
-    /// `slot` is created by [`spawn_ready`](Self::spawn_ready) before the task is
-    /// spawned, so a task dropped before its first poll still frees its key.
+    /// `slot` is created and `Started` is published by
+    /// [`pump`](Self::pump) before the task is spawned, so a task dropped before
+    /// its first poll still frees its key and reports a `Started` followed by a
+    /// terminal event.
     async fn drive(self, slot: SlotGuard<K>, id: K, run: PendingRun) {
         let PendingRun { ctx, state, policy } = run;
-        let _ = self.tx.send(QueueEvent::Started(id.clone()));
         // A task's own events flow on a private channel; forwarding them tags
-        // each with `id` onto the queue channel.
+        // each with `id` onto the queue channel. `rx` is drained concurrently
+        // with `build`: prefetch retry events are emitted while `build` is
+        // still waiting, and holding them back until it resolves would hide the
+        // retry from a queue consumer (and stall its view of a slow probe).
         let (tx, rx) = crate::create_channel();
-        // Resolve and run. Either way the sending half must end here so the drain
-        // below terminates:
-        //   - success: `start` takes `tx` and drops it when the run finishes,
-        //   - failure: the failure events are still ours to publish, so emit them
-        //     and drop `tx` ourselves.
-        //
+        let mut terminal = None;
         // Resolving (prefetch) is watched by the cancel token too: dropping the
         // future abandons the request, so cancelling a task that is still probing
         // the remote does not wait out its retries.
-        let built = tokio::select! {
-            biased;
-            () = ctx.token().cancelled() => None,
-            built = state.build(&tx) => Some(built),
+        let mut build_fut = Box::pin(state.build(&tx));
+        let resolution = loop {
+            tokio::select! {
+                biased;
+                () = ctx.token().cancelled() => break None,
+                event = rx.recv() => {
+                    if let Ok(event) = event {
+                        forward_task_event(&self.tx, &id, &mut terminal, event);
+                    }
+                }
+                ready = &mut build_fut => break Some(ready),
+            }
         };
-        match built {
+        // Release the borrow of `tx` held by the build future before the ready
+        // branch moves `tx` into the spawned run (or drops it on failure).
+        drop(build_fut);
+        // Either way the sending half must end here so the drain below
+        // terminates:
+        //   - success: `start` takes `tx` and drops it when the run finishes,
+        //   - failure: the failure events are still ours to publish, so emit them
+        //     and drop `tx` ourselves.
+        match resolution {
             None => drop(tx),
             Some(Ok(ready)) => {
                 // `start` returns as soon as the run is spawned; its events
@@ -285,13 +332,8 @@ where
         // Hold the terminal event back so it can be published together with the
         // slot release: a caller that re-queues the same key on `Terminated` must
         // never observe the key as still running.
-        let mut terminal = None;
         while let Ok(event) = rx.recv().await {
-            if matches!(event, Event::Terminated(_)) {
-                terminal = Some(event);
-            } else {
-                let _ = self.tx.send(QueueEvent::Task(id.clone(), event));
-            }
+            forward_task_event(&self.tx, &id, &mut terminal, event);
         }
         // A panicking run drops its sender before reporting; keep the
         // "exactly one `Terminated` per started task" contract.
@@ -306,10 +348,27 @@ where
     /// Publish `terminal` and free the slot as one step, then admit the next
     /// waiting task.
     fn finish(&self, id: &K, terminal: Event) {
-        let mut guard = self.state.lock();
-        let _ = self.tx.send(QueueEvent::Task(id.clone(), terminal));
-        guard.running.remove(id);
-        self.spawn_ready(&mut guard);
+        {
+            let mut guard = self.state.lock();
+            let _ = self.tx.send(QueueEvent::Task(id.clone(), terminal));
+            guard.running.remove(id);
+        }
+        self.pump();
+    }
+}
+
+/// Forward one task-local event to the queue stream, holding the terminal event
+/// back so it can be published together with the slot release.
+fn forward_task_event<K: Clone + 'static>(
+    tx: &QueueTx<K>,
+    id: &K,
+    terminal: &mut Option<Event>,
+    event: Event,
+) {
+    if matches!(event, Event::Terminated(_)) {
+        *terminal = Some(event);
+    } else {
+        let _ = tx.send(QueueEvent::Task(id.clone(), event));
     }
 }
 
@@ -393,10 +452,12 @@ mod tests {
     /// A shutting-down runtime can drop a spawned task before its first poll. The
     /// slot guard is created before the spawn so the key (and one concurrency
     /// slot) is released anyway; otherwise the key would report `AlreadyQueued`
-    /// forever and permanently cost a slot.
+    /// forever and permanently cost a slot. `Started` is published before the
+    /// spawn, so the event sequence is `Queued`, `Started`, then one
+    /// `Terminated` — never an orphaned `Terminated` without a `Started`.
     #[test]
     fn a_task_dropped_before_its_first_poll_releases_its_slot() {
-        let (tx, _rx) = create_queue_channel::<u8>();
+        let (tx, rx) = create_queue_channel::<u8>();
         let queue = Queue::new(1, tx);
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -428,6 +489,125 @@ mod tests {
         assert!(
             queue.state.lock().pending.is_empty(),
             "the released slot must not resurrect a queued task"
+        );
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert!(
+            matches!(events.first(), Some(QueueEvent::Queued(7))),
+            "the task must be announced as queued, got {events:?}"
+        );
+        assert!(
+            matches!(events.get(1), Some(QueueEvent::Started(7))),
+            "Started must precede the terminal event even when the future never ran, got {events:?}"
+        );
+        assert!(
+            matches!(
+                events.get(2),
+                Some(QueueEvent::Task(
+                    7,
+                    Event::Terminated(TerminationReason::Failed)
+                ))
+            ),
+            "the dropped task must still report exactly one terminal event, got {events:?}"
+        );
+        assert_eq!(events.len(), 3, "unexpected extra events: {events:?}");
+    }
+
+    /// `State::build` retries emit `PrefetchError` while `build` is still
+    /// sleeping between attempts; the queue must forward them as they happen
+    /// instead of buffering them until the build finishes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn build_retry_events_are_forwarded_while_the_build_is_running() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                // Drop without a response so the prefetch attempt fails fast.
+                drop(stream);
+            }
+        });
+        let dir =
+            std::env::temp_dir().join(format!("fd_queue_build_forward_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let url = Url::parse(&format!("http://{addr}/never.bin")).unwrap();
+        let config = PartialConfig {
+            save_dir: Some(dir.clone()),
+            proxy: Some(crate::fast_down::Proxy::No),
+            retry_times: Some(2),
+            retry_gap: Some(std::time::Duration::from_secs(60)),
+            ..PartialConfig::default()
+        };
+        let (tx, rx) = create_queue_channel::<u8>();
+        let queue = Queue::new(1, tx);
+        queue
+            .push(1, State::new(url, config), StartPolicy::auto())
+            .unwrap();
+
+        // Wait for the retry error while the build is parked in the 60s retry
+        // gap. If it were only forwarded after `build` resolved, this timeout
+        // would never see it (and the task would stay stuck in build).
+        let mut saw_started = false;
+        let mut saw_prefetch_error = false;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Ok(event) = rx.recv().await {
+                match event {
+                    QueueEvent::Started(1) => saw_started = true,
+                    QueueEvent::Task(1, Event::PrefetchError(_)) => {
+                        assert!(saw_started, "Started must come before task events");
+                        saw_prefetch_error = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the retryable prefetch error must be forwarded during build");
+        assert!(saw_prefetch_error);
+
+        assert!(queue.cancel(&1));
+        let mut terminated = None;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Ok(event) = rx.recv().await {
+                if let QueueEvent::Task(1, Event::Terminated(reason)) = event {
+                    terminated = Some(reason);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("a task cancelled during build must terminate");
+        assert_eq!(terminated, Some(TerminationReason::Cancelled));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// The forwarding helper preserves event order and holds the terminal event
+    /// back for the slot release.
+    #[tokio::test]
+    async fn forwarding_holds_back_only_the_terminal_event() {
+        let (tx, rx) = create_queue_channel::<u8>();
+        let mut terminal = None;
+        forward_task_event(&tx, &1, &mut terminal, Event::InvalidHeader("bad".into()));
+        forward_task_event(
+            &tx,
+            &1,
+            &mut terminal,
+            Event::Terminated(TerminationReason::Failed),
+        );
+        assert!(
+            matches!(terminal, Some(Event::Terminated(TerminationReason::Failed))),
+            "the terminal event is held back"
+        );
+        drop(tx);
+        let first = rx.recv().await.unwrap();
+        assert!(matches!(first, QueueEvent::Task(1, Event::InvalidHeader(name)) if name == "bad"));
+        assert!(
+            rx.recv().await.is_err(),
+            "no terminal event may be published before the slot is released"
         );
     }
 }
