@@ -44,21 +44,55 @@ Supporting building blocks (behind feature flags) include the backend-agnostic
   `HttpPuller`, `Prefetch`, and `HttpError`. It ships no client of its own.
 - `reqwest` — the `reqwest` backend on top of `http`: `SmartRedirectClient` and
   `ManualRedirectRequestBuilder`, with manual RFC 9110 redirect handling.
-- `fast-puller` — `FastDownPuller`, the default HTTP puller. Enables `reqwest`
-  and the `reqwest` `system-proxy` support that `Proxy::System` relies on, so the
-  system proxy is honoured as soon as this feature is on.
-- `reqwest-tls` — the TLS backend. **HTTPS downloads need it**: `fast-puller`
-  alone builds a client that speaks plain HTTP only, and
-  `accept_invalid_certs` / `accept_invalid_hostnames` fail client construction
-  instead of being silently ignored. TLS is opt-in so a build that only fetches
-  over plain HTTP stays small and free of a TLS stack.
-- `cookie-store` — a shared cookie jar for the clients a puller builds (enables
-  `fast-puller` and `reqwest`'s `cookies`).
+- `fast-puller` — `FastDownPuller`, the default HTTP puller, and
+  `FastDownPullerOptions`. Enables `reqwest` (and with it `http`) and the
+  `reqwest` `system-proxy` support that `Proxy::System` relies on, so the system
+  proxy is honoured as soon as this feature is on.
+- `socks` — `reqwest`'s SOCKS proxy support. A `Proxy::Custom` URL using
+  `socks5://` or `socks5h://` is only accepted when both `fast-puller` and
+  `socks` are enabled; without `socks`, client construction rejects it.
+- `http2` — `reqwest`'s HTTP/2 support for the clients a puller builds. HTTP/1.1
+  remains available when it is off.
+- `reqwest-tls` — the TLS backend (enables `fast-puller` and `reqwest`'s
+  `default-tls`). **HTTPS downloads need it**: `fast-puller` alone builds a
+  client that speaks plain HTTP only. `accept_invalid_certs` and
+  `accept_invalid_hostnames` on `FastDownPullerOptions` also require this
+  feature; without it client construction fails instead of silently ignoring
+  the flags. TLS is opt-in so a build that only fetches over plain HTTP stays
+  small and free of a TLS stack.
+- `cookie-store` — a shared cookie jar (`CookieStore`) for the clients a puller
+  builds and for its clones (enables `fast-puller` and `reqwest`'s `cookies`).
+  Pass the same `CookieStore` to the prefetch client and the puller so cookies
+  set during prefetch are sent on the download.
 - `serde` — `Serialize` / `Deserialize` for `UrlInfo` and `FileId`.
 - `sanitize-filename` — `UrlInfo::filename()`.
 - `getifaddrs` — multi-interface source address rotation. It needs a non-wasm
   target, where network interfaces exist.
 - `file` — re-exports `fast-pull`'s file pushers such as `StdFilePusher`.
+
+## Proxy, credentials and Debug output
+
+`Proxy<T>` selects no proxy (`Proxy::No`), the system proxy (`Proxy::System`, the
+default), or a custom proxy URL (`Proxy::Custom`). Custom URLs may embed
+`user:password@` credentials, so `Proxy`'s `Debug` never prints the custom value:
+it renders `Custom(<redacted>)` and leaves the rest (`No` / `System`) unchanged.
+SOCKS5 proxy URLs require the `socks` feature in addition to `fast-puller`.
+
+`UrlInfo`, `FastDownPuller`, and `FastDownPullerOptions` also redact credentials
+in their `Debug` output: request headers keep their names and non-sensitive
+values, while sensitive values (`Authorization`, `Cookie`, API keys and similar
+credential-shaped headers) are masked (for example `Authorization: Bearer
+<redacted>`), and a `Referer` URL keeps its path and query parameter names while
+hiding query values. URLs keep scheme, host, port, path and query parameter names
+while dropping userinfo and fragment and hiding query values as `<redacted>` — so a
+presigned `X-Amz-Signature` value never reaches a log. `FastDownPuller`'s proxy
+field applies that same URL redaction; the `Proxy` enum's own `Debug` is
+stricter and prints `Custom(<redacted>)`. Use `FastDownPuller::headers()`
+(`&self -> &HeaderMap`) when you need the exact configured headers
+programmatically; `Debug` deliberately does not expose their sensitive values.
+`accept_invalid_certs` and `accept_invalid_hostnames` are honoured only when the
+`reqwest-tls` feature is enabled; otherwise client construction returns an
+error.
 
 ## Example
 

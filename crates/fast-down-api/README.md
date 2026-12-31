@@ -104,7 +104,9 @@ rules are applied (invalid characters replaced, length capped at 248), unless
 | `{file_ext}` | The last extension, including its dot. |
 
 `{parent_path}` may add subdirectories under `save_dir`; a template can never
-resolve outside it.
+resolve outside it. A template that expands to an empty name, `.` or `..`
+(or otherwise has no final file-name component) is refused with
+`InvalidInput` instead of silently falling back to the remote name.
 
 Time expansion is all-or-nothing: an invalid sequence (`%Q`, a lone trailing
 `%`) skips the time pass and survives literally, while the placeholders still
@@ -133,12 +135,71 @@ let config = PartialConfig {
 # let _ = config;
 ```
 
+### Request headers and credentials
+
+`Config::headers` / `PartialConfig::headers` uses the `Headers` type, a
+transparent wrapper around `HashMap<String, String>` (serde treats it as the
+same TOML table). Construct it with `Headers::from(map)` or `.into()`:
+
+```rust,no_run
+use fast_down_api::{Headers, PartialConfig};
+use std::collections::HashMap;
+
+let headers = Headers::from(HashMap::from([
+    ("Authorization".to_string(), "Bearer secret".to_string()),
+    ("User-Agent".to_string(), "my-app".to_string()),
+]));
+let config = PartialConfig {
+    headers: Some(headers),
+    ..Default::default()
+};
+// Headers is also Deref/DerefMut to HashMap:
+// config.headers.as_mut().unwrap().insert("X-Trace".into(), "1".into());
+# let _ = config;
+```
+
+`Headers` implements a redacting `Debug`: header names and non-sensitive values
+are shown, while credential headers (`Authorization`, `Proxy-Authorization`,
+`Cookie`, `Set-Cookie`, `X-Api-Key`, `X-Auth-Token`, and any name containing
+`token`, `secret`, `auth`, `key`, `signature`, `session` or `password`) are
+masked (`Authorization` keeps its scheme, e.g. `Bearer <redacted>`), and a
+`Referer` URL keeps its path and query parameter names while hiding query values.
+The same sensitive-name rule is used to strip credentials on cross-origin
+redirects and on HTTPS → HTTP downgrades; `Origin` and `Referer` are stripped
+there too.
+
+On a resume, an empty `headers` map (`Some(Headers::default())`) is treated as
+“not provided” and inherits the headers recorded in the `.fd`. A non-empty map
+replaces the recorded headers as a whole.
+
 ### Resuming a specific `.fd`
 
 When you already know where a state file lives — a UI rebuilding a list of
 paused downloads, or a caller resuming one specific file — pin it with
 `State::at_path`. Nothing is read there; `build` reads that one file and
 classifies it against the remote, instead of probing the default `<final>.fd`.
+
+Because a pinned `.fd` is known before the network probe, `build` pre-reads it
+and merges its recorded configuration (headers, proxy, `accept_invalid_*`,
+`cookie_store`, timeouts, local bind addresses, ...) into the prefetch
+configuration — excluding `downloaded_chunk` — with caller overrides winning.
+Recorded credentials are only adopted when the recorded URL identifies the same
+resource as the requested URL. The cookie store is created from that merged
+configuration, so a session the probe establishes survives into the run.
+
+> **Unpinned limitation.** Without `State::at_path`, the `.fd` location is
+> derived from the output name, which may depend on the prefetch response
+> (`parse_filename`, `Content-Disposition`, a time-bearing template). The
+> prefetch probe therefore uses only the caller's configuration; recorded
+> headers/proxy/cookie settings take effect for the download itself after the
+> `.fd` is read. If a server requires recorded credentials just to answer the
+> metadata probe, pass them in the caller's `PartialConfig` or pin the `.fd`
+> with `State::at_path`. (Fixed non-template filenames could be located early,
+> but the general probe walks multiple stems and is intentionally not
+> pre-read.)
+
+A pinned path that is empty or has no file name (e.g. `.`, `..` or `/`) is
+refused by `build` as `PlanError::BadStatePath` before any request.
 
 The pinned path also decides where the finished file lands: the `.part` sits
 next to the `.fd` and is renamed from there, so `build` resolves the destination
@@ -199,9 +260,17 @@ cancelled run resolves to `TerminationReason::Cancelled`.
 | `StartMode` | Behavior |
 | ----------- | -------- |
 | `Auto`      | Resume when valid, otherwise download the whole file. An unanswered range probe is the one exception: the state may still be resumable, so the run is refused with `Event::ResumeError` instead of replacing it. |
-| `Resume`    | Resume this specific state; report `Event::ResumeError` when it cannot be trusted — unreadable, the remote's size or identity changed, the server serves no ranges, or the range probe did not answer. A missing or truncated `.part` has nothing safe to continue and is downloaded whole. |
+| `Resume`    | Resume this specific state; report `Event::ResumeError` when it cannot be trusted — unreadable, the remote's URL changed, the size or identity changed, the server serves no ranges, or the range probe did not answer. A missing or truncated `.part` has nothing safe to continue and is downloaded whole. |
 | `Fresh`     | Ignore any recorded progress and download the whole file. |
-| `Forced`    | Continue a mismatch when the size still matches (identity headers changed but the byte layout did not); refuse a truncated `.part`, an unreadable `.fd` or a server without ranges, and re-download whole when the range probe did not answer. |
+| `Forced`    | Continue a mismatch when the size still matches (identity headers changed but the byte layout did not); refuse a truncated `.part`, an unreadable `.fd`, a changed URL, or a server without ranges, and re-download whole when the range probe did not answer. |
+
+Before identity and progress are compared, the recorded URL must identify the
+same resource as the requested URL: scheme, host, effective port and path must
+match. The fragment is ignored, and the query is deliberately ignored so a
+refreshed presigned URL can still resume; a different path/host/port/scheme is
+reported as `StateError::UrlChanged` (URLs redacted in `Display`/`Debug`) and is
+never force-resumable. A URL mismatch never overwrites the recorded URL, so it
+stays visible on `Ready::record`.
 
 Pass a [`StartPolicy`] when you need per-dimension control — each field is the
 action for one independent reason a resume might not be possible:
@@ -229,6 +298,10 @@ let policy = StartPolicy {
 | `not_resumable` | server does not support ranges | `Recovery` |
 | `probe_unknown` | the range probe did not answer | `Recovery` |
 | `identity_changed` | identity headers changed, size unchanged | `IdentityRecovery` |
+
+`StateError::UrlChanged` (the requested URL names another resource) is always
+treated as a hard mismatch: `Forced` cannot override it and the default
+`Auto` policy re-downloads fresh while `Resume` refuses.
 
 `Recovery` is `Fresh` (download the whole file) or `Fail` (emit
 `Event::ResumeError`). `IdentityRecovery` adds `Force` (continue anyway) — only
@@ -327,23 +400,54 @@ size), and the accumulated active time. The `.part` path is **not** stored — i
 is always the `.fd` path with its extension swapped to `.part`, so the two move
 together and no path can be hand-edited to redirect a write.
 
-The state also carries the merged configuration, including `headers` and
-`proxy`. A credential header (`Authorization`, `Cookie`) or a `user:password@`
-proxy URL is therefore written to disk in plain text next to the output, for as
-long as that file exists, and a resume re-sends recorded headers when the caller
-passes none of its own.
+The state also carries the merged configuration, including `headers`, `proxy`
+and the durable URL (whose query can hold a presigned signature). A credential
+header (`Authorization`, `Cookie`, custom token headers) or a
+`user:password@` proxy URL is therefore written to disk in plain text next to
+the output, for as long as that file exists, and a resume re-sends recorded
+headers when the caller passes none of its own (or passes an empty map). On
+Unix the `.fd` is created with mode `0o600` via a same-directory temporary file
+and atomic rename; the temporary file is removed if writing or renaming fails.
+Other users on a shared account or backups can still read the plaintext
+credentials, so protect the download directory accordingly.
+
+Debug/Display output is redacted: `Headers` masks sensitive values, `Record`
+and `Ready` redact URL userinfo/query and response headers, `StateError::Decode`
+never prints the `.fd` source text (only the parser message and line/column),
+and `StateError::UrlChanged` prints redacted URLs.
 
 Resolving a download against the remote:
 
-1. `State::build` prefetches the remote and computes the output path.
+1. `State::build` prefetches the remote and computes the output path. A pinned
+   `.fd` contributes its recorded configuration to this prefetch (see above).
 2. It reads the candidate `.fd` **once**: the pinned one, or the pair on the
    stems `start` would claim (`<final>.fd`, `name (1).fd`, …), so a pair an
-   interrupted run claimed on a later stem is found again.
+   interrupted run claimed on a later stem is found again. Only regular files
+   count as an existing `.fd` or `.part`; directories and special files are
+   skipped by the probe.
 3. The record is validated against the freshly fetched identity **before** it is
-   refreshed, and the `.part` is measured against the recorded progress:
-   - matching identity and a long-enough `.part` → `Resumable`,
-   - a changed remote or a truncated `.part` → `Mismatch`,
+   refreshed: the recorded URL must identify the same resource (scheme, host,
+   port, path; query and fragment ignored), the size and identity headers must
+   match, and the `.part` is measured against the recorded progress. Progress
+   recorded past the remote size is rejected by `validate` (and `set_progress`
+   clips new ranges to the recorded size), so a damaged `.fd` is never resumed
+   or left permanently incomplete:
+   - matching URL and identity and a long-enough `.part` → `Resumable`,
+   - a changed URL (`UrlChanged`), changed remote, or truncated `.part` →
+     `Mismatch`,
    - no `.fd`, a missing `.part`, or no recorded progress → `Fresh`.
+
+### Features and TLS
+
+`fast-down-api` enables the `fast-down` features it needs (`cookie-store`,
+`fast-puller`, `file`, `http2`, `reqwest-tls`, `serde`, `socks`). In
+particular `Config::accept_invalid_certs` and `Config::accept_invalid_hostnames`
+require the `reqwest-tls` feature; if that feature is not enabled in a custom
+build, client construction fails with `BuildClientError`/`PlanError::BuildClient`
+instead of silently validating certificates. HTTP/2 and SOCKS proxies come from
+the `http2` and `socks` features; `Config::cookie_store` requires
+`cookie-store`. Prefetch retries rotate through `Config::local_address` in
+order instead of always binding the first address.
 
 The default `<final>.fd` is derived from the resolved output path, so a
 `filename` template containing `%`-sequences moves it with the date (see
