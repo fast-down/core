@@ -101,7 +101,10 @@ rules are applied (invalid characters replaced, length capped at 248), unless
 | `{parent_path}` | The URL's directory segments joined with the platform separator (`.` when there are none). |
 | `{file_name}` | The remote file name. |
 | `{file_stem}` | `{file_name}` without its last extension. |
-| `{file_ext}` | The last extension, including its dot. |
+| `{file_ext}` | The last extension, including its leading dot (write `{file_stem}{file_ext}`, not `{file_stem}.{file_ext}`). |
+
+`{file_ext}` includes the leading dot, so the template `{file_stem}{file_ext}`
+reproduces `README.md`; writing `{file_stem}.{file_ext}` produces `README..md`.
 
 `{parent_path}` may add subdirectories under `save_dir`; a template can never
 resolve outside it. A template that expands to an empty name, `.` or `..`
@@ -194,6 +197,13 @@ failures surface as `PlanError::BuildClient` during prefetch or
 On a resume, an empty `headers` map (`Some(Headers::default())`) is treated as
 “not provided” and inherits the headers recorded in the `.fd`. A non-empty map
 replaces the recorded headers as a whole.
+
+Requests carry a default `User-Agent` of
+`fast-down/<version> (+https://github.com/fast-down/core)` so sites such as
+Wikimedia, which reject missing or empty `User-Agent` values, work out of the
+box. Supplying a `User-Agent` header in `headers` (or `-H "User-Agent: ..."` in
+the CLI) overrides that default; the default is only inserted when no
+`User-Agent` is configured.
 
 ### Resuming a specific `.fd`
 
@@ -492,8 +502,9 @@ Resolving a download against the remote:
 ### Features and TLS
 
 `fast-down-api` unconditionally enables the `fast-down` features it needs:
-`cookie-store`, `file`, `http2`, `reqwest-tls`, `serde` and `socks`
-(`reqwest-tls` and `cookie-store` also enable `fast-puller`). These are not
+`cookie-store`, `file`, `http2`, `serde` and `socks` (`cookie-store` also
+enables `fast-puller`, which brings in `reqwest` and its platform TLS backend).
+These are not
 optional features of `fast-down-api` — there is no custom build that drops them
 — so `Config::accept_invalid_certs` / `Config::accept_invalid_hostnames` always
 have the TLS backend, HTTP/2 and SOCKS proxies work out of the box, and

@@ -45,7 +45,8 @@ Supporting building blocks (behind feature flags) include the backend-agnostic
 - `reqwest` — the `reqwest` backend on top of `http`: `SmartRedirectClient` and
   `ManualRedirectRequestBuilder`, with manual RFC 9110 redirect handling.
 - `fast-puller` — `FastDownPuller`, the default HTTP puller, and
-  `FastDownPullerOptions`. Enables `reqwest` (and with it `http`) and the
+  `FastDownPullerOptions`. Enables `reqwest` (and with it `http`), the platform
+  TLS backend (`native-tls` on Windows and macOS, `rustls` on Linux), and the
   `reqwest` `system-proxy` support that `Proxy::System` relies on, so the system
   proxy is honoured as soon as this feature is on.
 - `socks` — `reqwest`'s SOCKS proxy support (also enables `fast-puller`). A
@@ -56,13 +57,6 @@ Supporting building blocks (behind feature flags) include the backend-agnostic
   ignored into a direct connection.
 - `http2` — `reqwest`'s HTTP/2 support for the clients a puller builds (also
   enables `fast-puller`). HTTP/1.1 remains available when it is off.
-- `reqwest-tls` — the TLS backend (enables `fast-puller` and `reqwest`'s
-  `default-tls`). **HTTPS downloads need it**: `fast-puller` alone builds a
-  client that speaks plain HTTP only. `accept_invalid_certs` and
-  `accept_invalid_hostnames` on `FastDownPullerOptions` also require this
-  feature; without it client construction fails instead of silently ignoring
-  the flags. TLS is opt-in so a build that only fetches over plain HTTP stays
-  small and free of a TLS stack.
 - `cookie-store` — a shared cookie jar (`CookieStore`) for the clients a puller
   builds and for its clones (enables `fast-puller` and `reqwest`'s `cookies`).
   Pass the same `CookieStore` to the prefetch client and the puller so cookies
@@ -95,6 +89,12 @@ Proxy credentials must be carried in the `Proxy::Custom` URL (for example
 `http://user:password@host:port`); a `Proxy-Authorization` request header is
 rejected by `build_client` with an explicit error instead of being silently
 dropped.
+
+`build_client` sends a default `User-Agent` of
+`fast-down/<version> (+https://github.com/fast-down/core)` (see
+`DEFAULT_USER_AGENT`). Sites such as Wikimedia reject requests with no
+`User-Agent`; an explicit `User-Agent` in the configured headers is preserved
+and overrides this default.
 
 `SmartRedirectClient` binds the credentials configured for a request (and its
 initial `Referer` and custom `Host`) to the origin of the first request URL, or
@@ -135,15 +135,14 @@ field applies that same URL redaction (after normalizing a scheme-less proxy to
 stricter and prints `Custom(<redacted>)`. Use `FastDownPuller::headers()`
 (`&self -> &HeaderMap`) when you need the exact configured headers
 programmatically; `Debug` deliberately does not expose their sensitive values.
-`accept_invalid_certs` and `accept_invalid_hostnames` are honoured only when the
-`reqwest-tls` feature is enabled; otherwise client construction returns an
-error.
+`accept_invalid_certs` and `accept_invalid_hostnames` are honoured by the
+platform TLS backend whenever this client is compiled in.
 
 ## Example
 
 Download a file concurrently to disk. This requires the `fast-puller` feature
-(which also enables `reqwest` and `http`), the `file` feature, and — because the
-URL below is `https` — the `reqwest-tls` feature, plus a network connection, so
+(which also enables `reqwest`, `http` and the platform TLS backend) and the
+`file` feature, plus a network connection, so
 the block is marked `no_run` to compile it without making a real network request.
 The fallback `main` keeps the example compilable when rustdoc checks a feature
 combination that does not provide those APIs:

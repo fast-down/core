@@ -23,8 +23,8 @@ pub enum ReqwestGetHeaderError {
 ///
 /// [`Client`](Self::Client) is transparent over the underlying client error: it
 /// renders and sources through to it. [`MissingFeature`](Self::MissingFeature)
-/// reports a configuration this build cannot honour at all, such as asking to
-/// skip certificate validation without the `reqwest-tls` feature.
+/// reports a configuration this build cannot honour at all, such as using a
+/// SOCKS proxy without the `socks` feature.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum BuildClientError {

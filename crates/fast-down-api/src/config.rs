@@ -546,20 +546,18 @@ pub struct Config {
 
     /// Whether to accept invalid certificates (dangerous). Recommended: `false`
     ///
-    /// Requires the `reqwest-tls` feature of `fast-down` (enabled by this
-    /// crate's dependency on it). Without that feature the HTTP client cannot
-    /// be built and the run fails with [`crate::PlanError::BuildClient`] /
-    /// [`crate::Event::BuildClientError`] instead of silently validating the
-    /// certificates this option asks to skip.
+    /// The platform TLS backend in `fast-down` honours this option; client
+    /// construction or the TLS handshake can still fail for other reasons and
+    /// surface as [`crate::PlanError::BuildClient`] /
+    /// [`crate::Event::BuildClientError`].
     pub accept_invalid_certs: bool,
 
     /// Whether to accept invalid hostnames (dangerous). Recommended: `false`
     ///
-    /// Requires the `reqwest-tls` feature of `fast-down` (enabled by this
-    /// crate's dependency on it). Without that feature the HTTP client cannot
-    /// be built and the run fails with [`crate::PlanError::BuildClient`] /
-    /// [`crate::Event::BuildClientError`] instead of silently validating the
-    /// hostnames this option asks to skip.
+    /// The platform TLS backend in `fast-down` honours this option; client
+    /// construction or the TLS handshake can still fail for other reasons and
+    /// surface as [`crate::PlanError::BuildClient`] /
+    /// [`crate::Event::BuildClientError`].
     pub accept_invalid_hostnames: bool,
 
     /// Write method. Recommended: [`WriteMethod::Mmap`]
