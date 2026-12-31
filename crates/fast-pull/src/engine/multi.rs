@@ -227,9 +227,13 @@ pub struct DownloadOptions {
 /// up a caller's drain. When other senders are still alive the release happens at
 /// the same point, but the channel stays open until they exit.
 ///
-/// A user `Drop` that panics is caught: the session is aborted before anything
-/// escapes, and while the thread is already unwinding the panic is swallowed so
-/// it cannot abort the process.
+/// A user `Drop` that panics is handled by [`CatchUnwindDrop`]: it claims the
+/// session's end state through [`SessionControl::abort`](crate::SessionControl::abort)
+/// — which moves a `running`/`flushing` session to `aborted` but leaves a session
+/// already `stalled` or `completed` in that state — and cancels the root token
+/// before the panic is re-raised on a normal path (it escapes this guard and the
+/// `spawn_blocking` boundary catches it), while a panic during an existing
+/// unwind is swallowed so it cannot abort the process.
 struct ReleasePrefetched<T, RE, WE>
 where
     RE: Send + Unpin + 'static,
@@ -261,9 +265,12 @@ where
         let Some(value) = value else {
             return;
         };
-        // `CatchUnwindDrop` owns the panicking-destructor rules: claim the
-        // session's aborted end state before a normal-path panic escapes, and
-        // swallow a second panic while the thread is already unwinding.
+        // `CatchUnwindDrop` owns the panicking-destructor rules: on a normal
+        // panic it calls `SessionControl::abort`, which claims `aborted` only
+        // from `running`/`flushing` (a `stalled`/`completed` session keeps its
+        // state) and always cancels the root token before the panic is
+        // re-raised; a second panic while the thread is already unwinding is
+        // swallowed. `abort` is reached through `CancelOnIncompleteDrop`.
         drop(CatchUnwindDrop::with_cancel(value, self.control.clone()));
     }
 }
@@ -375,6 +382,7 @@ pub fn download_multi<R: Puller, W: Pusher>(
     // they have a shared session control: a panic would otherwise drop them
     // while unwinding, and a panicking destructor would abort the process.
     let puller = CatchUnwindDrop::new(puller);
+    let prefetched = CatchUnwindDrop::new(prefetched);
     let mut pusher = CatchUnwindDrop::new(pusher);
     // Move the ranges out and build the work queue before touching the sink or
     // spawning any task: `TaskQueue::new` asserts every range is not inverted
@@ -387,15 +395,22 @@ pub fn download_multi<R: Puller, W: Pusher>(
     // than its first entry: ranges are routinely listed out of order, so a later
     // `0..end` may be the one that can use the response. Inspecting must not
     // consume a range; the list is one entry per range, so the extra memory is
-    // O(ranges), not O(bytes).
-    let prefetched = prefetched.filter(|_| {
-        tasks
-            .iter()
-            .any(|range| range.start == 0 && range.start < range.end)
-    });
-    let prefetched = Arc::new(Mutex::new(prefetched));
-    let prefetched = CatchUnwindDrop::new(prefetched);
+    // O(ranges), not O(bytes). Build the work queue first so its reversed-range
+    // validation runs before an unusable response is dropped.
+    let has_zero_task = tasks
+        .iter()
+        .any(|range| range.start == 0 && range.start < range.end);
     let task_queue = TaskQueue::new(tasks.into_iter());
+    let slot: PrefetchedSlot<R> = Arc::new(Mutex::new(None));
+    if has_zero_task {
+        *slot.lock() = prefetched.disarm();
+    } else {
+        // Drop an unusable response now that the ranges are validated, still
+        // through the guard so a panic is re-raised on a normal drop and
+        // swallowed while another panic is already unwinding.
+        drop(prefetched);
+    }
+    let prefetched = CatchUnwindDrop::new(slot);
 
     let SessionParts {
         control,
@@ -559,6 +574,12 @@ where
         let tx: Option<MTx<_>> = self.tx.upgrade();
         let tx_push: Option<MAsyncTx<_>> = self.tx_push.upgrade();
         let (Some(tx), Some(tx_push)) = (tx, tx_push) else {
+            // The session's channels are closed (it ended, or was aborted and
+            // its workers exited): no worker can be started. Dropping `task`
+            // marks this registration dead; the queue can sweep its range back
+            // into `waiting`, but no worker remains to claim it. The finished
+            // session guard in `DownloadResult::set_threads` keeps growth from
+            // claiming ranges into this dead registration in the first place.
             return TokioHandle { token };
         };
 
@@ -3093,6 +3114,64 @@ mod tests {
         );
     }
 
+    /// Advancing the local cursor past an overtaken chunk must not overflow in
+    /// release builds: when `start + len` does not fit in `u64` the attempt
+    /// ends cleanly instead of wrapping `start` backwards and silently skipping
+    /// bytes on later claims.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_overtaken_cursor_advance_that_overflows_ends_the_attempt() {
+        use std::convert::Infallible;
+
+        let queue = TaskQueue::new(std::iter::once(0..100u64));
+        let executor = RetainedTaskExecutor {
+            task: Mutex::new(None),
+        };
+        let _ = queue.set_threads(1, 1, Some(&executor));
+        let task = executor
+            .task
+            .lock()
+            .take()
+            .expect("the queue must hand the worker its task");
+
+        let (tx, events) = mpmc::unbounded_async::<Event<Infallible, Infallible>>();
+        let (tx_push, _rx_push) =
+            mpsc::bounded_async_blocking::<(WorkerId, ProgressEntry, Bytes)>(8);
+        let clock = Arc::new(ProgressClock::new());
+        let token = CancellationToken::new();
+        let policy = crate::engine::SharedPullPolicy::new(Duration::ZERO);
+        let ctx = crate::engine::StreamCtx {
+            task: &task,
+            task_queue: &queue,
+            id: 0,
+            tx: &tx,
+            tx_push: &tx_push,
+            clock: &clock,
+            worker_token: &token,
+            pull_timeout: Duration::ZERO,
+            policy: &policy,
+        };
+
+        // A local start ahead of the real cursor plus a one-byte chunk makes
+        // `start.checked_add(len)` overflow while the shared range is still
+        // non-empty (so `run_stream` reaches the overtaken-advance branch).
+        let stream = stream::iter(std::iter::once(Ok::<_, (Infallible, Option<Duration>)>(
+            Bytes::from_static(b"a"),
+        )));
+        let exit = crate::engine::run_stream(stream, u64::MAX, &ctx).await;
+        assert!(
+            matches!(exit, crate::engine::StreamExit::Claim { rebuild: false }),
+            "an overflowing cursor advance must end the attempt, not wrap"
+        );
+        assert!(
+            !token.is_cancelled(),
+            "ending one attempt is not a session cancellation"
+        );
+        assert!(
+            events.try_recv().is_err(),
+            "no progress may be announced for a rejected advance"
+        );
+    }
+
     /// Records every range a pull is asked for and serves it in one chunk.
     #[derive(Clone)]
     struct RangeRecordingPuller {
@@ -3987,12 +4066,17 @@ mod tests {
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_panicking_prefetched_drop_during_a_push_panic_does_not_abort() {
         // The sink panics while an unconsumed prefetch is still in the slot: the
         // driver unwinds, and the prefetched value's Drop panics during that
         // unwind. The panic must be swallowed (not abort the process), and the
         // session must end aborted with the value released once.
+        //
+        // The timeouts below are only hang guards: under a parallel test run on a
+        // busy machine, scheduling the worker, driver and supervisor threads can
+        // take several seconds even though the work itself is instant. Keep them
+        // generous so this is not a latency assertion.
         let data = build_mock_data(256);
         let drops = Arc::new(AtomicUsize::new(0));
         let result = download_multi(
@@ -4015,20 +4099,103 @@ mod tests {
                 max_unproductive_pushes: 3,
             },
         );
-        let aborted_at_close = timeout(Duration::from_secs(5), async {
+        let aborted_at_close = timeout(Duration::from_secs(30), async {
             while result.event_chain().recv().await.is_ok() {}
             result.is_aborted()
         })
         .await
         .expect("a push panic with a panicking prefetched drop must not hang or abort");
         assert!(aborted_at_close);
-        timeout(Duration::from_secs(2), async {
+        timeout(Duration::from_secs(30), async {
             while drops.load(Ordering::SeqCst) == 0 {
                 sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .expect("the driver must release the prefetched value while unwinding");
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    fn panicking_prefetch_options(download_chunks: Vec<ProgressEntry>) -> DownloadOptions {
+        DownloadOptions {
+            concurrent: 1,
+            retry_gap: Duration::ZERO,
+            push_queue_cap: 16,
+            download_chunks,
+            pull_timeout: Duration::from_secs(5),
+            stall_timeout: Duration::from_secs(60),
+            min_chunk_size: 1,
+            max_speculative: 1,
+            max_unproductive_pushes: 3,
+        }
+    }
+
+    fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+        payload
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn an_unused_panicking_prefetch_drop_is_controlled_for_every_unusable_task_list() {
+        // No task can consume the response for an empty list, a positive start,
+        // or a zero-width `0..0` range. The drop runs at construction, through
+        // `CatchUnwindDrop`: its panic is still reported to the caller, but it
+        // cannot abort the process or leak into another setup failure.
+        let data = build_mock_data(256);
+        for chunks in [Vec::new(), vec![0..0], vec![100..200]] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = download_multi(
+                    PanickingPrefetchPuller {
+                        inner: MockPuller::new(&data),
+                    },
+                    Some(PanickingPrefetch {
+                        drops: drops.clone(),
+                    }),
+                    MemPusher::with_capacity(data.len()),
+                    panicking_prefetch_options(chunks.clone()),
+                );
+            }));
+            let payload = result.expect_err("the unused prefetch's drop panic must propagate");
+            assert_eq!(
+                panic_message(payload.as_ref()),
+                "prefetched drop panic",
+                "the prefetch drop panic must be the one that escapes"
+            );
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reversed_range_panic_wins_over_an_unused_panicking_prefetch_drop() {
+        // The reversed range has no 0-start task, so the old code dropped the
+        // unused prefetch before `TaskQueue::new` validated the ranges and
+        // surfaced the prefetch's panic instead of the queue's assertion.
+        let data = build_mock_data(256);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = download_multi(
+                PanickingPrefetchPuller {
+                    inner: MockPuller::new(&data),
+                },
+                Some(PanickingPrefetch {
+                    drops: drops.clone(),
+                }),
+                MemPusher::with_capacity(data.len()),
+                panicking_prefetch_options(vec![ProgressEntry { start: 5, end: 3 }]),
+            );
+        }));
+        let payload = result.expect_err("the reversed range must panic");
+        let message = panic_message(payload.as_ref());
+        assert!(
+            message.contains("range.start <= range.end"),
+            "the queue's reversed-range assertion must win, got: {message}"
+        );
+        // The prefetched value dropped while unwinding from the range panic;
+        // its own panic must have been swallowed (otherwise the process aborts).
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
@@ -4367,8 +4534,10 @@ mod tests {
         // Run in a child process: a double panic aborts the process, which a
         // parent test cannot catch with `catch_unwind`. Two initialization
         // panics are covered with a panicking `Prefetched::drop`: an inverted
-        // range in `TaskQueue::new` (after the prefetched slot was built) and a
-        // panicking `set_listener` (after the queue was built).
+        // range in `TaskQueue::new` (which validates the ranges before the
+        // prefetched slot is built, so the guarded prefetched value is dropped
+        // during that panic's unwind) and a panicking `set_listener` (after the
+        // queue was built).
         struct ListenerPanickingSink;
 
         impl Pusher for ListenerPanickingSink {
@@ -4597,12 +4766,16 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_puller_drop_panic_on_worker_completion_cancels_before_the_channel_closes() {
         // The worker completed normally, then dropping its `Shared` state drops
         // the user puller. Its panicking destructor must cancel the root session
         // token before the state's senders drop, so the driver sees the cancel
         // and does not flush a completed-looking download.
+        //
+        // The timeout is a hang guard only, not a latency bound: under parallel
+        // test load, scheduling the worker, driver and supervisor threads can
+        // take several seconds before the tiny amount of work runs.
         let mock_data = build_mock_data(256);
         let len = mock_data.len();
         let result = download_multi(
@@ -4624,7 +4797,7 @@ mod tests {
                 max_unproductive_pushes: 3,
             },
         );
-        let aborted_at_close = timeout(Duration::from_secs(5), async {
+        let aborted_at_close = timeout(Duration::from_secs(30), async {
             while result.event_chain().recv().await.is_ok() {}
             result.is_aborted()
         })

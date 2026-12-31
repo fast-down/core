@@ -313,7 +313,16 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
                         tokio::task::yield_now().await;
                     }
                     let len = chunk.len() as u64;
-                    let span = self.downloaded..(self.downloaded + len);
+                    // `downloaded` can only approach the top of `u64` with an
+                    // absurdly long source, but wrapping in release builds would
+                    // emit a backwards span and corrupt the progress accounting.
+                    // Overflow means this chunk cannot be placed in the offset
+                    // space: end the session as aborted instead of advancing.
+                    let Some(end) = self.downloaded.checked_add(len) else {
+                        self.control.abort();
+                        return Outcome::Done;
+                    };
+                    let span = self.downloaded..end;
                     let _ = self
                         .tx
                         .send(Event::PullProgress(SEQUENTIAL_ID, span.clone()));
@@ -326,7 +335,7 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
                         // that has nowhere to deliver; stop instead.
                         return Outcome::Done;
                     }
-                    self.downloaded += len;
+                    self.downloaded = end;
                 }
                 Ok(None) => {
                     // The stream ended, but an earlier attempt got further: the
@@ -693,7 +702,16 @@ where
                         if cursor.start >= cursor.end {
                             return StreamExit::Claim { rebuild: false };
                         }
-                        start += len;
+                        // An overtaken cursor is normally far below the top of
+                        // `u64` (`start + len <= cursor.start <= cursor.end`),
+                        // but guard the advance anyway: wrapping `start` in
+                        // release would make later claims skip bytes silently.
+                        // Overflow means this stream cannot be aligned with the
+                        // cursor, so end the attempt cleanly instead of wrapping.
+                        let Some(next_start) = start.checked_add(len) else {
+                            return StreamExit::Claim { rebuild: false };
+                        };
+                        start = next_start;
                         continue;
                     }
                 };
@@ -1043,6 +1061,49 @@ mod tests {
                 vec![Err((FatalStreamError, None))];
             std::future::ready(Ok(futures::stream::iter(items)))
         }
+    }
+
+    #[tokio::test]
+    async fn a_sequential_chunk_that_overflows_downloaded_aborts_instead_of_wrapping() {
+        // `Shape::Data` delivers two-byte chunks, so a cursor at `u64::MAX - 1`
+        // makes `downloaded + len` overflow: the engine must reject the chunk,
+        // abort the session, and leave `downloaded` where it was rather than
+        // wrapping in release builds and emitting a backwards progress span.
+        let reads = Arc::new(AtomicUsize::new(0));
+        let token = CancellationToken::new();
+        let (tx_push, _rx_push) = spsc::bounded_async_blocking::<(ProgressEntry, Bytes)>(4);
+        let (mut mode, events) = drive_sequential(Shape::Data(1), reads.clone(), tx_push, &token);
+        let Mode::Sequential(seq) = &mut mode else {
+            unreachable!("drive_sequential builds a sequential mode");
+        };
+        seq.downloaded = u64::MAX - 1;
+
+        let outcome = tokio::time::timeout(Duration::from_secs(5), mode.attempt())
+            .await
+            .expect("a rejected overflowing chunk must return promptly");
+        assert!(matches!(outcome, Outcome::Done));
+        let Mode::Sequential(seq) = &mode else {
+            unreachable!("drive_sequential builds a sequential mode");
+        };
+        assert_eq!(
+            seq.downloaded,
+            u64::MAX - 1,
+            "the overflowing chunk must not advance or wrap the cursor"
+        );
+        assert!(
+            token.is_cancelled(),
+            "an overflow means the session cannot continue and must abort"
+        );
+        let mut progress = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let Event::PullProgress(_, span) = event {
+                progress.push(span);
+            }
+        }
+        assert!(
+            progress.is_empty(),
+            "no progress span may be announced for a chunk that cannot be placed"
+        );
     }
 
     #[tokio::test]

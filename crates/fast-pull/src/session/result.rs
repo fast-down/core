@@ -1,7 +1,7 @@
 //! The cheaply cloneable session handle and the shared state it points at.
 
 use crate::Event;
-use crate::session::control::SessionControl;
+use crate::session::control::{SessionControl, SessionState};
 use crate::utils::ForceSend;
 use crossfire::{MAsyncRx, mpmc};
 use fast_steal::{Executor, TaskQueue};
@@ -100,6 +100,15 @@ where
     }
 
     pub fn set_threads(&self, threads: usize) -> Option<()> {
+        if let Some(control) = &self.control
+            && (control.state() != SessionState::RUNNING || control.is_cancelled())
+        {
+            // The session is ending or over: its worker channels are closed or
+            // closing, so a spawn could not start a worker. Do not let the
+            // queue claim waiting ranges for dead registrations that no later
+            // sweep would run.
+            return None;
+        }
         let (executor, task_queue) = self.task_queue.as_ref()?;
         let min = self
             .min_chunk_size
@@ -334,17 +343,21 @@ where
     /// survivors to steal. No-op for single-threaded sessions, which have no
     /// task queue.
     ///
-    /// A session ends when its last worker exits, and it cannot be restarted:
-    /// growing afterwards spawns nothing, because the workers' shared channels
-    /// are closed at that point. Shrinking is clamped to a minimum of one worker
-    /// by the scheduler, so `set_threads(0)` keeps a single worker alive rather
-    /// than ending the session. The session terminates only when that last
-    /// (clamped) worker exits on its own.
+    /// A cancelled or finished session cannot be grown: once it has been aborted,
+    /// stalled, completed, or is already flushing, `set_threads` returns without
+    /// touching the work queue, so no waiting range is claimed for a worker that
+    /// could not run. A session ends when its last worker exits, and it cannot be
+    /// restarted. Shrinking is clamped to a minimum of one worker by the
+    /// scheduler, so `set_threads(0)` keeps a single worker alive rather than
+    /// ending the session. The session terminates only when that last (clamped)
+    /// worker exits on its own.
     ///
     /// This never touches the [`abort`](Self::abort) token: abort is terminal and
     /// cannot be undone by resizing, so [`is_aborted`](Self::is_aborted) stays
-    /// `true` across any later `set_threads` call, and any worker spawned by such
-    /// a call observes the cancelled token and exits without pulling.
+    /// `true` across any later `set_threads` call. A growth that races a
+    /// concurrent abort may still spawn a worker while the session is still
+    /// running; that worker observes the cancelled token and exits without
+    /// pulling, and the aborted session is never resumed.
     pub fn set_threads(&self, threads: usize) {
         self.inner.set_threads(threads);
     }
@@ -1040,5 +1053,119 @@ mod tests {
             mock_data,
             "churning threads and granularity together corrupted the bytes"
         );
+    }
+
+    // Growing a session that has already ended (aborted, stalled, completed, or
+    // flushing) must be a no-op: the worker channels are closed or closing, so
+    // the queue must not claim waiting ranges for a dead registration whose
+    // worker can never run. Before the guard, `TaskQueue::set_threads` called
+    // the executor for every waiting range and returned `Some(())`.
+    #[test]
+    fn set_threads_does_not_claim_ranges_once_the_session_is_over() {
+        use super::DownloadResult;
+        use crate::session::clock::ProgressClock;
+        use crate::session::control::{SessionControl, SessionState};
+        use crossfire::mpmc;
+        use fast_steal::{ArmedTask, Executor, Handle, TaskQueue};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_util::sync::CancellationToken;
+
+        struct CountingExecutor {
+            spawns: Arc<AtomicUsize>,
+        }
+        struct CountingHandle;
+        impl Handle for CountingHandle {
+            fn abort(&mut self) {}
+        }
+        impl Executor for CountingExecutor {
+            type Handle = CountingHandle;
+            fn execute(
+                &self,
+                task: ArmedTask,
+                _queue: TaskQueue<CountingHandle>,
+            ) -> CountingHandle {
+                self.spawns.fetch_add(1, Ordering::SeqCst);
+                drop(task);
+                CountingHandle
+            }
+        }
+
+        let make = |stall_timeout: Duration| {
+            let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
+            let token = CancellationToken::new();
+            let clock = Arc::new(ProgressClock::new());
+            let control = Arc::new(SessionControl::new(
+                &tx,
+                token.clone(),
+                clock,
+                stall_timeout,
+            ));
+            let spawns = Arc::new(AtomicUsize::new(0));
+            let executor = CountingExecutor {
+                spawns: spawns.clone(),
+            };
+            let queue = TaskQueue::new([0..10u64, 10..20].into_iter());
+            let result = DownloadResult::with_control(
+                rx,
+                Some((executor, queue)),
+                token,
+                None,
+                control.clone(),
+            );
+            (result, spawns, control)
+        };
+
+        let check_noop = |label: &str,
+                          result: &DownloadResult<CountingExecutor, (), std::io::Error>,
+                          spawns: &Arc<AtomicUsize>| {
+            result.set_threads(2);
+            assert_eq!(
+                spawns.load(Ordering::SeqCst),
+                0,
+                "{label} must not claim waiting ranges"
+            );
+        };
+
+        // Sanity check: a live session still grows through the executor.
+        let (live, spawns, _control) = make(Duration::ZERO);
+        live.set_threads(2);
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            2,
+            "a running session must still spawn workers"
+        );
+        drop(live);
+
+        let (aborted, spawns, _control) = make(Duration::ZERO);
+        aborted.abort();
+        check_noop("an aborted session", &aborted, &spawns);
+        drop(aborted);
+
+        let (completed, spawns, control) = make(Duration::ZERO);
+        assert!(control.begin_flush());
+        assert!(control.complete());
+        check_noop("a completed session", &completed, &spawns);
+        drop(completed);
+
+        let (cancelled, spawns, control) = make(Duration::ZERO);
+        control.token().cancel();
+        check_noop("a directly cancelled token", &cancelled, &spawns);
+        drop(cancelled);
+
+        let (flushing, spawns, control) = make(Duration::ZERO);
+        assert!(control.begin_flush());
+        assert_eq!(control.state(), SessionState::FLUSHING);
+        check_noop("a flushing session", &flushing, &spawns);
+        drop(flushing);
+
+        let timeout = Duration::from_millis(20);
+        let (stalled, spawns, control) = make(timeout);
+        assert!(
+            control
+                .on_stall_timeout(std::time::Instant::now() + timeout + Duration::from_millis(1))
+        );
+        assert_eq!(control.state(), SessionState::STALLED);
+        check_noop("a stalled session", &stalled, &spawns);
+        drop(stalled);
     }
 }
