@@ -61,7 +61,6 @@ getifaddrs = ["dep:getifaddrs"]
 fast-puller = ["reqwest", "reqwest/system-proxy"]
 socks = ["fast-puller", "reqwest/socks"]
 http2 = ["fast-puller", "reqwest/http2"]
-reqwest-tls = ["fast-puller", "reqwest/default-tls"]
 cookie-store = ["fast-puller", "reqwest/cookies"]
 
 # Features from fast-pull

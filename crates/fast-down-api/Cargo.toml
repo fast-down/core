@@ -20,7 +20,6 @@ fast-down = { workspace = true, features = [
     "cookie-store",
     "file",
     "http2",
-    "reqwest-tls",
     "serde",
     "socks",
 ] }
