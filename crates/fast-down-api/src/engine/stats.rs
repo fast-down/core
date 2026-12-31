@@ -108,8 +108,14 @@ impl StatsTracker {
                 // late event for a chunk the worker has already moved past (it
                 // re-claims right after queueing). The state is advisory: a
                 // `Pushing` may overwrite a newer `Pulling` until the worker's
-                // next event arrives. See `fast_pull::Event::Pushing`.
-                self.workers.entry(*id).or_default().state = WorkerState::Pushing;
+                // next event arrives. See `fast_pull::Event::Pushing`. It must
+                // not resurrect a worker that has already exited, though: a
+                // late `Pushing` after `Finished` would leave the UI showing a
+                // worker that no longer exists as active.
+                let worker = self.workers.entry(*id).or_default();
+                if worker.state != WorkerState::Finished {
+                    worker.state = WorkerState::Pushing;
+                }
             }
             fast_down::Event::PullTimeout(id) => {
                 self.workers.entry(*id).or_default().state = WorkerState::TimedOut;
@@ -318,6 +324,22 @@ mod tests {
         assert_eq!(
             t.snapshot(now, &[]).workers[&3].state,
             WorkerState::TimedOut
+        );
+    }
+
+    #[test]
+    fn a_late_pushing_does_not_resurrect_a_finished_worker() {
+        let mut t = tracker(1000);
+        t.observe(&TestEvent::Pushing(3, 0..10));
+        t.observe(&TestEvent::Finished(3));
+        // The write driver can report `Pushing` after the worker already exited.
+        t.observe(&TestEvent::Pushing(3, 10..20));
+
+        let s = t.snapshot(Instant::now(), &[]);
+        assert_eq!(
+            s.workers[&3].state,
+            WorkerState::Finished,
+            "a late Pushing must not overwrite the worker's terminal state"
         );
     }
 
