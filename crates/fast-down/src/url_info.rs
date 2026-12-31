@@ -15,7 +15,7 @@ use url::Url;
 /// Includes file size, filename, content type, range support, and file identity
 /// (`ETag` / `Last-Modified`) for incremental downloads.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct UrlInfo {
     /// Total size of the resource in bytes.
     ///
@@ -56,6 +56,24 @@ pub struct UrlInfo {
     pub file_id: FileId,
     /// The `Content-Type` header value, if the server provided one.
     pub content_type: Option<String>,
+}
+
+impl std::fmt::Debug for UrlInfo {
+    /// Redacts `final_url` through `crate::redact::redacted_url`: userinfo and
+    /// fragment are dropped and query values are hidden (a presigned download URL
+    /// carries its signature in the query). The remaining fields are not
+    /// credentials and are printed normally.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UrlInfo")
+            .field("size", &self.size)
+            .field("raw_name", &self.raw_name)
+            .field("range_probe", &self.range_probe)
+            .field("fast_download", &self.fast_download)
+            .field("final_url", &crate::redact::redacted_url(&self.final_url))
+            .field("file_id", &self.file_id)
+            .field("content_type", &self.content_type)
+            .finish()
+    }
 }
 
 /// The outcome of the `bytes=0-0` range probe.
@@ -230,6 +248,39 @@ mod tests {
         assert!(
             !name.contains('\u{fffd}'),
             "replacement char indicates a split code point: {name}"
+        );
+    }
+
+    #[test]
+    fn debug_redacts_final_url_credentials_but_keeps_host_and_path() {
+        let info = UrlInfo {
+            size: 42,
+            raw_name: "file.bin".to_string(),
+            range_probe: RangeProbe::Supported,
+            fast_download: true,
+            final_url: Url::parse(
+                "https://alice:hunter2@example.com:8443/path/file.bin?X-Amz-Signature=secret",
+            )
+            .unwrap(),
+            file_id: FileId::new(Some("etag"), None),
+            content_type: Some("application/octet-stream".to_string()),
+        };
+        let shown = format!("{info:?}");
+        assert!(
+            !shown.contains("?X-Amz-Signature=secret") && !shown.contains("secret"),
+            "Debug leaked the URL query value: {shown}"
+        );
+        assert!(
+            !shown.contains("alice") && !shown.contains("hunter2"),
+            "Debug leaked the URL userinfo: {shown}"
+        );
+        assert!(
+            shown.contains("example.com") && shown.contains("/path/file.bin"),
+            "Debug lost the host or path: {shown}"
+        );
+        assert!(
+            shown.contains("file.bin") && shown.contains("42"),
+            "non-URL fields must still be shown: {shown}"
         );
     }
 

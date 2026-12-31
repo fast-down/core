@@ -25,6 +25,10 @@ pub enum Proxy<T> {
     #[default]
     System,
     /// Use the given custom proxy URL.
+    ///
+    /// The URL may carry `user:password@` credentials, and SOCKS5 proxies
+    /// (`socks5://` / `socks5h://`) are only understood when the crate's `socks`
+    /// feature is enabled; without it client construction rejects them.
     Custom(T),
 }
 
@@ -32,7 +36,12 @@ impl<T> std::fmt::Debug for Proxy<T> {
     /// A custom proxy is a URL, which routinely embeds `user:password@`. The
     /// value is not printed: a caller that derives `Debug` on a struct holding
     /// one (a merged config, a download record) would otherwise put the proxy
-    /// credential into every log line that prints it.
+    /// credential into every log line that prints it. This is stricter than the
+    /// log rendering elsewhere in the crate (`redacted_proxy` / `redacted_url`),
+    /// which keeps scheme, host, port, path and query names but drops userinfo,
+    /// fragment and query values; `Proxy` has no access to the inner value's
+    /// `Display` in general, so it redacts the whole custom value instead of
+    /// risking a leak.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::No => f.write_str("No"),
@@ -130,5 +139,8 @@ mod tests {
             "Debug leaked the proxy credential: {shown}"
         );
         assert_eq!(shown, "Custom(<redacted>)");
+        // The URL's scheme/host are hidden too: `Proxy<T>` cannot assume `T`
+        // implements `Display`, and a raw custom value must never reach logs.
+        assert!(!shown.contains("127.0.0.1") && !shown.contains("http"));
     }
 }

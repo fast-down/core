@@ -5,6 +5,8 @@ pub use fast_pull::*;
 mod proxy;
 pub use proxy::*;
 
+mod redact;
+
 mod url_info;
 pub use url_info::*;
 
