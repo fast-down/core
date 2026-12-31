@@ -134,9 +134,8 @@ impl CookieStore {
 /// enabled); a scheme-less proxy string is treated as `http://` as reqwest
 /// does, and is validated after that prefix is added, so an unsupported proxy
 /// is rejected instead of being silently ignored and connecting directly. It
-/// also fails if `accept_invalid_certs` / `accept_invalid_hostnames` was
-/// requested without the `reqwest-tls` feature, if a singleton header
-/// (`Referer`, `Host`) was supplied more than once, or if a request header the
+/// also fails if a singleton header (`Referer`, `Host`) was supplied more than
+/// once, or if a request header the
 /// download GET cannot carry (`Proxy-Authorization`, `Content-Length`,
 /// `Transfer-Encoding`) was supplied. Proxy credentials must be embedded in
 /// the `Proxy::Custom` URL (for example `http://user:password@host:port`)
@@ -232,12 +231,9 @@ fn build_client_inner(
             client.proxy(proxy)
         }
     };
-    #[cfg(feature = "reqwest-tls")]
-    {
-        client = client
-            .danger_accept_invalid_certs(accept_invalid_certs)
-            .danger_accept_invalid_hostnames(accept_invalid_hostnames);
-    }
+    client = client
+        .danger_accept_invalid_certs(accept_invalid_certs)
+        .danger_accept_invalid_hostnames(accept_invalid_hostnames);
     #[cfg(feature = "cookie-store")]
     if let Some(jar) = &cookie_store.jar {
         // Hand over the puller's jar instead of letting the builder allocate a
@@ -576,16 +572,15 @@ pub struct FastDownPullerOptions<'a> {
     pub headers: Arc<HeaderMap>,
     /// Proxy selection (no / system / custom URL).
     pub proxy: Proxy<&'a str>,
-    /// Accept invalid TLS certificates (requires the `reqwest-tls` feature).
+    /// Accept invalid TLS certificates.
     ///
-    /// Without that feature the client cannot honour the flag:
-    /// [`FastDownPuller::new`] fails with [`BuildClientError`] instead of
-    /// silently validating the certificates anyway.
+    /// The platform `reqwest` dependency always includes a TLS backend in this
+    /// build, so the flag is always honoured.
     pub accept_invalid_certs: bool,
-    /// Accept invalid TLS hostnames (requires the `reqwest-tls` feature).
+    /// Accept invalid TLS hostnames.
     ///
-    /// Like [`accept_invalid_certs`](Self::accept_invalid_certs), a build without
-    /// `reqwest-tls` refuses the option rather than ignoring it.
+    /// Like [`accept_invalid_certs`](Self::accept_invalid_certs), the flag is
+    /// always honoured by the platform TLS backend.
     pub accept_invalid_hostnames: bool,
     /// The cookie store every client this puller builds shares (requires the
     /// `cookie-store` feature).
@@ -639,8 +634,7 @@ impl FastDownPuller {
 
     /// # Errors
     /// Returns [`BuildClientError`] if the underlying HTTP client cannot be
-    /// built (invalid proxy, TLS setup failure, etc.), or if certificate
-    /// validation was disabled while the `reqwest-tls` feature is off.
+    /// built (invalid proxy, TLS setup failure, etc.).
     pub fn new(option: FastDownPullerOptions<'_>) -> Result<Self, BuildClientError> {
         Self::from_options(option, None)
     }
@@ -657,8 +651,7 @@ impl FastDownPuller {
     ///
     /// # Errors
     /// Returns [`BuildClientError`] if the underlying HTTP client cannot be
-    /// built (invalid proxy, TLS setup failure, etc.), or if certificate
-    /// validation was disabled while the `reqwest-tls` feature is off.
+    /// built (invalid proxy, TLS setup failure, etc.).
     pub fn new_with_credential_origin(
         option: FastDownPullerOptions<'_>,
         origin: &Url,
@@ -1600,33 +1593,8 @@ mod tests {
         let _ = client;
     }
 
-    /// Without the TLS backend the builder has no way to disable certificate
-    /// validation at all, so a silent success would validate exactly what the
-    /// caller asked to skip. The refusal must name the missing feature.
-    #[cfg(not(feature = "reqwest-tls"))]
-    #[test]
-    fn build_client_refuses_invalid_cert_settings_without_tls() {
-        let err = build_client(
-            HeaderMap::new(),
-            Proxy::No,
-            true,
-            false,
-            &CookieStore::new(false),
-            None,
-            10,
-            Duration::from_secs(10),
-        )
-        .expect_err("accept_invalid_certs needs the reqwest-tls feature");
-        assert!(matches!(err, BuildClientError::MissingFeature(_)));
-        assert!(
-            err.to_string().contains("reqwest-tls"),
-            "the error must name the feature that is missing, got: {err}"
-        );
-    }
-
-    /// The same flag is part of the build with the TLS backend, so the guard
-    /// above cannot be mistaken for a general refusal.
-    #[cfg(feature = "reqwest-tls")]
+    /// The TLS backend can disable certificate and hostname validation when the
+    /// caller opts in explicitly.
     #[test]
     fn build_client_honours_invalid_cert_settings_with_tls() {
         let client = build_client(
