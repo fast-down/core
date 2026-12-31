@@ -33,7 +33,16 @@ urlencoding = { version = "2.0", optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 getifaddrs = { version = "0.6", optional = true }
-reqwest = { version = "0.13", default-features = false, optional = true }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+reqwest = { version = "0.13", default-features = false, features = [
+    "native-tls",
+], optional = true }
+
+[target.'cfg(not(any(target_family = "wasm", target_os = "windows", target_os = "macos")))'.dependencies]
+reqwest = { version = "0.13", default-features = false, features = [
+    "default-tls",
+], optional = true }
 
 [dev-dependencies]
 mockito = "1.7"
