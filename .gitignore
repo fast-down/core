@@ -2,3 +2,5 @@
 /.idea
 /lcov.info
 /result
+/.openchamber/
+/.playwright-mcp/

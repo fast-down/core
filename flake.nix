@@ -20,6 +20,11 @@
           glibc.dev
           cmake
           pkg-config
+          # Rust is installed and pinned by rustup, not by nixpkgs: the pinned
+          # nixpkgs (flake.lock, 2025-08) predates the workspace MSRV 1.91, so
+          # nixpkgs' rustc would be too old. Inside the shell run
+          # `rustup default 1.91.0` (or use `cargo +1.91.0`).
+          rustup
         ];
       };
     in

@@ -26,6 +26,7 @@ on anything from a higher layer.
 
   ```sh
   rustup target add thumbv7em-none-eabi
+  rustup target add --toolchain 1.91.0 thumbv7em-none-eabi
   ```
 
 - Optional CI tools used locally: `cargo-hack`, `cargo-udeps` (nightly),
@@ -75,18 +76,26 @@ cargo +nightly hack udeps -p fast-steal --feature-powerset \
 cargo +1.91.0 check --workspace --all-features --all-targets --locked
 cargo +1.91.0 test --doc --workspace --all-features --locked
 cargo +1.91.0 check -p fast-steal --no-default-features --features spin --locked
+cargo +1.91.0 check -p fast-steal --no-default-features --features spin \
+  --target thumbv7em-none-eabi --locked
 
 # Public API, checked against the published version.
 cargo semver-checks --all-features
 ```
 
 `fast-steal` additionally builds on a bare-metal target. Verify the `no_std`
-path still compiles when you touch that crate:
+path still compiles when you touch that crate (same command as CI's `bare-metal`
+job, on the default toolchain):
 
 ```sh
 cargo build -p fast-steal --no-default-features --features spin \
   --target thumbv7em-none-eabi --locked
 ```
+
+The MSRV job runs this check on 1.91.0 instead; reproduce it with
+`cargo +1.91.0 check ... --target thumbv7em-none-eabi` as in the MSRV block
+above (CI's MSRV job uses `cargo check`, while the separate `bare-metal` job
+uses `cargo build`).
 
 The workspace denies warnings: CI sets `RUSTFLAGS="-D warnings"` for clippy and
 `RUSTDOCFLAGS="-D warnings"` for the doc checks, as in the commands above.

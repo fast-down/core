@@ -7,6 +7,10 @@ pkgs.mkShell {
   nativeBuildInputs = with pkgs; [
     cmake
     pkg-config
+    # Rust is installed and pinned by rustup, not by nixpkgs: the pinned
+    # nixpkgs (2025-08, older than the workspace MSRV 1.91) ships an older
+    # rustc. Inside the shell run `rustup default 1.91.0` (or `cargo +1.91.0`).
+    rustup
   ];
   buildInputs = with pkgs; [
     gcc
