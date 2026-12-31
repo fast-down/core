@@ -1,10 +1,20 @@
 use crate::{PartialConfig, StateError};
 use fast_down::{FileId, ProgressEntry, Total, UrlInfo};
 use inherit_config::ConfigLayer;
-use path_helper::tokio::safe_replace;
 use serde::{Deserialize, Serialize};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use url::Url;
+
+/// Counter making temporary `.fd` names unique within this process.
+static TEMP_FD_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// The on-disk `.fd` state of one download: the remote identity it was written
 /// for, the byte ranges already fetched, and the accumulated active time.
@@ -21,7 +31,7 @@ use url::Url;
 /// not guaranteed: an older version ignores fields it does not know (for
 /// example `max_unproductive_pushes`) and runs with its own behaviour. There is
 /// no schema-version field.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Record {
     /// The durable initial URL (never a transient redirect target).
     pub url: Url,
@@ -38,6 +48,22 @@ pub struct Record {
     /// Active download time accumulated across runs.
     #[serde(default, with = "humantime_serde")]
     pub elapsed: Duration,
+}
+
+impl fmt::Debug for Record {
+    /// Redacts the URL (no userinfo or query) while printing the remaining
+    /// fields normally. The configuration's `Debug` already redacts headers and
+    /// proxies.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Record")
+            .field("url", &super::error::redacted_url(&self.url))
+            .field("config", &self.config)
+            .field("size", &self.size)
+            .field("etag", &self.etag)
+            .field("last_modified", &self.last_modified)
+            .field("elapsed", &self.elapsed)
+            .finish()
+    }
 }
 
 impl Record {
@@ -64,6 +90,7 @@ impl Record {
     /// Returns [`StateError::NotFound`] when there is no `.fd` at `fd_path`,
     /// [`StateError::Open`] for any other read failure, or
     /// [`StateError::Decode`] when the contents are not valid TOML.
+    #[allow(clippy::result_large_err)]
     pub async fn load(fd_path: impl AsRef<Path>) -> Result<Self, StateError> {
         let fd_path = fd_path.as_ref();
         let bytes = tokio::fs::read(fd_path).await.map_err(|e| {
@@ -77,7 +104,11 @@ impl Record {
         // A `.fd` written by this crate is already canonical; a hand-edited or
         // older one may hold touching or unsorted ranges. Every in-memory
         // `merge_progress` afterwards assumes the canonical shape, so normalize
-        // once at the boundary instead of repairing it on every merge.
+        // once at the boundary instead of repairing it on every merge. Out-of-range
+        // progress is deliberately kept here: clipping it would hide a damaged or
+        // hand-edited `.fd`, while `validate` rejects it as `FileChanged` (not
+        // force-safe) so the run falls back to a fresh download instead of
+        // publishing a mismatched `.part`.
         record.canonicalize_progress();
         Ok(record)
     }
@@ -104,17 +135,44 @@ impl Record {
     /// cannot be checked at all, and a matching size is treated as unchanged.
     ///
     /// # Errors
-    /// Returns [`StateError::FileChanged`] when the size or identity differs.
+    /// Returns [`StateError::FileChanged`] when the size or identity differs,
+    /// or when the recorded progress reaches past the remote size (a damaged
+    /// `.fd` cannot be resumed; `force_safe` is false for such a mismatch).
+    #[allow(clippy::result_large_err)]
     pub fn validate(&self, info: &UrlInfo) -> Result<(), StateError> {
         let local_file_id = self.file_id();
-        if self.size == info.size && local_file_id.matches(&info.file_id) {
+        let recorded_end = self.recorded_end();
+        let progress_fits = recorded_end <= info.size;
+        if self.size == info.size && local_file_id.matches(&info.file_id) && progress_fits {
             Ok(())
         } else {
+            let local_file_size = self.size.max(recorded_end);
             Err(StateError::FileChanged {
                 local_file_id,
-                local_file_size: self.size,
+                local_file_size,
                 remote_file_id: info.file_id.clone(),
                 remote_file_size: info.size,
+            })
+        }
+    }
+
+    /// Check that the recorded URL identifies the same resource as `requested`.
+    ///
+    /// Scheme, host, port and path must match; the fragment is ignored, and the
+    /// query is ignored too so a refreshed presigned URL can still resume. A
+    /// different path, host, port or scheme is reported as
+    /// [`StateError::UrlChanged`], even when size and identity headers match.
+    ///
+    /// # Errors
+    /// Returns [`StateError::UrlChanged`] when the resource identity differs.
+    #[allow(clippy::result_large_err)]
+    pub fn validate_url(&self, requested: &Url) -> Result<(), StateError> {
+        if same_resource(&self.url, requested) {
+            Ok(())
+        } else {
+            Err(StateError::UrlChanged {
+                recorded: self.url.clone(),
+                requested: requested.clone(),
             })
         }
     }
@@ -182,11 +240,11 @@ impl Record {
     /// # Errors
     /// Returns [`StateError::Encode`] when the record cannot be serialized, or
     /// [`StateError::Save`] when the file cannot be written.
+    #[allow(clippy::result_large_err)]
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn store(&self, fd_path: &Path) -> Result<(), StateError> {
         let text = toml::to_string_pretty(self)?;
-        safe_replace(fd_path, text.as_bytes())
-            .await
-            .map_err(StateError::Save)?;
+        atomic_replace(fd_path, text.as_bytes()).map_err(StateError::Save)?;
         Ok(())
     }
 
@@ -196,9 +254,15 @@ impl Record {
     }
 
     /// Replace the recorded progress with `progress`.
+    ///
+    /// The ranges are canonicalized (sorted, coalesced) and clipped to the
+    /// record's known `size` when one is recorded.
     pub fn set_progress(&mut self, progress: Vec<ProgressEntry>) {
         self.config.downloaded_chunk = Some(progress);
         self.canonicalize_progress();
+        if self.size > 0 {
+            self.clamp_progress_to(self.size);
+        }
     }
 
     /// Coalesce the recorded ranges into the canonical shape
@@ -226,6 +290,29 @@ impl Record {
         self.config.downloaded_chunk = (!merged.is_empty()).then_some(merged);
     }
 
+    /// Clip recorded ranges to `total` bytes and re-canonicalize.
+    ///
+    /// Used by `set_progress` and after a successful validation so a
+    /// hand-edited record claiming bytes past the remote size cannot leave the
+    /// run permanently incomplete. `total == 0` means unknown and leaves the
+    /// ranges untouched.
+    pub(crate) fn clamp_progress_to(&mut self, total: u64) {
+        if total == 0 {
+            return;
+        }
+        let Some(ranges) = self.config.downloaded_chunk.as_mut() else {
+            return;
+        };
+        for range in ranges.iter_mut() {
+            if range.start >= total {
+                range.end = range.start;
+            } else if range.end > total {
+                range.end = total;
+            }
+        }
+        self.canonicalize_progress();
+    }
+
     /// Drop any recorded progress: the download will start from byte zero.
     pub fn clear_progress(&mut self) {
         if let Some(config) = self.config.downloaded_chunk.as_mut() {
@@ -250,13 +337,33 @@ impl Record {
 
     /// Whether every byte of a `total`-byte file has been recorded. A zero-size
     /// file counts as complete.
+    ///
+    /// The check is coverage-based rather than looking for a single `0..total`
+    /// entry, so an equivalent split or unsorted list still counts and a
+    /// malformed list can never be mistaken for complete.
     #[must_use]
     pub fn is_complete(&self, total: u64) -> bool {
-        total == 0
-            || matches!(
-                self.config.downloaded_chunk.as_deref(),
-                Some([entry]) if entry == &(0..total)
-            )
+        if total == 0 {
+            return true;
+        }
+        let mut ranges: Vec<ProgressEntry> = self.progress().to_vec();
+        if ranges.is_empty() {
+            return false;
+        }
+        ranges.sort_unstable_by_key(|range| (range.start, range.end));
+        let mut covered = 0u64;
+        for range in ranges {
+            if range.start > covered {
+                return false;
+            }
+            if range.end > covered {
+                covered = range.end;
+            }
+            if covered >= total {
+                return true;
+            }
+        }
+        covered >= total
     }
 
     /// Point the record at the URL this run resolved, keeping the initial URL
@@ -291,11 +398,29 @@ impl Record {
     /// caller's layer before `inherit_from` (which only fills *empty* fields)
     /// so the persisted progress survives instead of being shadowed by the
     /// caller's (usually empty) copy.
+    ///
+    /// An empty `headers` map on the caller's side is treated as "not
+    /// provided", so it inherits the recorded headers rather than clearing
+    /// them.
     pub fn merge_config(&mut self, caller: &PartialConfig) {
+        self.config = self.merged_config(caller);
+    }
+
+    /// The merged configuration `merge_config` installs: caller overrides win
+    /// over recorded values, except that progress always comes from this record
+    /// and an empty caller `headers` map counts as unset.
+    pub(crate) fn merged_config(&self, caller: &PartialConfig) -> PartialConfig {
         let mut merged = caller.clone();
         merged.downloaded_chunk = None;
+        if merged
+            .headers
+            .as_ref()
+            .is_some_and(|headers| headers.is_empty())
+        {
+            merged.headers = None;
+        }
         merged.inherit_from(&self.config);
-        self.config = merged;
+        merged
     }
 
     /// Fold this record's configuration into a difference against `parent`,
@@ -312,6 +437,78 @@ impl Record {
     pub fn simplify_from(&mut self, parent: &PartialConfig) {
         self.config.simplify_from(parent);
     }
+}
+
+/// Whether two URLs name the same downloadable resource.
+///
+/// Compares scheme, host, effective port and path. The fragment is ignored,
+/// and the query is ignored deliberately: presigned URLs refresh their query
+/// between runs while still naming the same resource. Userinfo is not part of
+/// the resource identity either.
+pub(super) fn same_resource(a: &Url, b: &Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str()
+            .zip(b.host_str())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        && a.port_or_known_default() == b.port_or_known_default()
+        && a.path() == b.path()
+}
+
+/// Atomically replace `path` with `bytes` via a temporary file in the same
+/// directory.
+///
+/// On Unix the temporary file is created with mode `0o600` so the `.fd` (which
+/// can carry credential headers, a presigned URL query and proxy credentials) is
+/// readable only by its owner from the moment it exists. A failure at any step
+/// removes the temporary file, leaving the previous state file untouched.
+fn atomic_replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().map_or_else(
+        || "fd".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let mut last_collision = None;
+    for _ in 0..16 {
+        let unique = TEMP_FD_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{name}.{}.{unique}.tmp", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&tmp) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_collision = Some(error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let written = (|| -> std::io::Result<()> {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        let result = written.and_then(|()| std::fs::rename(&tmp, path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        return result;
+    }
+    Err(last_collision.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate a unique temporary .fd path",
+        )
+    }))
 }
 
 /// What the `.part` paired with a [`Record`] looks like on disk.
@@ -673,5 +870,230 @@ mod tests {
             vec![0..30],
             "touching and empty ranges must collapse on the way in"
         );
+    }
+
+    #[test]
+    fn validate_url_ignores_query_and_fragment_but_not_the_resource() {
+        let record = record_with(100, "e");
+        let recorded = Url::parse("https://example.com/a/video.mp4?sig=old#frag").unwrap();
+        let record = Record {
+            url: recorded,
+            ..record
+        };
+        assert!(
+            record
+                .validate_url(&Url::parse("https://example.com/a/video.mp4?sig=new").unwrap())
+                .is_ok(),
+            "a refreshed presigned query still names the same resource"
+        );
+        assert!(
+            record
+                .validate_url(&Url::parse("https://example.com/a/video.mp4").unwrap())
+                .is_ok(),
+            "fragment is ignored"
+        );
+        for changed in [
+            "https://example.com/b/video.mp4",
+            "https://cdn.example.com/a/video.mp4",
+            "https://example.com:8443/a/video.mp4",
+            "http://example.com/a/video.mp4",
+        ] {
+            let err = record
+                .validate_url(&Url::parse(changed).unwrap())
+                .expect_err("a different resource must be refused");
+            assert!(
+                matches!(err, StateError::UrlChanged { .. }),
+                "got {err:?} for {changed}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_progress_past_the_remote_size() {
+        let mut record = record_with(100, "e");
+        record.config.downloaded_chunk = Some(vec![0..150]);
+        let err = record
+            .validate(&info(100, "e"))
+            .expect_err("progress past the remote size must not validate");
+        assert!(
+            !err.force_safe(),
+            "a corrupt record is not force-safe: {err:?}"
+        );
+        assert!(
+            matches!(
+                err,
+                StateError::FileChanged {
+                    local_file_size: 150,
+                    remote_file_size: 100,
+                    ..
+                }
+            ),
+            "the recorded end is reported as the local size"
+        );
+    }
+
+    #[test]
+    fn set_progress_clips_to_the_recorded_size() {
+        let mut record = record_with(100, "e");
+        record.set_progress(vec![0..150, 90..120]);
+        assert_eq!(
+            record.progress().to_vec(),
+            vec![0..100],
+            "out-of-range bytes must be clipped to the recorded size"
+        );
+    }
+
+    #[tokio::test]
+    async fn load_keeps_out_of_range_progress_for_validation_to_reject() {
+        let dir = std::env::temp_dir().join(format!("fd_record_clip_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fd = dir.join("x.fd");
+
+        let mut record = Record::new(url(), PartialConfig::default());
+        record.size = 100;
+        record.etag = Some("e".into());
+        record.config.downloaded_chunk = Some(vec![0..150]);
+        // Write the raw (unclipped) representation directly.
+        std::fs::write(&fd, toml::to_string(&record).unwrap()).unwrap();
+
+        let loaded = Record::load(&fd).await.unwrap();
+        assert_eq!(
+            loaded.progress().to_vec(),
+            vec![0..150],
+            "load must not silently clip a hand-edited out-of-range range"
+        );
+        let err = loaded
+            .validate(&info(100, "e"))
+            .expect_err("progress past the remote size must fail validation");
+        assert!(
+            matches!(
+                err,
+                StateError::FileChanged {
+                    local_file_size: 150,
+                    remote_file_size: 100,
+                    ..
+                }
+            ),
+            "the out-of-range progress must surface as FileChanged: {err:?}"
+        );
+        assert!(
+            !err.force_safe(),
+            "projecting past the remote size is not force-safe"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_complete_checks_coverage_of_zero_to_total() {
+        let mut record = Record::new(url(), PartialConfig::default());
+        record.config.downloaded_chunk = Some(vec![0..50, 50..100]);
+        assert!(
+            record.is_complete(100),
+            "split touching ranges cover the whole file"
+        );
+        record.config.downloaded_chunk = Some(vec![50..100, 0..50]);
+        assert!(record.is_complete(100), "order does not matter");
+        record.config.downloaded_chunk = Some(vec![0..40, 50..100]);
+        assert!(!record.is_complete(100), "a gap means incomplete");
+        record.config.downloaded_chunk = Some(vec![0..100]);
+        assert!(record.is_complete(100));
+        assert!(record.is_complete(0), "zero-byte file is complete");
+    }
+
+    #[test]
+    fn merge_config_treats_empty_caller_headers_as_unset() {
+        let mut record = record_with(100, "e");
+        record.config.headers = Some(crate::Headers::from(std::collections::HashMap::from([(
+            "Authorization".to_string(),
+            "Bearer recorded".to_string(),
+        )])));
+        let caller = PartialConfig {
+            headers: Some(crate::Headers::default()),
+            ..Default::default()
+        };
+        record.merge_config(&caller);
+        assert_eq!(
+            record
+                .config
+                .headers
+                .as_ref()
+                .and_then(|headers| headers.get("Authorization"))
+                .map(String::as_str),
+            Some("Bearer recorded"),
+            "an empty caller header map inherits the recorded headers"
+        );
+
+        let caller = PartialConfig {
+            headers: Some(crate::Headers::from(std::collections::HashMap::from([(
+                "X-New".to_string(),
+                "caller".to_string(),
+            )]))),
+            ..Default::default()
+        };
+        record.merge_config(&caller);
+        let headers = record.config.headers.as_ref().unwrap();
+        assert_eq!(headers.get("X-New").map(String::as_str), Some("caller"));
+        assert!(
+            !headers.contains_key("Authorization"),
+            "a non-empty caller header map replaces the recorded one"
+        );
+    }
+
+    #[test]
+    fn debug_redacts_url_and_header_credentials() {
+        let mut record = record_with(100, "e");
+        record.url =
+            Url::parse("https://user:pass@example.com/video.mp4?token=query-secret").unwrap();
+        record.config.headers = Some(crate::Headers::from(std::collections::HashMap::from([(
+            "Authorization".to_string(),
+            "Bearer header-secret".to_string(),
+        )])));
+        let debug = format!("{record:?}");
+        for secret in ["user", "pass", "query-secret", "header-secret"] {
+            assert!(!debug.contains(secret), "Debug leaked {secret}: {debug}");
+        }
+        assert!(debug.contains("example.com/video.mp4"), "{debug}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn store_creates_fd_with_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("fd_record_perm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fd = dir.join("x.fd");
+        let record = record_with(100, "e");
+        record.store(&fd).await.unwrap();
+        let mode = std::fs::metadata(&fd).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, ".fd must be readable only by its owner");
+        let _ = std::fs::remove_dir_all(&dir).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn store_cleans_up_the_temp_file_when_replacing_fails() {
+        let dir = std::env::temp_dir().join(format!("fd_record_cleanup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A non-empty directory at the target path makes rename fail after the
+        // temporary file has been written.
+        let fd = dir.join("x.fd");
+        std::fs::create_dir_all(fd.join("keep")).unwrap();
+        let record = record_with(100, "e");
+        let err = record
+            .store(&fd)
+            .await
+            .expect_err("rename onto a directory fails");
+        assert!(matches!(err, StateError::Save(_)), "got {err:?}");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp file left behind: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -76,6 +76,14 @@ impl State {
     /// against the remote. Use this when the caller already knows the URL and
     /// wants to resume from a specific state file it located itself.
     ///
+    /// When the pinned `.fd` exists and records the same resource URL, its
+    /// configuration (headers, proxy, TLS acceptance, cookie store, timeouts,
+    /// ...) is merged into the prefetch configuration too, with caller
+    /// overrides winning and an empty caller `headers` map treated as unset.
+    /// This lets a pinned resume send the credentials the recorded run used
+    /// before the probe. An empty path or a path without a file name is refused
+    /// by [`build`] as [`PlanError::BadStatePath`].
+    ///
     /// The pinned path also decides where the finished file lands: the `.part`
     /// lives next to the `.fd` and is renamed from there, so [`build`] resolves
     /// the destination under the `.fd`'s own directory and ignores `save_dir`.
@@ -115,7 +123,9 @@ impl State {
     /// A pinned `fd_path` is probed exactly; otherwise the stems
     /// `claim_pair` would walk are tried (`<final>.fd`,
     /// `name (1).fd`, …), so a pair an interrupted run claimed on a later stem is
-    /// found again instead of being left behind. The walk stops after a few empty
+    /// found again instead of being left behind. Only regular files count as an
+    /// existing `.fd` or `.part`; a directory or special file is skipped. The
+    /// walk stops after a few empty
     /// stems past the last hit (`PROBE_GAP_STEMS`), so it is a prefix search, not
     /// an exhaustive one: a `.fd` further out than that gap is not found, and
     /// [`ResumeOutcome::Fresh`] only says nothing was found, not that the
@@ -125,6 +135,23 @@ impl State {
     /// always comes from the `.fd`'s own location, so the pair can never be
     /// split. Resume is skipped entirely when the server does not support ranged
     /// requests or the caller disabled it.
+    ///
+    /// A pinned `.fd` is read before the prefetch so its recorded configuration
+    /// (headers, proxy, TLS acceptance, cookie store, timeouts, ...) can drive
+    /// the probe too, with caller overrides winning and progress excluded.
+    /// Recorded credentials are only adopted when the recorded URL identifies
+    /// the same resource. Without a pin the `.fd` location may depend on the
+    /// response-derived output name, so the probe uses only the caller's
+    /// configuration; the recorded configuration is merged once the `.fd` is
+    /// read for the download. See the README for this limitation.
+    ///
+    /// A read record is also checked against the requested URL: scheme, host,
+    /// effective port and path must match, while fragment and query are ignored
+    /// (so a refreshed presigned URL can resume). A mismatch is reported as
+    /// [`StateError::UrlChanged`], never silently overwrites the recorded URL,
+    /// and is not force-resumable. Recorded progress that reaches past the
+    /// remote size is rejected by validation (a damaged `.fd` is never resumed),
+    /// while [`Record::set_progress`] clips new ranges to the recorded size.
     ///
     /// # Errors
     /// Returns [`PlanError`] when the HTTP client cannot be built, the prefetch
@@ -151,7 +178,7 @@ impl State {
     /// that wants to observe the retries should drain `tx` concurrently; a caller
     /// that only inspects the returned [`PlanError`] sees just the final failure.
     /// Nothing else is published until `start`.
-    #[allow(clippy::result_large_err)]
+    #[allow(clippy::result_large_err, clippy::too_many_lines)]
     pub async fn build(self, tx: &Tx) -> Result<Ready, PlanError> {
         let Self { record, fd_path } = self;
         let url = &record.url;
@@ -164,6 +191,15 @@ impl State {
         let mut partial = record.config.clone();
         partial.downloaded_chunk = None;
         let mut config = partial.clone().build();
+
+        // An empty path or a path without a file name is not a usable `.fd`,
+        // even when there is no `save_dir` either: reject it before anything
+        // else.
+        if let Some(fd) = fd_path.as_deref()
+            && (fd.as_os_str().is_empty() || fd.file_name().is_none())
+        {
+            return Err(PlanError::BadStatePath(fd.to_path_buf()));
+        }
 
         // The output has to be reachable from the pair: the `.part` sits next to
         // the `.fd` and `finalize` renames it there, so a destination elsewhere
@@ -181,12 +217,12 @@ impl State {
         // `.part` names its own partial file (the sink would overwrite the
         // state). That is visible without the remote, so it is refused here; the
         // output collision needs the resolved name and is checked below.
-        if let Some(fd) = fd_path.as_ref() {
+        if let Some(fd) = fd_path.as_deref() {
             let tmp = crate::utils::part_path(fd);
             // The pair is fixed here, so the easy half of the collision check — a
             // state file naming its own partial file — needs no response.
             if path_key(fd) == path_key(&tmp) {
-                return Err(PlanError::BadStatePath(fd.clone()));
+                return Err(PlanError::BadStatePath(fd.to_path_buf()));
             }
             // An explicit, non-template `filename` fixes the output as well, but
             // only while no `.fd` can override it: a record's name wins over the
@@ -199,12 +235,38 @@ impl State {
                 && let Some(Ok(resolved)) = crate::utils::gen_path_from_name(url, &config)
                 && !crate::utils::paths_are_distinct(fd, &tmp, &resolved)
             {
-                return Err(PlanError::BadStatePath(fd.clone()));
+                return Err(PlanError::BadStatePath(fd.to_path_buf()));
             }
         }
 
-        let cookie_store = CookieStore::new(config.cookie_store);
-        let (info, resp) = prefetch(url, &config, &cookie_store, tx).await?;
+        // A pinned `.fd` is known before the probe, so read its recorded
+        // configuration and use it for the prefetch too (caller overrides win,
+        // progress excluded, and recorded credentials are only adopted when the
+        // recorded URL still identifies this same resource). Without a pin the
+        // `.fd` location depends on the response-derived output name, so the
+        // probe uses the caller's configuration; see the README for this
+        // limitation.
+        let prefetch_config = if config.resume {
+            match fd_path.as_deref() {
+                Some(fd) => match Record::load(fd).await {
+                    Ok(recorded) if recorded.validate_url(url).is_ok() => {
+                        let mut merged = recorded.merged_config(&partial);
+                        merged.downloaded_chunk = None;
+                        merged.build()
+                    }
+                    _ => config.clone(),
+                },
+                None => config.clone(),
+            }
+        } else {
+            config.clone()
+        };
+        // The prefetch reports these names as `InvalidHeader` before its first
+        // attempt; carry the exact list so the pipeline can skip them without
+        // hiding a recorded header the unprefetched layer only adds later.
+        let prefetch_invalid = crate::utils::build_header(&prefetch_config.headers).1;
+        let cookie_store = CookieStore::new(prefetch_config.cookie_store);
+        let (info, resp) = prefetch(url, &prefetch_config, &cookie_store, tx).await?;
 
         // Whether the caller pinned a specific `.fd` (via [`State::at_path`]). A
         // `Fresh` outcome keeps that pin, and a `.fd` whose `.part` is missing
@@ -308,6 +370,7 @@ impl State {
             name,
             recorded_progress,
             cookie_store,
+            prefetch_invalid,
         })
     }
 }
@@ -377,8 +440,8 @@ async fn probe_pair_fd(base: &Path) -> Option<PathBuf> {
     for stem in base.iter_stem() {
         let fd = stem.with_added_extension("fd");
         let part = crate::utils::part_path(&fd);
-        let has_state = tokio::fs::metadata(&fd).await.is_ok();
-        if has_state || tokio::fs::metadata(&part).await.is_ok() {
+        let has_state = is_regular_file(&fd).await;
+        if has_state || is_regular_file(&part).await {
             if has_state {
                 with_state = Some(fd);
             } else {
@@ -393,6 +456,17 @@ async fn probe_pair_fd(base: &Path) -> Option<PathBuf> {
         }
     }
     with_state.or(with_part)
+}
+
+/// Whether `path` is an existing regular file (following symlinks to one).
+///
+/// A directory or special file named like a `.fd`/`.part` is not a pair this
+/// probe can reuse; treating it as one would pin the run to an unusable path
+/// instead of letting a fresh start continue searching or claim a stem.
+async fn is_regular_file(path: &Path) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .is_ok_and(|meta| meta.is_file())
 }
 
 /// What the probed `.fd` means for this run.
@@ -507,21 +581,26 @@ async fn classify(
 ) -> (Record, ResumeOutcome) {
     let tmp = crate::utils::part_path(probe_fd_path);
     let validation = old.validate(info);
+    let url_validation = old.validate_url(url);
     let part = old.part_state(&tmp).await;
 
     // Every judgement above reads the old record; only after it is collected is
     // the record updated. The update must run before *any* return that hands
-    // `old` back: `Ready.record` promises the caller's URL, the refreshed
-    // identity, the merged configuration, and the name layer that resolved the
-    // output, and a `Short` record is still handed back to be inspected (or
-    // replaced by the policy). The `Fresh` returns below hand back a new record
-    // instead, so the update is wasted there but harmless.
+    // `old` back: `Ready.record` promises the refreshed identity, the merged
+    // configuration, and the name layer that resolved the output, and a `Short`
+    // record is still handed back to be inspected (or replaced by the policy).
+    // The `Fresh` returns below hand back a new record instead, so the update is
+    // wasted there but harmless.
     //
-    // The caller's URL always wins; the identity is only refreshed when the
-    // state still describes this file, so a `Mismatch` keeps its self-consistent
-    // old identity.
-    old.set_url(url);
-    if validation.is_ok() {
+    // The caller's URL replaces the recorded one only when it identifies the
+    // same resource. On a URL change the recorded URL is kept so the mismatch
+    // remains visible in `Ready.record`; identity is refreshed only when both
+    // the URL and the file identity still match.
+    if url_validation.is_ok() {
+        old.set_url(url);
+    }
+    let identity_matches = validation.is_ok() && url_validation.is_ok();
+    if identity_matches {
         old.refresh_identity(info);
     }
     old.merge_config(partial);
@@ -530,6 +609,11 @@ async fn classify(
     // read a different name and land on a different file.
     if let Some(name) = name {
         name.apply(&mut old.config);
+    }
+    // Keep the recorded progress bounded by the remote size on a validated
+    // resume; a hand-edited record cannot leave the run permanently incomplete.
+    if identity_matches && info.size > 0 {
+        old.clamp_progress_to(info.size);
     }
 
     match part {
@@ -593,10 +677,12 @@ async fn classify(
         );
     }
 
-    match validation {
-        Err(e) => (old, ResumeOutcome::Mismatch(e)),
+    match (url_validation, validation) {
+        // A URL change is a different resource even if size and identity
+        // headers happen to match; report it before the file-identity verdict.
+        (Err(e), _) | (Ok(()), Err(e)) => (old, ResumeOutcome::Mismatch(e)),
         // The `.part` is ready and the identity still matches: continue from it.
-        Ok(()) => (old, ResumeOutcome::Resumable),
+        (Ok(()), Ok(())) => (old, ResumeOutcome::Resumable),
     }
 }
 
@@ -606,7 +692,25 @@ mod tests {
     #![allow(clippy::single_range_in_vec_init)]
 
     use super::*;
+    use bytes::Bytes;
     use fast_down::{FileId, RangeProbe, UrlInfo};
+    use http_body_util::Full;
+    use hyper::{
+        Request, Response, StatusCode,
+        body::Incoming,
+        header::{
+            ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, RANGE,
+            SET_COOKIE,
+        },
+        server::conn::http1,
+        service::service_fn,
+    };
+    use hyper_util::rt::TokioIo;
+    use std::{
+        collections::HashMap,
+        convert::Infallible,
+        sync::{Arc, Mutex},
+    };
 
     fn url() -> Url {
         Url::parse("https://example.com/video.mp4").unwrap()
@@ -1120,5 +1224,368 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn probing_ignores_directories_and_special_files() {
+        let dir = temp_dir("probe_non_files");
+        let base = dir.join("out.bin");
+        std::fs::create_dir_all(dir.join("out.bin.fd")).unwrap();
+        assert_eq!(
+            probe_pair_fd(&base).await,
+            None,
+            "a directory named like a .fd is not a state file"
+        );
+        std::fs::create_dir_all(dir.join("out (1).bin.part")).unwrap();
+        assert_eq!(
+            probe_pair_fd(&base).await,
+            None,
+            "a directory named like a .part is not a partial file"
+        );
+        std::fs::write(dir.join("out (2).bin.part"), []).unwrap();
+        assert_eq!(
+            probe_pair_fd(&base).await,
+            Some(dir.join("out (2).bin.fd")),
+            "a real regular file on a later stem is still found"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn classify_reports_url_changed_even_when_size_and_identity_match() {
+        let dir = temp_dir("classify_url_changed");
+        let fd = dir.join("video.mp4.fd");
+        std::fs::write(crate::utils::part_path(&fd), vec![0u8; 64]).unwrap();
+        let recorded_url = Url::parse("https://example.com/old.mp4").unwrap();
+        let requested_url = Url::parse("https://example.com/new.mp4").unwrap();
+        let mut record = Record::new(recorded_url.clone(), PartialConfig::default());
+        record.size = 100;
+        record.etag = Some("e".into());
+        record.set_progress(vec![0..64]);
+
+        let (record, outcome) = classify(
+            record,
+            &requested_url,
+            &info(100),
+            &PartialConfig::default(),
+            None,
+            &fd,
+            fresh_record,
+        )
+        .await;
+        match outcome {
+            ResumeOutcome::Mismatch(StateError::UrlChanged {
+                recorded,
+                requested,
+            }) => {
+                assert_eq!(recorded, recorded_url);
+                assert_eq!(requested, requested_url);
+            }
+            other => {
+                panic!("same size/identity with another URL must be UrlChanged, got {other:?}")
+            }
+        }
+        assert_eq!(
+            record.url, recorded_url,
+            "a URL mismatch must not be silently overwritten with the requested URL"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn classify_resumes_when_only_the_presigned_query_changed() {
+        let dir = temp_dir("classify_query_refresh");
+        let fd = dir.join("video.mp4.fd");
+        std::fs::write(crate::utils::part_path(&fd), vec![0u8; 64]).unwrap();
+        let recorded_url = Url::parse("https://example.com/video.mp4?signature=old").unwrap();
+        let requested_url = Url::parse("https://example.com/video.mp4?signature=new").unwrap();
+        let mut record = Record::new(recorded_url, PartialConfig::default());
+        record.size = 100;
+        record.etag = Some("e".into());
+        record.set_progress(vec![0..64]);
+
+        let (record, outcome) = classify(
+            record,
+            &requested_url,
+            &info(100),
+            &PartialConfig::default(),
+            None,
+            &fd,
+            fresh_record,
+        )
+        .await;
+        assert!(
+            matches!(outcome, ResumeOutcome::Resumable),
+            "a refreshed query still names the same resource, got {outcome:?}"
+        );
+        assert_eq!(
+            record.url, requested_url,
+            "a matching requested URL replaces the recorded one"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn at_path_refuses_an_empty_or_nameless_fd_before_prefetch() {
+        let (tx, _rx) = crate::create_channel();
+        let url = Url::parse("http://127.0.0.1:1/never").unwrap();
+        for bad in [
+            PathBuf::new(),
+            PathBuf::from("."),
+            PathBuf::from(".."),
+            PathBuf::from("/"),
+        ] {
+            let err = State::at_path(url.clone(), bad.clone(), PartialConfig::default())
+                .build(&tx)
+                .await
+                .expect_err("an unusable pinned .fd path must be refused");
+            assert!(
+                matches!(&err, PlanError::BadStatePath(path) if path == &bad),
+                "got {err:?} for {bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn build_records_the_headers_prefetch_reported_as_invalid() {
+        let dir = temp_dir("prefetch_invalid_recorded");
+        let (addr, _hits) = capture_server().await;
+        let url = Url::parse(&format!("http://{addr}/file.bin")).unwrap();
+        let caller = PartialConfig {
+            save_dir: Some(dir.clone()),
+            proxy: Some(fast_down::Proxy::No),
+            headers: Some(crate::Headers::from(HashMap::from([(
+                "Invalid Name".to_string(),
+                "x".to_string(),
+            )]))),
+            ..PartialConfig::default()
+        };
+        let (tx, _rx) = crate::create_channel();
+        let ready = State::new(url, caller).build(&tx).await.unwrap();
+        assert_eq!(
+            ready.prefetch_invalid,
+            vec!["Invalid Name".to_string()],
+            "the pipeline gets the exact list the prefetch reported"
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[derive(Debug, Clone)]
+    struct CapturedRequest {
+        headers: Vec<(String, String)>,
+    }
+
+    fn captured_header<'a>(request: &'a CapturedRequest, name: &str) -> Option<&'a str> {
+        request
+            .headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    async fn capture_server() -> (std::net::SocketAddr, Arc<Mutex<Vec<CapturedRequest>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+        let served = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let hits = served.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |req: Request<Incoming>| {
+                        let hits = hits.clone();
+                        async move {
+                            let headers = req
+                                .headers()
+                                .iter()
+                                .map(|(name, value)| {
+                                    (
+                                        name.as_str().to_string(),
+                                        value.to_str().unwrap_or("").to_string(),
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            hits.lock().unwrap().push(CapturedRequest { headers });
+                            let is_range = req.headers().contains_key(RANGE);
+                            let mut builder = Response::builder()
+                                .status(if is_range {
+                                    StatusCode::PARTIAL_CONTENT
+                                } else {
+                                    StatusCode::OK
+                                })
+                                .header(CONTENT_LENGTH, if is_range { "1" } else { "1024" })
+                                .header(ACCEPT_RANGES, "bytes")
+                                .header(ETAG, "etag-test")
+                                .header(CONTENT_TYPE, "application/octet-stream");
+                            if is_range {
+                                builder = builder.header(CONTENT_RANGE, "bytes 0-0/1024");
+                            } else {
+                                builder = builder.header(SET_COOKIE, "sid=recorded; Path=/");
+                            }
+                            let body_bytes: Bytes = if is_range {
+                                Bytes::from_static(&[0])
+                            } else {
+                                Bytes::from(vec![0u8; 1024])
+                            };
+                            Ok::<_, Infallible>(builder.body(Full::new(body_bytes)).unwrap())
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        (addr, hits)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::significant_drop_tightening)]
+    async fn pinned_resume_prefetch_restores_recorded_config() {
+        let dir = temp_dir("pinned_prefetch_config");
+        let (addr, hits) = capture_server().await;
+        let url = Url::parse("http://example.invalid/video.bin?token=presign-secret").unwrap();
+        let fd = dir.join("video.bin.fd");
+        let part = crate::utils::part_path(&fd);
+        tokio::fs::write(&part, vec![0u8; 512]).await.unwrap();
+
+        let mut recorded = Record::new(
+            url.clone(),
+            PartialConfig {
+                headers: Some(crate::Headers::from(HashMap::from([
+                    (
+                        "Authorization".to_string(),
+                        "Bearer recorded-token".to_string(),
+                    ),
+                    ("X-Custom".to_string(), "recorded-value".to_string()),
+                ]))),
+                proxy: Some(fast_down::Proxy::Custom(format!(
+                    "http://user:proxy-secret@127.0.0.1:{}",
+                    addr.port()
+                ))),
+                cookie_store: Some(true),
+                ..PartialConfig::default()
+            },
+        );
+        recorded.size = 1024;
+        recorded.etag = Some("etag-test".into());
+        recorded.set_progress(vec![0..512]);
+        recorded.store(&fd).await.unwrap();
+
+        // An explicit empty header map must inherit the recorded headers.
+        let caller = PartialConfig {
+            headers: Some(crate::Headers::default()),
+            ..PartialConfig::default()
+        };
+        let (tx, _rx) = crate::create_channel();
+        let ready = State::at_path(url.clone(), fd.clone(), caller)
+            .build(&tx)
+            .await
+            .unwrap();
+        assert!(
+            matches!(ready.outcome, ResumeOutcome::Resumable),
+            "the pinned pair should resume, got {:?}",
+            ready.outcome
+        );
+
+        {
+            let hits = hits.lock().unwrap();
+            assert!(hits.len() >= 2, "metadata + range probe expected: {hits:?}");
+            let metadata = &hits[0];
+            assert_eq!(
+                captured_header(metadata, "authorization"),
+                Some("Bearer recorded-token"),
+                "recorded Authorization must reach the prefetch"
+            );
+            assert_eq!(
+                captured_header(metadata, "x-custom"),
+                Some("recorded-value"),
+                "recorded custom headers must reach the prefetch"
+            );
+            assert!(
+                hits.iter()
+                    .skip(1)
+                    .any(|request| captured_header(request, "cookie")
+                        .is_some_and(|cookie| cookie.contains("sid=recorded"))),
+                "the recorded cookie_store must keep the session cookie for the probe: {hits:?}"
+            );
+        }
+
+        let debug = format!("{ready:?}");
+        for secret in ["recorded-token", "proxy-secret", "presign-secret"] {
+            assert!(
+                !debug.contains(secret),
+                "Ready Debug leaked {secret}: {debug}"
+            );
+        }
+        assert!(
+            debug.contains("recorded-value"),
+            "non-sensitive header values stay visible: {debug}"
+        );
+        assert!(
+            debug.contains("200 OK"),
+            "response status is shown: {debug}"
+        );
+        assert!(debug.contains("example.invalid/video.bin"), "{debug}");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::significant_drop_tightening)]
+    async fn pinned_url_change_does_not_send_recorded_credentials() {
+        let dir = temp_dir("pinned_url_change_credentials");
+        let (addr, hits) = capture_server().await;
+        let requested = Url::parse(&format!("http://{addr}/requested.bin")).unwrap();
+        let recorded_url = Url::parse(&format!("http://{addr}/recorded.bin")).unwrap();
+        let fd = dir.join("requested.bin.fd");
+        let part = crate::utils::part_path(&fd);
+        tokio::fs::write(&part, vec![0u8; 64]).await.unwrap();
+
+        let mut recorded = Record::new(
+            recorded_url.clone(),
+            PartialConfig {
+                headers: Some(crate::Headers::from(HashMap::from([(
+                    "Authorization".to_string(),
+                    "Bearer recorded-token".to_string(),
+                )]))),
+                ..PartialConfig::default()
+            },
+        );
+        recorded.size = 1024;
+        recorded.etag = Some("etag-test".into());
+        recorded.set_progress(vec![0..64]);
+        recorded.store(&fd).await.unwrap();
+
+        let caller = PartialConfig {
+            proxy: Some(fast_down::Proxy::No),
+            ..PartialConfig::default()
+        };
+        let (tx, _rx) = crate::create_channel();
+        let ready = State::at_path(requested.clone(), fd.clone(), caller)
+            .build(&tx)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                ready.outcome,
+                ResumeOutcome::Mismatch(StateError::UrlChanged { .. })
+            ),
+            "a different path must be UrlChanged, got {:?}",
+            ready.outcome
+        );
+        assert_eq!(
+            ready.record.url, recorded_url,
+            "the recorded URL stays visible on mismatch"
+        );
+        {
+            let hits = hits.lock().unwrap();
+            assert!(
+                hits.iter()
+                    .all(|request| captured_header(request, AUTHORIZATION.as_str()).is_none()),
+                "recorded credentials must not be sent to a different URL: {hits:?}"
+            );
+        }
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }
