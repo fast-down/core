@@ -43,6 +43,14 @@ pub enum BuildClientError {
     /// A combined header value could not be represented as an HTTP header value.
     #[error("invalid `{0}` request header value")]
     InvalidHeader(&'static str),
+    /// A `Proxy::Custom` URL was rejected instead of being silently ignored.
+    ///
+    /// `reqwest`/`hyper-util` ignore a proxy URL whose scheme they do not
+    /// understand, which would let the download connect directly; this error
+    /// reports the refusal up front. The message is static so the original URL
+    /// (which may embed `user:password@` credentials) never reaches the error.
+    #[error("invalid proxy URL: {0}")]
+    InvalidProxy(&'static str),
 }
 
 /// A transport-level failure from the underlying HTTP client.
@@ -387,6 +395,21 @@ mod tests {
             "relative Location leaked its query: {relative}"
         );
         assert!(relative.contains("token=<redacted>"), "{relative}");
+    }
+
+    /// An opaque `Location` (the parser reads `foo:secret@host` as a scheme
+    /// named `foo`) has no userinfo or query the URL API can rewrite, so it
+    /// must become the fixed placeholder instead of echoing the credential.
+    #[test]
+    fn redact_location_hides_opaque_scheme_urls() {
+        for location in ["foo:secret@host", "foo:user:hunter2@host?token=hunter2"] {
+            let shown = redact_location(location);
+            assert_eq!(shown, "<redacted>", "opaque Location {location:?}");
+            assert!(
+                !shown.contains("secret") && !shown.contains("hunter2") && !shown.contains("host"),
+                "opaque Location leaked content: {shown}"
+            );
+        }
     }
 
     #[tokio::test]

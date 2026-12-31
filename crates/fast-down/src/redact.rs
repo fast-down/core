@@ -12,6 +12,14 @@ use url::Url;
 /// has no parameter name to keep, so it is replaced as a whole (it is often a
 /// bare token).
 pub fn redacted_url(url: &Url) -> String {
+    // An opaque URL (for example `user:password@host:port`, which `Url::parse`
+    // reads as a scheme named after the user) or a URL without an authority
+    // has no userinfo or query component the URL API can rewrite; rendering it
+    // could only echo the original string, where the credential lives. Refuse
+    // to print anything from such a URL instead of leaking it.
+    if url.host_str().is_none_or(str::is_empty) || url.cannot_be_a_base() {
+        return "<redacted>".to_string();
+    }
     let mut cleaned = url.clone();
     let _ = cleaned.set_username("");
     let _ = cleaned.set_password(None);
@@ -89,6 +97,34 @@ mod tests {
         let shown = redacted_url(&mixed);
         assert_eq!(shown, "https://example.com/f?token=<redacted>&<redacted>");
         assert!(!shown.contains("secret") && !shown.contains("BARE_TOKEN"));
+    }
+
+    #[test]
+    fn redacted_url_hides_opaque_and_hostless_urls() {
+        // `Url::parse` reads `proxyuser:hunter2@127.0.0.1:8080` as an opaque URL
+        // whose scheme is `proxyuser`; there is no userinfo to clear, so the
+        // whole URL must be replaced by a fixed placeholder.
+        let opaque = Url::parse("proxyuser:hunter2@127.0.0.1:8080").unwrap();
+        assert!(
+            opaque.cannot_be_a_base() && opaque.host_str().is_none(),
+            "precondition: the credential-like proxy string parses as opaque"
+        );
+        assert_eq!(redacted_url(&opaque), "<redacted>");
+
+        for raw in [
+            "foo:secret@host",
+            "data:text/plain,hunter2",
+            "mailto:alice:hunter2@example.com?token=hunter2",
+            "file:///secret/path/token?token=hunter2",
+        ] {
+            let url = Url::parse(raw).unwrap();
+            let shown = redacted_url(&url);
+            assert_eq!(shown, "<redacted>", "hostless URL {raw:?} was not replaced");
+            assert!(
+                !shown.contains("hunter2") && !shown.contains("secret") && !shown.contains("alice"),
+                "redacted_url leaked content from {raw:?}: {shown}"
+            );
+        }
     }
 
     #[test]

@@ -26,9 +26,14 @@ pub enum Proxy<T> {
     System,
     /// Use the given custom proxy URL.
     ///
-    /// The URL may carry `user:password@` credentials, and SOCKS5 proxies
-    /// (`socks5://` / `socks5h://`) are only understood when the crate's `socks`
-    /// feature is enabled; without it client construction rejects them.
+    /// The URL may carry `user:password@` credentials. A scheme-less value is
+    /// treated as `http://`, matching `reqwest`; `http`/`https` are always
+    /// supported, and SOCKS (`socks4://`, `socks4a://`, `socks5://`,
+    /// `socks5h://`) is understood only when the crate's `socks` feature
+    /// (which also enables `fast-puller`) is enabled. Without that feature, and
+    /// for any other scheme or a URL missing its host, client construction
+    /// rejects the URL instead of letting the request fall back to a direct
+    /// connection.
     Custom(T),
 }
 

@@ -127,17 +127,24 @@ impl CookieStore {
 /// unbounded.
 ///
 /// # Errors
-/// Returns [`BuildClientError`] if the HTTP client cannot be built (invalid
-/// proxy URL, TLS backend failure, or other `reqwest::ClientBuilder` errors), if
-/// `accept_invalid_certs` / `accept_invalid_hostnames` was requested without
-/// the `reqwest-tls` feature, if a singleton header (`Referer`, `Host`) was
-/// supplied more than once, or if a request header the download GET cannot
-/// carry (`Proxy-Authorization`, `Content-Length`, `Transfer-Encoding`) was
-/// supplied. Proxy credentials must be embedded in the `Proxy::Custom` URL (for
-/// example `http://user:password@host:port`) rather than passed as a request
-/// header; `Proxy-Authorization` is rejected instead of being silently dropped.
-/// `Content-Length` and `Transfer-Encoding` are rejected because the download
-/// request has no body and replaying them across hops would corrupt framing.
+/// Returns [`BuildClientError`] if the HTTP client cannot be built (TLS backend
+/// failure or other `reqwest::ClientBuilder` errors), if a `Proxy::Custom` URL
+/// cannot be parsed, has no host, or uses a scheme other than `http`/`https`
+/// (or `socks4`/`socks4a`/`socks5`/`socks5h` when the `socks` feature is
+/// enabled); a scheme-less proxy string is treated as `http://` as reqwest
+/// does, and is validated after that prefix is added, so an unsupported proxy
+/// is rejected instead of being silently ignored and connecting directly. It
+/// also fails if `accept_invalid_certs` / `accept_invalid_hostnames` was
+/// requested without the `reqwest-tls` feature, if a singleton header
+/// (`Referer`, `Host`) was supplied more than once, or if a request header the
+/// download GET cannot carry (`Proxy-Authorization`, `Content-Length`,
+/// `Transfer-Encoding`) was supplied. Proxy credentials must be embedded in
+/// the `Proxy::Custom` URL (for example `http://user:password@host:port`)
+/// rather than passed as a request header; `Proxy-Authorization` is rejected
+/// instead of being silently dropped. `Content-Length` and
+/// `Transfer-Encoding` are rejected because the download request has no body
+/// and replaying them across hops would corrupt framing. Proxy validation
+/// errors never include the original URL or its credentials.
 ///
 /// Multi-valued `Cookie` headers are combined with `; ` as RFC 6265 allows;
 /// other managed multi-value headers (`Origin`, `Authorization`, sensitive
@@ -215,7 +222,15 @@ fn build_client_inner(
     client = match proxy {
         Proxy::No => client.no_proxy(),
         Proxy::System => client,
-        Proxy::Custom(p) => client.proxy(reqwest::Proxy::all(p)?),
+        Proxy::Custom(p) => {
+            let proxy_url = parse_and_validate_proxy_url(p)?;
+            // reqwest's matcher silently ignores a proxy URL with an unknown
+            // scheme, which would turn the request into a direct connection.
+            // Parsing and validating here rejects that before reqwest sees it.
+            let proxy = reqwest::Proxy::all(proxy_url)
+                .map_err(|_| BuildClientError::InvalidProxy("proxy URL could not be configured"))?;
+            client.proxy(proxy)
+        }
     };
     #[cfg(feature = "reqwest-tls")]
     {
@@ -246,6 +261,62 @@ fn build_client_inner(
         Some(origin) => client.with_credential_origin(origin),
         None => client,
     })
+}
+
+/// Normalize a custom proxy string the way `reqwest` accepts it.
+///
+/// `reqwest` first parses the string as a URL and, when that yields no host
+/// (for example the opaque URL `Url::parse("user:pass@host:port")` makes by
+/// reading `user` as a scheme), retries with `http://` prepended. Strings that
+/// already name a scheme but have no host (`file:///...`) are rejected instead
+/// of being reinterpreted. A missing host or unparseable value is an error
+/// whose message is static: it never includes the URL or its credentials.
+fn normalize_proxy_url(raw: &str) -> Result<Url, BuildClientError> {
+    let url = match Url::parse(raw) {
+        Ok(url) if url.host_str().is_some_and(|host| !host.is_empty()) => url,
+        Ok(_) if !raw.contains("://") => Url::parse(&format!("http://{raw}"))
+            .map_err(|_| BuildClientError::InvalidProxy("proxy URL could not be parsed"))?,
+        Ok(_) => return Err(BuildClientError::InvalidProxy("proxy URL has no host")),
+        Err(_) if !raw.contains("://") => Url::parse(&format!("http://{raw}"))
+            .map_err(|_| BuildClientError::InvalidProxy("proxy URL could not be parsed"))?,
+        Err(_) => {
+            return Err(BuildClientError::InvalidProxy(
+                "proxy URL could not be parsed",
+            ));
+        }
+    };
+    if url.host_str().is_none_or(str::is_empty) || url.cannot_be_a_base() {
+        return Err(BuildClientError::InvalidProxy("proxy URL has no host"));
+    }
+    Ok(url)
+}
+
+/// Validate a normalized custom proxy URL and return it for `reqwest`.
+///
+/// Only `http` and `https` are accepted; SOCKS schemes are accepted only when
+/// the crate's `socks` feature is compiled in. The scheme is checked here
+/// because `reqwest`/`hyper-util` otherwise ignore an unknown proxy scheme and
+/// silently connect directly.
+fn parse_and_validate_proxy_url(raw: &str) -> Result<Url, BuildClientError> {
+    let url = normalize_proxy_url(raw)?;
+    match url.scheme() {
+        "http" | "https" => Ok(url),
+        "socks4" | "socks4a" | "socks5" | "socks5h" => {
+            #[cfg(feature = "socks")]
+            {
+                Ok(url)
+            }
+            #[cfg(not(feature = "socks"))]
+            {
+                Err(BuildClientError::MissingFeature(
+                    "SOCKS proxy URLs require the `socks` feature",
+                ))
+            }
+        }
+        _ => Err(BuildClientError::InvalidProxy(
+            "unsupported proxy scheme; use http or https, or SOCKS with the `socks` feature",
+        )),
+    }
 }
 
 /// Headers extracted from the configured defaults so `SmartRedirectClient` can
@@ -442,12 +513,29 @@ impl std::fmt::Debug for RedactedHeaders<'_> {
 
 /// A proxy selection rendered for logs, without the credentials a custom proxy
 /// URL may embed.
+///
+/// A scheme-less value is normalized to `http://` first, matching how `reqwest`
+/// interprets it, so `proxyuser:hunter2@127.0.0.1:8080` is rendered as an
+/// `http://` proxy without its userinfo. A value that still yields no safe
+/// hierarchical URL is printed as `<custom>` rather than echoing any part of it.
 fn redacted_proxy<T: std::fmt::Display>(proxy: &Proxy<T>) -> String {
     match proxy {
         Proxy::No => "No".to_string(),
         Proxy::System => "System".to_string(),
-        Proxy::Custom(value) => Url::parse(&value.to_string())
-            .map_or_else(|_| "<custom>".to_string(), |url| redacted_url(&url)),
+        Proxy::Custom(value) => {
+            let raw = value.to_string();
+            normalize_proxy_url(&raw).map_or_else(
+                |_| "<custom>".to_string(),
+                |url| {
+                    let shown = redacted_url(&url);
+                    if shown == "<redacted>" {
+                        "<custom>".to_string()
+                    } else {
+                        shown
+                    }
+                },
+            )
+        }
     }
 }
 
@@ -950,6 +1038,70 @@ mod tests {
         assert_eq!(puller.headers().get("x-request-id").unwrap(), "visible-123");
     }
 
+    /// A scheme-less custom proxy is logged in the `http://` form reqwest gives
+    /// it, with userinfo removed; a value that cannot be normalized safely is
+    /// replaced by a fixed placeholder instead of echoing its contents.
+    #[test]
+    fn redacted_proxy_normalizes_schemeless_and_hides_credentials() {
+        let shown = redacted_proxy(&Proxy::Custom("proxyuser:hunter2@127.0.0.1:8080"));
+        assert_eq!(shown, "http://127.0.0.1:8080/");
+        assert!(
+            !shown.contains("proxyuser") && !shown.contains("hunter2"),
+            "scheme-less proxy leaked credentials: {shown}"
+        );
+
+        let explicit = redacted_proxy(&Proxy::Custom(
+            "http://user:pass@127.0.0.1:1080/p?token=secret",
+        ));
+        assert_eq!(explicit, "http://127.0.0.1:1080/p?token=<redacted>");
+
+        for raw in [
+            "not a proxy url hunter2",
+            "file:///secret/hunter2",
+            "http://",
+        ] {
+            let shown = redacted_proxy(&Proxy::Custom(raw));
+            assert_eq!(shown, "<custom>", "unsafe proxy {raw:?} was not hidden");
+            assert!(
+                !shown.contains("hunter2") && !shown.contains("secret"),
+                "proxy placeholder leaked credentials: {shown}"
+            );
+        }
+
+        // An opaque-looking userinfo string of the `user:pass@host` shape is
+        // normalized as `http://` like reqwest does, leaving only the host.
+        let opaque = redacted_proxy(&Proxy::Custom("foo:hunter2@host"));
+        assert!(
+            !opaque.contains("foo:") && !opaque.contains("hunter2"),
+            "opaque proxy leaked credentials: {opaque}"
+        );
+        assert!(opaque.starts_with("http://host"), "{opaque}");
+    }
+
+    /// A `Referer` that parses as an opaque URL (no host) must not be echoed in
+    /// logs, and a scheme-less custom proxy in the same Debug output must show
+    /// only its safe normalized form.
+    #[test]
+    fn debug_output_hides_opaque_referer_and_schemeless_proxy() {
+        let mut headers = HeaderMap::new();
+        headers.insert("referer", HeaderValue::from_static("foo:user:hunter2@host"));
+        let mut opts = make_options(Url::parse("http://example.com/a.bin").unwrap());
+        opts.headers = Arc::new(headers);
+        opts.proxy = Proxy::Custom("proxyuser:hunter2@127.0.0.1:8080");
+
+        let shown = format!("{opts:?}");
+        assert!(
+            !shown.contains("hunter2") && !shown.contains("proxyuser"),
+            "options Debug leaked a credential: {shown}"
+        );
+        assert!(shown.contains("referer"), "{shown}");
+        assert!(shown.contains("<redacted>"), "{shown}");
+        assert!(
+            shown.contains("http://127.0.0.1:8080/"),
+            "the scheme-less proxy must be shown as a safe http proxy: {shown}"
+        );
+    }
+
     /// Sensitive headers extracted from the default headers must still be sent
     /// while the chain stays on the initial origin; `Proxy-Authorization` is
     /// never sent as an ordinary origin request header.
@@ -1270,6 +1422,143 @@ mod tests {
         )
         .expect("build_client with a custom proxy must succeed");
         let _ = client;
+    }
+
+    /// `reqwest` treats a scheme-less proxy string as an `http://` proxy. That
+    /// includes the opaque-looking `user:pass@host:port` form, which must be
+    /// accepted after the same normalization (and logged without its userinfo).
+    #[test]
+    fn build_client_custom_proxy_accepts_schemeless_url_as_http() {
+        for raw in ["proxyuser:hunter2@127.0.0.1:1080", "127.0.0.1:1080"] {
+            let client = build_client(
+                HeaderMap::new(),
+                Proxy::Custom(raw),
+                false,
+                false,
+                &CookieStore::new(false),
+                None,
+                10,
+                Duration::from_secs(10),
+            )
+            .unwrap_or_else(|err| panic!("scheme-less proxy {raw:?} was rejected: {err}"));
+            let _ = client;
+        }
+    }
+
+    /// An unsupported scheme must be refused at construction: reqwest's matcher
+    /// would otherwise ignore it and connect directly. A hostless URL is refused
+    /// too, and neither error may echo the URL or its embedded credentials.
+    #[test]
+    fn build_client_rejects_unsupported_or_hostless_proxy_without_leaking() {
+        for raw in [
+            "ftp://proxyuser:hunter2@127.0.0.1:1080",
+            "file:///proxyuser:hunter2@127.0.0.1:1080",
+            "file:///tmp/proxy-secret",
+            "http://",
+            "not a valid proxy url",
+        ] {
+            let err = build_client(
+                HeaderMap::new(),
+                Proxy::Custom(raw),
+                false,
+                false,
+                &CookieStore::new(false),
+                None,
+                10,
+                Duration::from_secs(10),
+            )
+            .expect_err("unsupported or malformed proxy URL must be rejected");
+            assert!(
+                matches!(err, BuildClientError::InvalidProxy(_)),
+                "expected InvalidProxy for {raw:?}, got {err:?}"
+            );
+            let shown = err.to_string();
+            for secret in [
+                "hunter2",
+                "proxyuser",
+                "proxy-secret",
+                "127.0.0.1",
+                "ftp://",
+                "file://",
+                "not a valid",
+            ] {
+                assert!(
+                    !shown.contains(secret),
+                    "proxy error leaked {secret:?}: {shown}"
+                );
+            }
+        }
+
+        // A hostless URL is diagnosed as such rather than as an unparseable URL.
+        let err = build_client(
+            HeaderMap::new(),
+            Proxy::Custom("file:///tmp/proxy-secret"),
+            false,
+            false,
+            &CookieStore::new(false),
+            None,
+            10,
+            Duration::from_secs(10),
+        )
+        .expect_err("a proxy URL without a host must be rejected");
+        assert!(err.to_string().contains("host"), "{err}");
+    }
+
+    #[cfg(not(feature = "socks"))]
+    #[test]
+    fn build_client_rejects_socks_proxy_without_socks_feature() {
+        for raw in [
+            "socks4://127.0.0.1:1080",
+            "socks4a://127.0.0.1:1080",
+            "socks5://proxyuser:hunter2@127.0.0.1:1080",
+            "socks5h://127.0.0.1:1080",
+        ] {
+            let err = build_client(
+                HeaderMap::new(),
+                Proxy::Custom(raw),
+                false,
+                false,
+                &CookieStore::new(false),
+                None,
+                10,
+                Duration::from_secs(10),
+            )
+            .expect_err("SOCKS proxy requires the socks feature");
+            assert!(
+                matches!(err, BuildClientError::MissingFeature(_)),
+                "expected MissingFeature for {raw:?}, got {err:?}"
+            );
+            let shown = err.to_string();
+            assert!(shown.to_ascii_lowercase().contains("socks"), "{shown}");
+            assert!(
+                !shown.contains("hunter2") && !shown.contains("proxyuser"),
+                "the error must not echo proxy credentials: {shown}"
+            );
+        }
+    }
+
+    #[cfg(feature = "socks")]
+    #[test]
+    fn build_client_accepts_socks_proxy_with_socks_feature() {
+        for raw in [
+            "socks4://127.0.0.1:1080",
+            "socks4a://127.0.0.1:1080",
+            "socks5://proxyuser:hunter2@127.0.0.1:1080",
+            "socks5h://127.0.0.1:1080",
+        ] {
+            let client = build_client(
+                HeaderMap::new(),
+                Proxy::Custom(raw),
+                false,
+                false,
+                &CookieStore::new(false),
+                None,
+                10,
+                Duration::from_secs(10),
+            )
+            .unwrap_or_else(|err| panic!("SOCKS proxy {raw:?} was rejected: {err}"));
+            let _ = client;
+        }
     }
 
     #[test]

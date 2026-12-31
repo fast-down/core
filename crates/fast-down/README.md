@@ -48,11 +48,14 @@ Supporting building blocks (behind feature flags) include the backend-agnostic
   `FastDownPullerOptions`. Enables `reqwest` (and with it `http`) and the
   `reqwest` `system-proxy` support that `Proxy::System` relies on, so the system
   proxy is honoured as soon as this feature is on.
-- `socks` — `reqwest`'s SOCKS proxy support. A `Proxy::Custom` URL using
-  `socks5://` or `socks5h://` is only accepted when both `fast-puller` and
-  `socks` are enabled; without `socks`, client construction rejects it.
-- `http2` — `reqwest`'s HTTP/2 support for the clients a puller builds. HTTP/1.1
-  remains available when it is off.
+- `socks` — `reqwest`'s SOCKS proxy support (also enables `fast-puller`). A
+  `Proxy::Custom` URL using `socks4://`, `socks4a://`, `socks5://` or
+  `socks5h://` is only accepted when `socks` is enabled; without `socks`,
+  client construction rejects it. Unsupported proxy schemes and proxy URLs
+  without a host are rejected at construction rather than being silently
+  ignored into a direct connection.
+- `http2` — `reqwest`'s HTTP/2 support for the clients a puller builds (also
+  enables `fast-puller`). HTTP/1.1 remains available when it is off.
 - `reqwest-tls` — the TLS backend (enables `fast-puller` and `reqwest`'s
   `default-tls`). **HTTPS downloads need it**: `fast-puller` alone builds a
   client that speaks plain HTTP only. `accept_invalid_certs` and
@@ -81,7 +84,13 @@ Supporting building blocks (behind feature flags) include the backend-agnostic
 default), or a custom proxy URL (`Proxy::Custom`). Custom URLs may embed
 `user:password@` credentials, so `Proxy`'s `Debug` never prints the custom value:
 it renders `Custom(<redacted>)` and leaves the rest (`No` / `System`) unchanged.
-SOCKS5 proxy URLs require the `socks` feature in addition to `fast-puller`.
+A scheme-less custom proxy string (for example `user:password@host:8080`) is
+normalized as `http://` before validation and logging, matching reqwest. Only
+`http://`/`https://` proxy URLs are supported; SOCKS4/SOCKS5 proxy URLs require
+the `socks` feature (which enables `fast-puller`), and without it (or for any
+other scheme, or a proxy URL without a host) `build_client` rejects the
+configuration instead of letting reqwest silently connect directly. Proxy
+validation errors never echo the original URL or its credentials.
 Proxy credentials must be carried in the `Proxy::Custom` URL (for example
 `http://user:password@host:port`); a `Proxy-Authorization` request header is
 rejected by `build_client` with an explicit error instead of being silently
@@ -117,8 +126,12 @@ credential-shaped headers) are masked (for example `Authorization: Bearer
 <redacted>`), and a `Referer` URL keeps its path and query parameter names while
 hiding query values. URLs keep scheme, host, port, path and query parameter names
 while dropping userinfo and fragment and hiding query values as `<redacted>` — so a
-presigned `X-Amz-Signature` value never reaches a log. `FastDownPuller`'s proxy
-field applies that same URL redaction; the `Proxy` enum's own `Debug` is
+presigned `X-Amz-Signature` value never reaches a log. An opaque or hostless URL
+(for example `user:password@host:port`, which parses as a URL with an opaque
+scheme) is rendered as `<redacted>` as a whole, since there is no userinfo field
+the URL API could clear. `FastDownPuller`'s proxy
+field applies that same URL redaction (after normalizing a scheme-less proxy to
+`http://`, so its userinfo is dropped); the `Proxy` enum's own `Debug` is
 stricter and prints `Custom(<redacted>)`. Use `FastDownPuller::headers()`
 (`&self -> &HeaderMap`) when you need the exact configured headers
 programmatically; `Debug` deliberately does not expose their sensitive values.
