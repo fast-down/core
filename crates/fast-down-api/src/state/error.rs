@@ -89,10 +89,16 @@ pub enum StateError {
     /// The record could not be serialized to TOML.
     Encode(toml::ser::Error),
     /// The remote no longer matches the recorded identity.
+    ///
+    /// `local_file_size` is the size recorded in the `.fd`, except for a
+    /// same-size record whose progress reaches past the remote size: there it
+    /// is the highest recorded progress end, so the mismatch reports the
+    /// oversized extent and [`StateError::force_safe`] stays false.
     FileChanged {
         /// Identity recorded in the `.fd`.
         local_file_id: FileId,
-        /// Size recorded in the `.fd`.
+        /// Size recorded in the `.fd`, or the recorded progress end when it
+        /// exceeds the recorded size.
         local_file_size: u64,
         /// Identity of the freshly prefetched remote.
         remote_file_id: FileId,
@@ -323,9 +329,13 @@ impl StateError {
     /// A forced resume continues from the recorded ranges while ignoring a
     /// change in the remote's identity headers. That is safe only when the
     /// remote still has the **same size**: the byte layout is then unchanged, so
-    /// the recorded ranges still describe the same bytes.
+    /// the recorded ranges still describe the same bytes. This includes the
+    /// recorded progress staying within that size: a record whose progress runs
+    /// past a matching remote size reports the larger progress end as
+    /// `local_file_size`, so it is not force-safe either.
     ///
-    /// It is `false` for every other mismatch — a URL change, a size change, a
+    /// It is `false` for every other mismatch — a URL change, a size change
+    /// (including a recorded size of 0 against a known remote size), a
     /// truncated `.part`, a server without range support, or an unreadable
     /// `.fd` — where continuing could splice two different files together or
     /// refetch the wrong span.

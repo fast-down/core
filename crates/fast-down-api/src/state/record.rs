@@ -138,6 +138,13 @@ impl Record {
     /// Returns [`StateError::FileChanged`] when the size or identity differs,
     /// or when the recorded progress reaches past the remote size (a damaged
     /// `.fd` cannot be resumed; `force_safe` is false for such a mismatch).
+    ///
+    /// The reported `local_file_size` is the recorded size when it differs
+    /// from the remote size. When the sizes match it is
+    /// `max(recorded_size, recorded_end)`, so a same-size record whose progress
+    /// runs past the remote size reports that larger end and is not force-safe
+    /// either. [`StateError::force_safe`] is therefore true only for a
+    /// same-size identity change with progress within bounds.
     #[allow(clippy::result_large_err)]
     pub fn validate(&self, info: &UrlInfo) -> Result<(), StateError> {
         let local_file_id = self.file_id();
@@ -151,7 +158,18 @@ impl Record {
         if self.size == info.size && local_file_id.matches(&info.file_id) && progress_fits {
             Ok(())
         } else {
-            let local_file_size = self.size.max(recorded_end);
+            let local_file_size = if self.size == info.size {
+                // A same-size mismatch is either an identity change (the recorded
+                // size bounds the progress) or progress past the remote size (the
+                // recorded end is the oversized local extent). Report the larger
+                // value so that out-of-range progress can never look force-safe.
+                self.size.max(recorded_end)
+            } else {
+                // The recorded size itself differs from the remote: report it
+                // unchanged so `force_safe` (which requires equal sizes) is false,
+                // even when the progress happens to end at the remote size.
+                self.size
+            };
             Err(StateError::FileChanged {
                 local_file_id,
                 local_file_size,
@@ -1046,6 +1064,81 @@ mod tests {
                 }
             ),
             "the recorded end is reported as the local size"
+        );
+    }
+
+    #[test]
+    fn validate_size_mismatch_is_not_force_safe_even_when_progress_matches_remote() {
+        let mut record = record_with(100, "e");
+        record.config.downloaded_chunk = Some(vec![0..150]);
+        let err = record
+            .validate(&info(150, "e"))
+            .expect_err("a recorded size that differs from the remote must not validate");
+        assert!(
+            matches!(
+                err,
+                StateError::FileChanged {
+                    local_file_size: 100,
+                    remote_file_size: 150,
+                    ..
+                }
+            ),
+            "the recorded size is reported, not the progress end: {err:?}"
+        );
+        assert!(
+            !err.force_safe(),
+            "a changed size is not force-safe even when progress ends at the remote size"
+        );
+    }
+
+    #[test]
+    fn validate_unknown_recorded_size_against_a_known_remote_is_not_force_safe() {
+        let mut record = record_with(0, "e");
+        record.config.downloaded_chunk = Some(vec![0..64]);
+        let err = record
+            .validate(&info(64, "e"))
+            .expect_err("an unknown recorded size against a known remote size must not validate");
+        assert!(
+            matches!(
+                err,
+                StateError::FileChanged {
+                    local_file_size: 0,
+                    remote_file_size: 64,
+                    ..
+                }
+            ),
+            "the recorded size 0 is reported: {err:?}"
+        );
+        assert!(
+            !err.force_safe(),
+            "size 0 is not a confirmed matching size, so a forced resume is unsafe"
+        );
+    }
+
+    #[test]
+    fn validate_same_size_identity_change_stays_force_safe() {
+        let mut record = record_with(100, "old");
+        record.last_modified = Some("old-lm".into());
+        record.config.downloaded_chunk = Some(vec![0..64]);
+        let mut remote = info(100, "new");
+        remote.file_id.last_modified = Some("new-lm".into());
+        let err = record
+            .validate(&remote)
+            .expect_err("a changed identity must be reported");
+        assert!(
+            matches!(
+                err,
+                StateError::FileChanged {
+                    local_file_size: 100,
+                    remote_file_size: 100,
+                    ..
+                }
+            ),
+            "a same-size, in-range identity change reports the matching sizes: {err:?}"
+        );
+        assert!(
+            err.force_safe(),
+            "a same-size identity change with progress in range stays force-safe"
         );
     }
 
