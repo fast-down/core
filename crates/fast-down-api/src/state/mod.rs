@@ -36,6 +36,34 @@ impl RecordedName {
     }
 }
 
+/// Coordinate the probe's cookie store with the run's final configuration.
+///
+/// * Final cookies disabled: return a disabled store, discarding any temporary
+///   jar the probe filled (including cookies collected on redirects and the
+///   range probe).
+/// * Final cookies enabled and the existing store enabled: keep it (and its
+///   jar, with every cookie collected across the redirect chain, metadata and
+///   range probe).
+/// * Final cookies enabled but the probe ran with cookies disabled: create an
+///   enabled store and seed it from the prefetch response's `Set-Cookie`
+///   headers, so a session established by the unprefetched/disabled probe is
+///   not lost before the download starts.
+pub(crate) fn reconcile_cookie_store(
+    store: CookieStore,
+    enabled: bool,
+    resp: &fast_down::reqwest::Response,
+) -> CookieStore {
+    if !enabled {
+        return CookieStore::new(false);
+    }
+    if store.is_enabled() {
+        return store;
+    }
+    let enabled_store = CookieStore::new(true);
+    enabled_store.store_response_cookies(resp.url(), resp.headers());
+    enabled_store
+}
+
 /// A download that has not been resolved against the remote yet.
 ///
 /// This is the single input phase: it holds the URL and configuration and,
@@ -46,10 +74,14 @@ impl RecordedName {
 /// either because the caller located an existing `.fd` or chose one explicitly.
 ///
 /// **`State` never reads the disk.** Reading is the whole job of
-/// [`State::build`], which reads the pinned (or default) `.fd` exactly once and
-/// classifies it against the freshly prefetched remote. To *inspect* an existing
-/// `.fd` offline — list what is resumable, or validate a file you located
-/// yourself — use [`Record::load`], which decodes it without any network access.
+/// [`State::build`], which reads the candidate (pinned or default) `.fd` at
+/// most once — a pinned `.fd` is read once before the prefetch and that same
+/// record is reused when classifying — and compares it against the freshly
+/// prefetched remote. [`Ready::start`] re-reads the `.fd` before running so
+/// progress edited on disk between planning and starting is re-adopted. To
+/// *inspect* an existing `.fd` offline — list what is resumable, or validate a
+/// file you located yourself — use [`Record::load`], which decodes it without
+/// any network access.
 #[derive(Debug, Clone)]
 pub struct State {
     /// The persisted record. Until [`State::build`] runs it only carries the
@@ -143,15 +175,20 @@ impl State {
     /// the same resource. Without a pin the `.fd` location may depend on the
     /// response-derived output name, so the probe uses only the caller's
     /// configuration; the recorded configuration is merged once the `.fd` is
-    /// read for the download. See the README for this limitation.
+    /// read for the download. Because the recorded `cookie_store` is not known
+    /// yet in that unpinned case, an unpinned resume probe temporarily runs
+    /// with an enabled cookie jar (see [`State::build`]'s cookie handling): it
+    /// is kept only if the final merged configuration enables cookies, and is
+    /// discarded otherwise.
     ///
     /// A read record is also checked against the requested URL: scheme, host,
     /// effective port and path must match, while fragment and query are ignored
     /// (so a refreshed presigned URL can resume). A mismatch is reported as
-    /// [`StateError::UrlChanged`], never silently overwrites the recorded URL,
-    /// and is not force-resumable. Recorded progress that reaches past the
-    /// remote size is rejected by validation (a damaged `.fd` is never resumed),
-    /// while [`Record::set_progress`] clips new ranges to the recorded size.
+    /// [`StateError::UrlChanged`] before any part or range-probe fallback, never
+    /// silently overwrites the recorded URL, and is not force-resumable.
+    /// Recorded progress that reaches past the remote size is rejected by
+    /// validation (a damaged `.fd` is never resumed), while
+    /// [`Record::set_progress`] clips new ranges to the recorded size.
     ///
     /// # Errors
     /// Returns [`PlanError`] when the HTTP client cannot be built, the prefetch
@@ -170,14 +207,16 @@ impl State {
     ///
     /// # Events
     /// `build` publishes on `tx` as it resolves the remote: an
-    /// [`Event::Prefetch`](crate::Event::Prefetch) on success, and one
-    /// [`Event::PrefetchError`](crate::Event::PrefetchError) per **retryable**
-    /// prefetch attempt (the attempt that exhausts the budget is returned as
-    /// [`PlanError::Prefetch`] instead, since the error cannot be cloned into
-    /// both places). These are sent while `build` is still running, so a caller
-    /// that wants to observe the retries should drain `tx` concurrently; a caller
-    /// that only inspects the returned [`PlanError`] sees just the final failure.
-    /// Nothing else is published until `start`.
+    /// [`Event::InvalidHeader`](crate::Event::InvalidHeader) for each configured
+    /// header the prefetch configuration rejects (sent before the first request
+    /// attempt), an [`Event::Prefetch`](crate::Event::Prefetch) on success, and
+    /// one [`Event::PrefetchError`](crate::Event::PrefetchError) per
+    /// **retryable** prefetch attempt (the attempt that exhausts the budget is
+    /// returned as [`PlanError::Prefetch`] instead, since the error cannot be
+    /// cloned into both places). These are sent while `build` is still running,
+    /// so a caller that wants to observe them should drain `tx` concurrently; a
+    /// caller that only inspects the returned [`PlanError`] sees just the final
+    /// failure. Nothing else is published until `start`.
     #[allow(clippy::result_large_err, clippy::too_many_lines)]
     pub async fn build(self, tx: &Tx) -> Result<Ready, PlanError> {
         let Self { record, fd_path } = self;
@@ -211,6 +250,14 @@ impl State {
         // This and the other local checks run before the probe: a configuration
         // mistake must not cost a network round-trip.
         pin_save_dir(fd_path.as_deref(), &mut config)?;
+        // A pinned `.fd` owns the destination directory, so the fixed directory
+        // must also override the caller layer that fresh fallbacks and the
+        // persisted record are rebuilt from. Without this the record (and
+        // `Event::Start.parsed_config`) could keep a different `save_dir` than
+        // the directory the output actually landed in.
+        if fd_path.is_some() {
+            partial.save_dir = Some(config.save_dir.clone());
+        }
 
         // The `.fd`, its `.part` and the output must be three different files:
         // `part_path` only swaps the extension, so an `.fd` already ending in
@@ -246,16 +293,25 @@ impl State {
         // `.fd` location depends on the response-derived output name, so the
         // probe uses the caller's configuration; see the README for this
         // limitation.
+        let mut preloaded_record = None;
         let prefetch_config = if config.resume {
             match fd_path.as_deref() {
-                Some(fd) => match Record::load(fd).await {
-                    Ok(recorded) if recorded.validate_url(url).is_ok() => {
-                        let mut merged = recorded.merged_config(&partial);
-                        merged.downloaded_chunk = None;
-                        merged.build()
-                    }
-                    _ => config.clone(),
-                },
+                Some(fd) => {
+                    let loaded = Record::load(fd).await;
+                    let prefetch_config = match &loaded {
+                        Ok(recorded) if recorded.validate_url(url).is_ok() => {
+                            let mut merged = recorded.merged_config(&partial);
+                            merged.downloaded_chunk = None;
+                            merged.build()
+                        }
+                        _ => config.clone(),
+                    };
+                    // Reuse this very read for classification below instead of
+                    // opening the pinned `.fd` a second time, closing the window
+                    // for it to change between the two reads.
+                    preloaded_record = Some(loaded);
+                    prefetch_config
+                }
                 None => config.clone(),
             }
         } else {
@@ -265,7 +321,20 @@ impl State {
         // attempt; carry the exact list so the pipeline can skip them without
         // hiding a recorded header the unprefetched layer only adds later.
         let prefetch_invalid = crate::utils::build_header(&prefetch_config.headers).1;
-        let cookie_store = CookieStore::new(prefetch_config.cookie_store);
+        // An unpinned `.fd` may record `cookie_store = true`, but its location
+        // is only discovered after the prefetch. Run the probe with a temporary
+        // enabled jar so reqwest's cookie provider saves and replays `Set-Cookie`
+        // across the whole prefetch: intermediate redirect responses, the final
+        // metadata response and the range probe all share this jar. If the final
+        // merged configuration disables cookies, `reconcile_cookie_store` returns
+        // a disabled store and drops the temporary jar. Pinned paths already know
+        // the recorded setting from the pre-read, so they keep using it.
+        let unpinned_resume_probe = fd_path.is_none() && config.resume;
+        let cookie_store = if unpinned_resume_probe {
+            CookieStore::new(true)
+        } else {
+            CookieStore::new(prefetch_config.cookie_store)
+        };
         let (info, resp) = prefetch(url, &prefetch_config, &cookie_store, tx).await?;
 
         // Whether the caller pinned a specific `.fd` (via [`State::at_path`]). A
@@ -290,7 +359,15 @@ impl State {
                 .map_or_else(|| (base.with_added_extension("fd"), false), |fd| (fd, true))
         };
 
-        let (state, plan) = plan_output(url, &info, &config, &partial, &probe_fd_path).await?;
+        let (state, plan) = plan_output(
+            url,
+            &info,
+            &config,
+            &partial,
+            &probe_fd_path,
+            preloaded_record,
+        )
+        .await?;
         let PlannedOutput { final_path, name } = plan;
 
         // A clean, caller-configured record carrying the current identity but no
@@ -359,9 +436,21 @@ impl State {
             _ => None,
         };
 
+        // The cookie store must agree with the final merged configuration, not
+        // with the prefetch one: the record may inherit an enabled store from a
+        // `.fd` the unpinned probe never saw, or a fresh fallback may drop a
+        // recorded `true` the pinned probe used. Keep the probe's jar when both
+        // enable it (including every cookie saved on redirect responses and the
+        // range probe), seed a new enabled store from the final prefetch
+        // response when the probe ran with cookies disabled, or discard the
+        // temporary/unwanted jar and switch to a disabled store.
+        let final_cookie_enabled = record.config.clone().build().cookie_store;
+        let cookie_store = reconcile_cookie_store(cookie_store, final_cookie_enabled, &resp);
+
         Ok(Ready {
             origin_config: partial,
             record,
+            requested_url: url.clone(),
             fd_path,
             final_path,
             info,
@@ -507,9 +596,14 @@ async fn plan_output(
     config: &crate::Config,
     partial: &PartialConfig,
     probe_fd_path: &std::path::Path,
+    preloaded_record: Option<Result<Record, StateError>>,
 ) -> Result<(ResumeState, PlannedOutput), PlanError> {
     let state = if config.resume {
-        match Record::load(probe_fd_path).await {
+        let loaded = match preloaded_record {
+            Some(loaded) => loaded,
+            None => Record::load(probe_fd_path).await,
+        };
+        match loaded {
             Ok(record) => ResumeState::Loaded(Box::new(record)),
             Err(StateError::NotFound(_)) => ResumeState::Missing,
             Err(e) => ResumeState::Broken(e),
@@ -616,6 +710,17 @@ async fn classify(
         old.clamp_progress_to(info.size);
     }
 
+    // A different resource URL wins over every part or range-probe fallback:
+    // the recorded progress belongs to another resource, so even a missing,
+    // empty or short `.part` (or an unanswered probe) must report the URL
+    // change instead of silently turning into a fresh download or a probe
+    // refusal. This also keeps a `Forced`/`Resume` policy from overwriting the
+    // recorded URL. The old record has already been updated above so the
+    // mismatch remains inspectable on `Ready.record`.
+    if let Err(error) = url_validation {
+        return (old, ResumeOutcome::Mismatch(error));
+    }
+
     match part {
         // A `.part` shorter than the recorded progress is unsafe to continue
         // whatever the identity verdict says: the sink would extend it with
@@ -677,12 +782,10 @@ async fn classify(
         );
     }
 
-    match (url_validation, validation) {
-        // A URL change is a different resource even if size and identity
-        // headers happen to match; report it before the file-identity verdict.
-        (Err(e), _) | (Ok(()), Err(e)) => (old, ResumeOutcome::Mismatch(e)),
+    match validation {
         // The `.part` is ready and the identity still matches: continue from it.
-        (Ok(()), Ok(())) => (old, ResumeOutcome::Resumable),
+        Ok(()) => (old, ResumeOutcome::Resumable),
+        Err(e) => (old, ResumeOutcome::Mismatch(e)),
     }
 }
 
@@ -890,7 +993,7 @@ mod tests {
             ..PartialConfig::default()
         }
         .build();
-        let (state, plan) = plan_output(&url(), &info(100), &config, &caller, &fd)
+        let (state, plan) = plan_output(&url(), &info(100), &config, &caller, &fd, None)
             .await
             .unwrap();
         assert!(matches!(state, ResumeState::Loaded(_)));
@@ -1586,6 +1689,387 @@ mod tests {
                 "recorded credentials must not be sent to a different URL: {hits:?}"
             );
         }
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A URL mismatch must win over every part or range-probe fallback: the
+    /// recorded progress belongs to another resource, so even a missing, empty
+    /// or short `.part` or an unanswered probe reports `UrlChanged` (never
+    /// `Fresh`/`Truncated`/`RangeProbeUnknown`).
+    #[tokio::test]
+    async fn classify_reports_url_changed_over_part_and_probe_fallbacks() {
+        let dir = temp_dir("url_changed_priority");
+        let fd = dir.join("video.mp4.fd");
+        let part = crate::utils::part_path(&fd);
+        let recorded_url = Url::parse("https://example.com/old.mp4").unwrap();
+        let requested_url = Url::parse("https://example.com/new.mp4").unwrap();
+        let base_record = || {
+            let mut record = Record::new(recorded_url.clone(), PartialConfig::default());
+            record.size = 100;
+            record.etag = Some("e".into());
+            record
+        };
+        let assert_url_changed = |outcome: ResumeOutcome, case: &str| match outcome {
+            ResumeOutcome::Mismatch(StateError::UrlChanged {
+                recorded,
+                requested,
+            }) => {
+                assert_eq!(recorded, recorded_url, "{case}: recorded URL");
+                assert_eq!(requested, requested_url, "{case}: requested URL");
+            }
+            other => panic!("{case}: expected UrlChanged, got {other:?}"),
+        };
+
+        // Missing `.part`.
+        let mut record = base_record();
+        record.set_progress(vec![0..64]);
+        let (kept, outcome) = classify(
+            record,
+            &requested_url,
+            &info(100),
+            &PartialConfig::default(),
+            None,
+            &fd,
+            fresh_record,
+        )
+        .await;
+        assert_url_changed(outcome, "missing part");
+        assert_eq!(kept.url, recorded_url);
+
+        // Empty (`.part` holds bytes but the record claims no progress).
+        std::fs::write(&part, vec![0u8; 32]).unwrap();
+        let record = base_record();
+        let (kept, outcome) = classify(
+            record,
+            &requested_url,
+            &info(100),
+            &PartialConfig::default(),
+            None,
+            &fd,
+            fresh_record,
+        )
+        .await;
+        assert_url_changed(outcome, "empty record progress");
+        assert_eq!(kept.url, recorded_url);
+
+        // Short `.part` (truncated).
+        std::fs::write(&part, vec![0u8; 16]).unwrap();
+        let mut record = base_record();
+        record.set_progress(vec![0..64]);
+        let (kept, outcome) = classify(
+            record,
+            &requested_url,
+            &info(100),
+            &PartialConfig::default(),
+            None,
+            &fd,
+            fresh_record,
+        )
+        .await;
+        assert_url_changed(outcome, "short part");
+        assert_eq!(kept.url, recorded_url);
+
+        // Unanswered range probe.
+        std::fs::write(&part, vec![0u8; 64]).unwrap();
+        let mut unknown = info(100);
+        unknown.range_probe = RangeProbe::Unknown;
+        let mut record = base_record();
+        record.set_progress(vec![0..64]);
+        let (kept, outcome) = classify(
+            record,
+            &requested_url,
+            &unknown,
+            &PartialConfig::default(),
+            None,
+            &fd,
+            fresh_record,
+        )
+        .await;
+        assert_url_changed(outcome, "unknown probe");
+        assert_eq!(kept.url, recorded_url);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Forced` and `Resume` must both refuse a URL change without rewriting
+    /// the recorded URL in the `.fd`, whatever the `.part`/probe state.
+    #[tokio::test]
+    async fn url_changed_is_not_overwritten_by_forced_or_resume_start() {
+        let dir = temp_dir("url_changed_refuse");
+        let (addr, _hits) = capture_server().await;
+        let requested = Url::parse(&format!("http://{addr}/requested.bin")).unwrap();
+        let recorded_url = Url::parse(&format!("http://{addr}/recorded.bin")).unwrap();
+        let fd = dir.join("requested.bin.fd");
+        let part = crate::utils::part_path(&fd);
+        std::fs::write(&part, vec![0u8; 64]).unwrap();
+
+        let mut recorded = Record::new(recorded_url.clone(), PartialConfig::default());
+        recorded.size = 1024;
+        recorded.etag = Some("etag-test".into());
+        recorded.set_progress(vec![0..64]);
+        recorded.store(&fd).await.unwrap();
+
+        for mode in [crate::StartMode::Forced, crate::StartMode::Resume] {
+            let caller = PartialConfig {
+                proxy: Some(fast_down::Proxy::No),
+                ..PartialConfig::default()
+            };
+            let (tx, rx) = crate::create_channel();
+            let ready = State::at_path(requested.clone(), fd.clone(), caller)
+                .build(&tx)
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    ready.outcome,
+                    ResumeOutcome::Mismatch(StateError::UrlChanged { .. })
+                ),
+                "precondition: URL change must be reported, got {:?}",
+                ready.outcome
+            );
+            assert_eq!(ready.record.url, recorded_url);
+            let ctx = crate::Ctx::new();
+            let handle = ready.start(mode, tx, &ctx);
+            let mut resume_error = false;
+            let mut terminal = None;
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while let Ok(event) = rx.recv().await {
+                    match event {
+                        crate::Event::ResumeError(StateError::UrlChanged { .. }) => {
+                            resume_error = true;
+                        }
+                        crate::Event::Terminated(reason) => {
+                            terminal = Some(reason);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("a refused start must terminate");
+            assert!(resume_error, "{mode:?} must report UrlChanged");
+            assert_eq!(
+                terminal,
+                Some(crate::TerminationReason::Failed),
+                "{mode:?} must fail rather than overwrite the state"
+            );
+            assert_eq!(
+                Record::load(&fd).await.unwrap().url,
+                recorded_url,
+                "{mode:?} must leave the recorded URL on disk"
+            );
+            handle.await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An unpinned resume reads the record after the prefetch; the recorded
+    /// `cookie_store = true` must still produce an enabled store for the
+    /// download even though the prefetch ran with the caller's disabled one.
+    #[tokio::test]
+    async fn unpinned_resume_enables_the_cookie_store_the_final_config_asks_for() {
+        let dir = temp_dir("unpinned_cookie_enable");
+        let (addr, _hits) = capture_server().await;
+        let url = Url::parse(&format!("http://{addr}/video.bin")).unwrap();
+        let fd = dir.join("out.bin.fd");
+        let part = crate::utils::part_path(&fd);
+        std::fs::write(&part, vec![0u8; 64]).unwrap();
+
+        let mut recorded = Record::new(
+            url.clone(),
+            PartialConfig {
+                filename: Some("out.bin".into()),
+                parse_filename: Some(false),
+                cookie_store: Some(true),
+                ..PartialConfig::default()
+            },
+        );
+        recorded.size = 1024;
+        recorded.etag = Some("etag-test".into());
+        recorded.set_progress(vec![0..64]);
+        recorded.store(&fd).await.unwrap();
+
+        let caller = PartialConfig {
+            save_dir: Some(dir.clone()),
+            filename: Some("out.bin".into()),
+            parse_filename: Some(false),
+            proxy: Some(fast_down::Proxy::No),
+            ..PartialConfig::default()
+        };
+        let (tx, _rx) = crate::create_channel();
+        let ready = State::new(url, caller).build(&tx).await.unwrap();
+        assert!(
+            matches!(ready.outcome, ResumeOutcome::Resumable),
+            "precondition: the seeded pair should be resumable, got {:?}",
+            ready.outcome
+        );
+        assert_eq!(ready.record.config.cookie_store, Some(true));
+        assert!(
+            ready.cookie_store.is_enabled(),
+            "the download must enable the cookie jar the final config asks for"
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// An unpinned resume probe temporarily enables a cookie jar so a recorded
+    /// `cookie_store = true` can benefit from cookies collected before the
+    /// `.fd` is read. When the final configuration leaves cookies disabled, that
+    /// temporary jar (and every cookie it collected) must be discarded.
+    #[tokio::test]
+    async fn unpinned_probe_discards_temporary_cookie_jar_when_final_config_disables_cookies() {
+        let dir = temp_dir("unpinned_cookie_discard");
+        let (addr, _hits) = capture_server().await;
+        let url = Url::parse(&format!("http://{addr}/video.bin")).unwrap();
+        let caller = PartialConfig {
+            save_dir: Some(dir.clone()),
+            filename: Some("out.bin".into()),
+            parse_filename: Some(false),
+            proxy: Some(fast_down::Proxy::No),
+            ..PartialConfig::default()
+        };
+        assert!(
+            !caller.clone().build().cookie_store,
+            "the caller leaves cookies disabled by default"
+        );
+        let (tx, _rx) = crate::create_channel();
+        let ready = State::new(url, caller).build(&tx).await.unwrap();
+        assert!(
+            matches!(ready.outcome, ResumeOutcome::Fresh),
+            "precondition: no .fd exists, got {:?}",
+            ready.outcome
+        );
+        assert!(
+            !ready.cookie_store.is_enabled(),
+            "the temporary probe jar must be discarded when the final config disables cookies"
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A pinned probe may use the recorded `cookie_store = true`, but a fresh
+    /// fallback rebuilds the final config from the caller's layer (disabled):
+    /// the download must then receive a disabled store, not the probe's jar.
+    #[tokio::test]
+    async fn pinned_fresh_fallback_disables_the_cookie_store_when_the_final_config_does() {
+        let dir = temp_dir("pinned_cookie_fresh_disable");
+        let (addr, _hits) = capture_server().await;
+        let url = Url::parse(&format!("http://{addr}/video.bin")).unwrap();
+        let fd = dir.join("video.bin.fd");
+
+        let mut recorded = Record::new(
+            url.clone(),
+            PartialConfig {
+                cookie_store: Some(true),
+                ..PartialConfig::default()
+            },
+        );
+        recorded.size = 1024;
+        recorded.etag = Some("etag-test".into());
+        recorded.set_progress(vec![0..64]);
+        recorded.store(&fd).await.unwrap();
+
+        let caller = PartialConfig {
+            proxy: Some(fast_down::Proxy::No),
+            ..PartialConfig::default()
+        };
+        let (tx, _rx) = crate::create_channel();
+        let ready = State::at_path(url, fd, caller).build(&tx).await.unwrap();
+        assert!(
+            matches!(ready.outcome, ResumeOutcome::Fresh),
+            "precondition: a missing part must fall back to fresh, got {:?}",
+            ready.outcome
+        );
+        assert_ne!(
+            ready.record.config.cookie_store,
+            Some(true),
+            "the fresh record comes from the caller layer, which disables cookies"
+        );
+        assert!(
+            !ready.cookie_store.is_enabled(),
+            "the final disabled config must not hand the download the probe's jar"
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A pinned `.fd` owns the destination directory, and that directory must
+    /// reach `origin_config`, the persisted record and `Event::Start` too.
+    #[tokio::test]
+    async fn pinned_fd_directory_is_recorded_in_the_final_config_and_start_event() {
+        let dir = temp_dir("pinned_save_dir");
+        let (addr, _hits) = capture_server().await;
+        let url = Url::parse(&format!("http://{addr}/video.bin")).unwrap();
+        let fd = dir.join("out.fd");
+        let elsewhere = dir.join("elsewhere");
+        let caller = PartialConfig {
+            save_dir: Some(elsewhere),
+            filename: Some("out.bin".into()),
+            parse_filename: Some(false),
+            proxy: Some(fast_down::Proxy::No),
+            ..PartialConfig::default()
+        };
+        let (tx, rx) = crate::create_channel();
+        let ready = State::at_path(url, fd.clone(), caller)
+            .build(&tx)
+            .await
+            .unwrap();
+        assert_eq!(
+            ready.origin_config.save_dir.as_deref(),
+            Some(dir.as_path()),
+            "origin_config must carry the pinned directory"
+        );
+        assert_eq!(
+            ready.record.config.save_dir.as_deref(),
+            Some(dir.as_path()),
+            "the final record must carry the pinned directory"
+        );
+
+        let ctx = crate::Ctx::new();
+        let handle = ready.start(crate::StartMode::Auto, tx, &ctx);
+        let mut start_save_dir = None;
+        let mut stored_save_dir = None;
+        let mut terminal = None;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Ok(event) = rx.recv().await {
+                match event {
+                    crate::Event::Start { parsed_config, .. } => {
+                        start_save_dir = parsed_config.save_dir.clone();
+                        stored_save_dir = Some(
+                            Record::load(&fd)
+                                .await
+                                .expect("the starting .fd is persisted")
+                                .config
+                                .save_dir,
+                        );
+                        ctx.cancel();
+                    }
+                    crate::Event::Terminated(reason) => {
+                        terminal = Some(reason);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the started run must terminate after cancellation");
+        assert_eq!(
+            start_save_dir.as_deref(),
+            Some(dir.as_path()),
+            "Event::Start must report the actual output directory"
+        );
+        assert_eq!(
+            stored_save_dir.as_ref().and_then(Option::as_deref),
+            Some(dir.as_path()),
+            "the persisted record must keep the pinned directory"
+        );
+        assert!(
+            matches!(
+                handle.await,
+                crate::TerminationReason::Cancelled | crate::TerminationReason::Completed
+            ),
+            "the started run must terminate cleanly"
+        );
+        assert!(terminal.is_some());
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }
