@@ -49,11 +49,12 @@ const FILE_SIZE: usize = 5 * 1024 * 1024;
 /// Bytes served per throttled chunk, with a small sleep between chunks, so the
 /// download is slow enough for the cancel to land in the middle.
 const THROTTLE_CHUNK: usize = 64 * 1024;
-/// Delay between throttled chunks. Kept small so a full 5 MiB transfer still
-/// completes in well under a second: the throttle only needs to keep the
-/// in-flight window open long enough for a cancel to land (the first two
-/// chunks), not to make the whole download slow.
-const THROTTLE_MS: u64 = 2;
+/// Delay between throttled chunks. A full 5 MiB transfer still stays fast
+/// (about 1.6s), while the larger margin keeps a cancelled-download test's
+/// event loop from falling behind the engine under a loaded CI runner: the
+/// cancel has to land before the last bytes are written and renamed, not just
+/// before the test thread catches up with the already-queued progress events.
+const THROTTLE_MS: u64 = 20;
 
 type RespBody = BoxBody<Bytes, Infallible>;
 
