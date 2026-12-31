@@ -29,6 +29,19 @@ use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
 
+/// Default `User-Agent` sent by clients built by [`build_client`].
+///
+/// Some sites (for example Wikimedia) reject requests with no `User-Agent`, so
+/// the HTTP clients carry a descriptive product token naming this crate and its
+/// version together with the project URL. An explicit `User-Agent` supplied
+/// through the configured headers is kept as-is and is never overwritten by
+/// this default.
+pub const DEFAULT_USER_AGENT: &str = concat!(
+    "fast-down/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/fast-down/core)"
+);
+
 /// The cookies a client built by [`build_client`] keeps.
 ///
 /// A [`FastDownPuller`] shares one store across every client it builds, so a
@@ -186,15 +199,18 @@ fn build_client_inner(
     connect_timeout: Duration,
     credential_origin: Option<&Url>,
 ) -> Result<SmartRedirectClient, BuildClientError> {
-    // Without the TLS backend `reqwest` has no `danger_accept_invalid_certs` /
-    // `danger_accept_invalid_hostnames` at all, so the request cannot be honoured.
-    // Refusing beats silently validating the certificates the caller asked to
-    // skip: the mismatch would only surface as a failed handshake much later.
-    #[cfg(not(feature = "reqwest-tls"))]
-    if accept_invalid_certs || accept_invalid_hostnames {
-        return Err(BuildClientError::MissingFeature(
-            "accept_invalid_certs/accept_invalid_hostnames require the `reqwest-tls` feature",
-        ));
+    // The platform reqwest dependency always carries a TLS backend, so the
+    // builder's `danger_accept_invalid_certs` / `danger_accept_invalid_hostnames`
+    // controls are available whenever `reqwest` is compiled in.
+    // Some sites reject requests that carry no User-Agent (Wikimedia answers
+    // 403). Install a descriptive default unless the caller configured one;
+    // HeaderMap names are case-insensitive, so `-H User-Agent: ...` (or any
+    // casing) is preserved untouched.
+    if !headers.contains_key(header::USER_AGENT) {
+        headers.insert(
+            header::USER_AGENT,
+            HeaderValue::from_static(DEFAULT_USER_AGENT),
+        );
     }
     let managed = extract_managed_headers(&mut headers)?;
     // A content coding makes the body bytes something other than the resource's
@@ -707,8 +723,7 @@ impl FastDownPuller {
     ///
     /// # Errors
     /// Returns [`BuildClientError`] if the underlying HTTP client cannot be
-    /// rebuilt (invalid proxy, TLS setup failure, etc.), or if certificate
-    /// validation was disabled while the `reqwest-tls` feature is off.
+    /// rebuilt (invalid proxy, TLS setup failure, etc.).
     pub fn with_credential_origin(mut self, origin: &Url) -> Result<Self, BuildClientError> {
         let local_addr = next_local_addr(&self.available_ips, &self.turn);
         let client = build_client_inner(
@@ -1966,6 +1981,81 @@ mod tests {
             .expect("same-origin pull must send sensitive headers");
         drop(stream);
         same_dst.assert_async().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::significant_drop_tightening)]
+    async fn build_client_sends_default_user_agent() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/user-agent")
+            .match_header("user-agent", DEFAULT_USER_AGENT)
+            .with_status(200)
+            .with_header("content-length", "1")
+            .with_body("x")
+            .create_async()
+            .await;
+        let client = build_client(
+            HeaderMap::new(),
+            Proxy::No,
+            false,
+            false,
+            &CookieStore::new(false),
+            None,
+            10,
+            Duration::ZERO,
+        )
+        .expect("client must build");
+        let resp = client
+            .get(
+                Url::parse(&format!("{}/user-agent", server.url())).unwrap(),
+                None,
+            )
+            .send()
+            .await
+            .expect("the request must succeed");
+        assert!(resp.status().is_success());
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::significant_drop_tightening)]
+    async fn explicit_user_agent_overrides_default() {
+        let explicit = "custom-agent/1.0 (+https://example.com/bot)";
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/user-agent")
+            .match_header("user-agent", explicit)
+            .with_status(200)
+            .with_header("content-length", "1")
+            .with_body("x")
+            .create_async()
+            .await;
+        let mut headers = HeaderMap::new();
+        // Lower-case spelling proves the override is matched case-insensitively
+        // and the default does not replace or duplicate it.
+        headers.insert("user-agent", HeaderValue::from_static(explicit));
+        let client = build_client(
+            headers,
+            Proxy::No,
+            false,
+            false,
+            &CookieStore::new(false),
+            None,
+            10,
+            Duration::ZERO,
+        )
+        .expect("client must build");
+        let resp = client
+            .get(
+                Url::parse(&format!("{}/user-agent", server.url())).unwrap(),
+                None,
+            )
+            .send()
+            .await
+            .expect("the request must succeed");
+        assert!(resp.status().is_success());
+        mock.assert_async().await;
     }
 
     #[tokio::test]
