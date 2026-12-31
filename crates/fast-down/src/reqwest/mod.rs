@@ -1020,13 +1020,98 @@ mod tests {
         (pusher, path)
     }
 
-    /// Deterministic xorshift64 so a failing resize sequence can be replayed.
+    /// A latched gate that test-wrapped streams wait on before reading their
+    /// next chunk. Opening it wakes every waiter and lets later chunks through.
     #[cfg(feature = "file")]
-    fn next_rand(state: &mut u64) -> u64 {
-        *state ^= *state << 13;
-        *state ^= *state >> 7;
-        *state ^= *state << 17;
-        *state
+    #[derive(Clone, Default)]
+    struct TestGate {
+        state: Arc<std::sync::Mutex<TestGateState>>,
+    }
+
+    #[cfg(feature = "file")]
+    #[derive(Default)]
+    struct TestGateState {
+        open: bool,
+        waiters: Vec<std::task::Waker>,
+    }
+
+    #[cfg(feature = "file")]
+    impl TestGate {
+        fn open(&self) {
+            let waiters = {
+                let mut state = self.state.lock().unwrap();
+                state.open = true;
+                std::mem::take(&mut state.waiters)
+            };
+            for waker in waiters {
+                waker.wake();
+            }
+        }
+
+        async fn wait(&self) {
+            std::future::poll_fn(|cx| {
+                let mut state = self.state.lock().unwrap();
+                if state.open {
+                    std::task::Poll::Ready(())
+                } else {
+                    state.waiters.push(cx.waker().clone());
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+        }
+    }
+
+    /// Wraps a real [`HttpPuller`] so the test can hold an in-flight transfer
+    /// open while it resizes the pool. Each stream delivers its first chunk from
+    /// the live response body immediately, then waits on the gate before every
+    /// later read.
+    #[cfg(feature = "file")]
+    struct TestSlowHttpPuller {
+        inner: HttpPuller<Client>,
+        gate: TestGate,
+    }
+
+    #[cfg(feature = "file")]
+    impl Clone for TestSlowHttpPuller {
+        fn clone(&self) -> Self {
+            Self {
+                inner: self.inner.clone(),
+                gate: self.gate.clone(),
+            }
+        }
+    }
+
+    #[cfg(feature = "file")]
+    impl fast_pull::Puller for TestSlowHttpPuller {
+        type Error = <HttpPuller<Client> as fast_pull::Puller>::Error;
+        type Prefetched = <HttpPuller<Client> as fast_pull::Puller>::Prefetched;
+
+        async fn pull(
+            &mut self,
+            range: Option<&ProgressEntry>,
+            prefetched: Option<Self::Prefetched>,
+        ) -> PullResult<impl fast_pull::PullStream<Self::Error>, Self::Error> {
+            use futures::TryStreamExt as _;
+
+            let stream = fast_pull::Puller::pull(&mut self.inner, range, prefetched).await?;
+            let gate = self.gate.clone();
+            let gated = futures::stream::unfold(
+                (stream, gate, true),
+                |(mut stream, gate, first)| async move {
+                    if !first {
+                        gate.wait().await;
+                    }
+                    let item = match stream.try_next().await {
+                        Ok(Some(chunk)) => Ok(chunk),
+                        Ok(None) => return None,
+                        Err(error) => Err(error),
+                    };
+                    Some((item, (stream, gate, false)))
+                },
+            );
+            Ok(Box::pin(gated))
+        }
     }
 
     /// Repeatedly resize the worker pool while a real HTTP download streams
@@ -1036,11 +1121,18 @@ mod tests {
     /// they cannot observe how a resize interacts with live sockets, chunked
     /// transfer and page-cache writes. This drives all three at once and checks
     /// the bytes that actually reached the disk.
+    ///
+    /// The transfer is held open deterministically by [`TestSlowHttpPuller`]:
+    /// the first chunk proves bytes are already flowing through a live socket
+    /// into the mapping, then every stream blocks before its next read while
+    /// the event loop drives a fixed sequence of pool sizes and waits for each
+    /// growth to start pulling before continuing. Once the sequence completes
+    /// the gate opens and the rest of the download drains.
     #[cfg(feature = "file")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::too_many_lines)]
     async fn test_concurrent_download_thread_churn_preserves_all_bytes() {
         use std::collections::BTreeSet;
-        use std::sync::atomic::{AtomicU64, Ordering};
 
         let mock_data = build_mock_data(4 * 1024 * 1024);
         let mut server = mockito::Server::new_async().await;
@@ -1050,11 +1142,15 @@ mod tests {
         let size = mock_data.len() as u64;
         let (pusher, path) = temp_mmap_target("churn", size).await;
 
-        let puller = HttpPuller::new(
-            Arc::new(format!("{}/churn", server.url()).parse().unwrap()),
-            client,
-            FileId::default(),
-        );
+        let gate = TestGate::default();
+        let puller = TestSlowHttpPuller {
+            inner: HttpPuller::new(
+                Arc::new(format!("{}/churn", server.url()).parse().unwrap()),
+                client,
+                FileId::default(),
+            ),
+            gate: gate.clone(),
+        };
         #[allow(clippy::single_range_in_vec_init)]
         let download_chunks = vec![0..size];
         // Start with a single worker so growth has somewhere to go, and keep
@@ -1076,48 +1172,78 @@ mod tests {
             },
         );
 
-        let written = Arc::new(AtomicU64::new(0));
-        let churner = result.clone();
-        let probe = written.clone();
-        let churn = tokio::spawn(async move {
-            let mut state = 0x2545_F491_4F6C_DD1D_u64;
-            let mut seen = BTreeSet::new();
-            let mut inflight = 0usize;
-            // Track the transfer instead of resizing a fixed number of times: a
-            // fixed count would drain long before the download does and only
-            // exercise the idle pool.
-            for _ in 0..3000 {
-                let done = probe.load(Ordering::Relaxed);
-                if done >= size {
-                    break;
-                }
-                if done > 0 {
-                    inflight += 1;
-                }
-                let threads = usize::try_from(next_rand(&mut state) % 8 + 1).unwrap();
-                seen.insert(threads);
-                churner.set_threads(threads);
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            // Leave a healthy pool behind so the remaining ranges drain.
-            churner.set_threads(8);
-            (seen, inflight)
-        });
-
+        // Pool sizes to drive after the first chunk has been written; the 3 is
+        // a shrink that is immediately followed by growth back to 8.
+        let stages = [2usize, 4, 7, 3, 8];
+        let mut next_stage = 0usize;
+        let mut waiting_for_pulling: Option<usize> = None;
+        let mut churn_started = false;
+        let mut gate_opened = false;
+        let mut seen = BTreeSet::new();
+        let mut inflight = 0usize;
+        let mut written = 0u64;
         let mut pulling_total = 0usize;
         let mut push_progress: Vec<ProgressEntry> = Vec::new();
-        while let Ok(e) = result.event_chain().recv().await {
-            match e {
+        loop {
+            let event =
+                match tokio::time::timeout(Duration::from_secs(30), result.event_chain().recv())
+                    .await
+                {
+                    Ok(Ok(event)) => event,
+                    Ok(Err(_)) => break,
+                    Err(elapsed) => {
+                        panic!("download stalled while churning the worker pool: {elapsed:?}")
+                    }
+                };
+            match event {
                 Event::Pulling(_) => pulling_total += 1,
                 Event::PushProgress(p) => {
-                    written.fetch_add(p.end - p.start, Ordering::Relaxed);
+                    written = written.saturating_add(p.end - p.start);
                     push_progress.merge_progress(p);
+                    if written > 0 {
+                        churn_started = true;
+                    }
                 }
                 _ => {}
             }
+            if !churn_started {
+                continue;
+            }
+            if waiting_for_pulling.is_some_and(|target| pulling_total >= target) {
+                waiting_for_pulling = None;
+            }
+            while waiting_for_pulling.is_none() && next_stage < stages.len() {
+                let threads = stages[next_stage];
+                seen.insert(threads);
+                // Every stage runs after the first bytes were written, so each
+                // resize lands while the transfer is in flight.
+                inflight += 1;
+                result.set_threads(threads);
+                next_stage += 1;
+                // Growth must actually start new workers before the next stage.
+                // The 7-worker stage proves real growth; the shrink-then-8 stage
+                // waits for at least one worker from the new growth.
+                let target = match next_stage {
+                    1 => 2,
+                    2 => 4,
+                    3 => 7,
+                    4 => pulling_total,
+                    _ => pulling_total + 1,
+                };
+                if target > pulling_total {
+                    waiting_for_pulling = Some(target);
+                }
+            }
+            if next_stage == stages.len() && waiting_for_pulling.is_none() && !gate_opened {
+                gate.open();
+                gate_opened = true;
+            }
         }
-        let (seen, inflight) = churn.await.unwrap();
 
+        assert!(
+            gate_opened,
+            "the transfer never reached the point where the gate opened"
+        );
         // Without these the test silently degrades into a plain download the
         // moment resizing stops taking effect.
         assert!(
