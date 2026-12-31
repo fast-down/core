@@ -20,14 +20,39 @@ pub(super) fn redacted_url(url: &Url) -> String {
     cleaned.to_string()
 }
 
+/// Keep only the fixed error-category prefix of a parser message, never a
+/// dynamic value.
+///
+/// TOML's deserialization errors embed the offending value inside quoted or
+/// backtick-delimited text (for example `invalid type: string "Bearer secret",
+/// expected a map` or `unknown variant ..., expected one of ...`), and a
+/// damaged `.fd` can put credentials in those positions. A value containing a
+/// stray quote or backtick could close that delimiter early, so treating paired
+/// delimiters as safe still leaks whatever follows the injected delimiter.
+/// Instead the message is cut before the first quote, backtick or line break:
+/// only the fixed category words before any value survive, and the line/column
+/// location comes from [`decode_summary`] separately. The crate's own
+/// deserializers likewise never interpolate raw field text.
+fn sanitize_decode_message(message: &str) -> String {
+    let end = message
+        .find(['"', '\'', '`', '\n', '\r'])
+        .unwrap_or(message.len());
+    let mut out = String::with_capacity(end);
+    for c in message[..end].chars() {
+        out.push(if c.is_control() { ' ' } else { c });
+    }
+    out.trim_end().to_string()
+}
+
 /// A one-line, input-free description of a TOML decode error.
 ///
 /// `toml::de::Error`'s own `Display` prints the offending source line, which
 /// can contain credentials from a damaged `.fd` (headers, a presigned URL).
-/// Only the location header and the parser's message are safe to show.
+/// Only the location header and a sanitized parser message are safe to show.
 fn decode_summary(error: &toml::de::Error) -> String {
     let rendered = error.to_string();
-    let message = error.message().replace(['\n', '\r'], " ");
+    let message = sanitize_decode_message(error.message());
+    let message = message.trim();
     let location = rendered
         .lines()
         .next()
@@ -35,7 +60,7 @@ fn decode_summary(error: &toml::de::Error) -> String {
     match location {
         Some(location) if !message.is_empty() => format!("{location}: {message}"),
         Some(location) => location.to_string(),
-        None => message,
+        None => message.to_string(),
     }
 }
 
@@ -57,8 +82,9 @@ pub enum StateError {
     /// The `.fd` contents are not valid TOML.
     ///
     /// The stored [`toml::de::Error`] is kept for API compatibility, but
-    /// `Debug`/`Display` only show its location and message (never the source
-    /// line) and [`std::error::Error::source`] returns `None` for it.
+    /// `Debug`/`Display` only show its location and a sanitized error category
+    /// (never the source line or dynamic values), and
+    /// [`std::error::Error::source`] returns `None` for it.
     Decode(toml::de::Error),
     /// The record could not be serialized to TOML.
     Encode(toml::ser::Error),
@@ -468,6 +494,101 @@ mod tests {
             }
             assert!(rendered.contains("example.com/a.bin"), "{rendered}");
             assert!(rendered.contains("example.com/b.bin"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn decode_errors_redact_values_in_type_and_custom_messages() {
+        let cases = [
+            (
+                "headers type",
+                "url = \"https://example.com/f\"\n[config]\nheaders = \"Bearer header-secret\"\n",
+                "header-secret",
+                "invalid type",
+            ),
+            (
+                "proxy type",
+                "url = \"https://example.com/f\"\n[config]\nproxy = \"http://user:proxy-secret@example.com:8080\"\n",
+                "proxy-secret",
+                "unknown variant",
+            ),
+            (
+                "downloaded_chunk",
+                "url = \"https://example.com/f\"\n[config]\ndownloaded_chunk = \"token secret-range\"\n",
+                "secret-range",
+                "invalid range",
+            ),
+        ];
+        for (name, text, secret, category) in cases {
+            let toml_error =
+                toml::from_str::<crate::Record>(text).expect_err("damaged .fd must fail to decode");
+            let error = StateError::Decode(toml_error);
+            let display = error.to_string();
+            let debug = format!("{error:?}");
+            for rendered in [&display, &debug] {
+                assert!(
+                    !rendered.contains(secret),
+                    "{name} leaked {secret}: {rendered}"
+                );
+                assert!(
+                    !rendered.contains("user"),
+                    "{name} leaked a URL userinfo: {rendered}"
+                );
+                assert!(
+                    rendered.contains(category),
+                    "{name} lost its error category: {rendered}"
+                );
+                assert!(
+                    rendered.contains("line "),
+                    "{name} lost its line/column location: {rendered}"
+                );
+            }
+        }
+    }
+
+    /// A backtick inside a field value can close the backticked span early.
+    /// Truncating at the first delimiter keeps the category and location while
+    /// hiding everything after the injected backtick, whether it came from a
+    /// custom range error or serde's unknown-variant message.
+    #[test]
+    fn decode_errors_cannot_be_bypassed_with_backtick_injection() {
+        let cases = [
+            (
+                "downloaded_chunk backtick",
+                "url = \"https://example.com/f\"\n[config]\ndownloaded_chunk = \"0-1`SECRET\"\n",
+                "invalid range",
+            ),
+            (
+                "proxy backtick",
+                "url = \"https://example.com/f\"\n[config]\nproxy = \"http://example.com:8080`SECRET\"\n",
+                "unknown variant",
+            ),
+            (
+                "write_method backtick",
+                "url = \"https://example.com/f\"\n[config]\nwrite_method = \"Mmap`SECRET\"\n",
+                "unknown variant",
+            ),
+        ];
+        for (name, text, category) in cases {
+            let toml_error =
+                toml::from_str::<crate::Record>(text).expect_err("damaged .fd must fail to decode");
+            let error = StateError::Decode(toml_error);
+            let display = error.to_string();
+            let debug = format!("{error:?}");
+            for rendered in [&display, &debug] {
+                assert!(
+                    !rendered.contains("SECRET"),
+                    "{name} leaked injected text: {rendered}"
+                );
+                assert!(
+                    rendered.contains(category),
+                    "{name} lost its error category: {rendered}"
+                );
+                assert!(
+                    rendered.contains("line "),
+                    "{name} lost its line/column location: {rendered}"
+                );
+            }
         }
     }
 

@@ -6,7 +6,7 @@ use std::{
     fmt,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -142,7 +142,12 @@ impl Record {
     pub fn validate(&self, info: &UrlInfo) -> Result<(), StateError> {
         let local_file_id = self.file_id();
         let recorded_end = self.recorded_end();
-        let progress_fits = recorded_end <= info.size;
+        // A remote size of 0 cannot say how large the resource is: it is either
+        // a real empty file or a response that declared no length. Rejecting
+        // recorded progress on that reading would make an interrupted
+        // unknown-size download permanently unvalidatable, so only a known
+        // positive size bounds the recorded ranges.
+        let progress_fits = info.size == 0 || recorded_end <= info.size;
         if self.size == info.size && local_file_id.matches(&info.file_id) && progress_fits {
             Ok(())
         } else {
@@ -237,14 +242,59 @@ impl Record {
     /// The `.fd` state of a freshly-started download, written before any bytes
     /// flow so an interruption can be resumed.
     ///
+    /// The blocking write runs on `spawn_blocking`, which keeps running after
+    /// the future is dropped (for example by a caller `timeout`/`select`). A
+    /// drop guard marks the write cancelled in that case, and the blocking
+    /// closure checks the mark under a lock before renaming its temporary file:
+    /// a cancelled store cleans the temporary file up and leaves the target
+    /// `.fd` untouched, so a stale snapshot cannot overwrite newer state.
+    ///
     /// # Errors
     /// Returns [`StateError::Encode`] when the record cannot be serialized, or
     /// [`StateError::Save`] when the file cannot be written.
     #[allow(clippy::result_large_err)]
-    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn store(&self, fd_path: &Path) -> Result<(), StateError> {
-        let text = toml::to_string_pretty(self)?;
-        atomic_replace(fd_path, text.as_bytes()).map_err(StateError::Save)?;
+        self.store_with_hook(fd_path, || {}).await
+    }
+
+    /// [`store`](Self::store) with a hook invoked by the blocking writer after
+    /// the temporary file is written and before the commit/rename check.
+    ///
+    /// Only used by tests to hold a store at the commit point while the future
+    /// is cancelled; production calls pass a no-op.
+    #[allow(clippy::result_large_err)]
+    async fn store_with_hook(
+        &self,
+        fd_path: &Path,
+        before_commit: impl FnOnce() + Send + 'static,
+    ) -> Result<(), StateError> {
+        let bytes = toml::to_string_pretty(self)?.into_bytes();
+        let path = fd_path.to_path_buf();
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let state = Arc::new(Mutex::new(StoreStateKind::Pending));
+                // Dropped when the future completes or is cancelled. On drop
+                // while still pending it flips the state to `Cancelled`, which
+                // the blocking writer observes before renaming.
+                let guard = StoreCancelGuard(Arc::clone(&state));
+                let worker_state = Arc::clone(&state);
+                let outcome = handle
+                    .spawn_blocking(move || {
+                        atomic_replace_with_hook(&path, &bytes, Some(&worker_state), before_commit)
+                    })
+                    .await
+                    .map_err(|error| StateError::Save(std::io::Error::other(error)))?;
+                drop(guard);
+                outcome.map_err(StateError::Save)?;
+            }
+            // No tokio runtime (for example a caller polling the future on a
+            // plain executor): fall back to the synchronous path so the public
+            // method never panics outside a runtime.
+            Err(_) => {
+                atomic_replace_with_hook(fd_path, &bytes, None, before_commit)
+                    .map_err(StateError::Save)?;
+            }
+        }
         Ok(())
     }
 
@@ -454,28 +504,72 @@ pub(super) fn same_resource(a: &Url, b: &Url) -> bool {
         && a.path() == b.path()
 }
 
-/// Atomically replace `path` with `bytes` via a temporary file in the same
-/// directory.
+/// State of one [`Record::store`] operation shared between the future's drop
+/// guard and the blocking writer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoreStateKind {
+    /// The future is still alive and the writer may commit.
+    Pending,
+    /// The writer has atomically committed to renaming its temporary file.
+    Committed,
+    /// The future was dropped before the commit; the writer must not rename.
+    Cancelled,
+}
+
+fn lock_store_state(state: &Mutex<StoreStateKind>) -> MutexGuard<'_, StoreStateKind> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Flips a still-pending store to `Cancelled` when the future is dropped.
+struct StoreCancelGuard(Arc<Mutex<StoreStateKind>>);
+
+impl Drop for StoreCancelGuard {
+    fn drop(&mut self) {
+        let mut state = lock_store_state(&self.0);
+        if *state == StoreStateKind::Pending {
+            *state = StoreStateKind::Cancelled;
+        }
+    }
+}
+
+/// The error a cancelled blocking store reports; the dropped future never
+/// observes it, but it must not rename the temporary file.
+fn cancelled_store_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Interrupted, "store cancelled")
+}
+
+/// Shared implementation for [`Record::store`] and its synchronous fallback.
 ///
-/// On Unix the temporary file is created with mode `0o600` so the `.fd` (which
-/// can carry credential headers, a presigned URL query and proxy credentials) is
-/// readable only by its owner from the moment it exists. A failure at any step
-/// removes the temporary file, leaving the previous state file untouched.
-fn atomic_replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// When `cancellation` is given, the writer checks it before creating the
+/// temporary file and, under the same lock the drop guard takes, before
+/// renaming: a cancelled store removes the temporary file and leaves `path`
+/// untouched. `before_commit` is a test hook run after the temporary file is
+/// written and before that check.
+fn atomic_replace_with_hook(
+    path: &Path,
+    bytes: &[u8],
+    cancellation: Option<&Mutex<StoreStateKind>>,
+    before_commit: impl FnOnce(),
+) -> std::io::Result<()> {
     use std::io::Write;
 
+    if let Some(state) = cancellation
+        && *lock_store_state(state) == StoreStateKind::Cancelled
+    {
+        return Err(cancelled_store_error());
+    }
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let name = path.file_name().map_or_else(
-        || "fd".to_string(),
-        |name| name.to_string_lossy().into_owned(),
-    );
+    // The temporary name must stay short regardless of the target file name:
+    // the output name is capped at 248 characters, and embedding it here would
+    // push the temporary component past the 255-byte limit on Unix and Windows.
+    // `create_new` below still guards against collisions.
     let mut last_collision = None;
     for _ in 0..16 {
         let unique = TEMP_FD_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(".{name}.{}.{unique}.tmp", std::process::id()));
+        let tmp = parent.join(format!(".fd-{}.{unique}.tmp", std::process::id()));
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -497,7 +591,30 @@ fn atomic_replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             Ok(())
         })();
         drop(file);
-        let result = written.and_then(|()| std::fs::rename(&tmp, path));
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error);
+        }
+        before_commit();
+        if let Some(state) = cancellation {
+            let mut guard = lock_store_state(state);
+            if *guard == StoreStateKind::Cancelled {
+                drop(guard);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(cancelled_store_error());
+            }
+            // Commit while holding the lock: a concurrent future drop waits for
+            // this lock and then sees `Committed`, so it cannot cancel a rename
+            // that has already begun.
+            *guard = StoreStateKind::Committed;
+            let result = std::fs::rename(&tmp, path);
+            drop(guard);
+            if result.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            return result;
+        }
+        let result = std::fs::rename(&tmp, path);
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -985,6 +1102,16 @@ mod tests {
     }
 
     #[test]
+    fn validate_accepts_progress_for_an_unknown_size_remote() {
+        let mut record = record_with(0, "e");
+        record.config.downloaded_chunk = Some(vec![0..64]);
+        assert!(
+            record.validate(&info(0, "e")).is_ok(),
+            "a size of 0 means unknown here, so it must not reject recorded progress"
+        );
+    }
+
+    #[test]
     fn is_complete_checks_coverage_of_zero_to_total() {
         let mut record = Record::new(url(), PartialConfig::default());
         record.config.downloaded_chunk = Some(vec![0..50, 50..100]);
@@ -1056,6 +1183,115 @@ mod tests {
         assert!(debug.contains("example.com/video.mp4"), "{debug}");
     }
 
+    /// A file name near the platform's 255-byte component limit must still be
+    /// stored and replaced; embedding the target name in the temporary name
+    /// would make the temporary component overflow even though the target is
+    /// legal.
+    #[tokio::test]
+    async fn store_supports_a_near_limit_file_name_and_replaces_it() {
+        let dir = std::env::temp_dir().join(format!("fd_record_longname_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = format!("{}.fd", "a".repeat(248));
+        let fd = dir.join(&name);
+
+        let record = record_with(100, "e");
+        record.store(&fd).await.unwrap();
+        let mut updated = record_with(200, "e");
+        updated.last_modified = Some("lm".into());
+        updated.store(&fd).await.unwrap();
+
+        let loaded = Record::load(&fd).await.unwrap();
+        assert_eq!(loaded.size, 200, "the second store replaces the first");
+        assert_eq!(loaded.last_modified.as_deref(), Some("lm"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cancelling (dropping) a `store` future while its blocking write is in
+    /// flight must not let the stale snapshot rename over the target after the
+    /// caller moved on to a newer state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_store_does_not_overwrite_the_target() {
+        let dir = std::env::temp_dir().join(format!("fd_record_cancel_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fd = dir.join("x.fd");
+        std::fs::write(&fd, b"newer state").unwrap();
+
+        let record = record_with(100, "stale-snapshot");
+        let path = fd.clone();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let handle = tokio::spawn(async move {
+            record
+                .store_with_hook(&path, move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                })
+                .await
+        });
+
+        // Wait until the blocking writer has written its temporary file and is
+        // paused at the commit point, then drop the future by aborting its task.
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the blocking writer must reach the commit point");
+        handle.abort();
+        let _ = handle.await;
+        let _ = release_tx.send(());
+        // Let the detached blocking closure observe the cancellation and clean up.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let leftovers: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+                .collect();
+            if leftovers.is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the cancelled store left temporary files behind: {leftovers:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert_eq!(
+            std::fs::read(&fd).unwrap(),
+            b"newer state",
+            "the cancelled store must not overwrite the target file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Even with a near-limit target name, a failed replacement leaves no
+    /// temporary file behind (the short temporary name is cleaned up).
+    #[tokio::test]
+    async fn store_cleans_up_a_long_name_temp_file_on_failure() {
+        let dir =
+            std::env::temp_dir().join(format!("fd_record_longname_fail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = format!("{}.fd", "b".repeat(248));
+        let fd = dir.join(&name);
+        // A non-empty directory at the target makes rename fail after the
+        // temporary file has been written.
+        std::fs::create_dir_all(fd.join("keep")).unwrap();
+        let err = record_with(100, "e")
+            .store(&fd)
+            .await
+            .expect_err("rename onto a directory fails");
+        assert!(matches!(err, StateError::Save(_)), "got {err:?}");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp file left behind: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn store_creates_fd_with_owner_only_permissions() {
@@ -1069,7 +1305,7 @@ mod tests {
         record.store(&fd).await.unwrap();
         let mode = std::fs::metadata(&fd).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, ".fd must be readable only by its owner");
-        let _ = std::fs::remove_dir_all(&dir).await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

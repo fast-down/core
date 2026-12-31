@@ -56,6 +56,11 @@ pub struct Ready {
     /// or the recorded URL when [`ResumeOutcome::Mismatch`] carries
     /// [`StateError::UrlChanged`], so the mismatch stays visible here.
     pub record: Record,
+    /// The URL the caller asked to resolve. Kept apart from `record.url`, which
+    /// may intentionally still hold the recorded URL on a `UrlChanged` mismatch:
+    /// a fresh fallback and the download pipeline must use the requested URL for
+    /// the new `.fd` and for cross-origin header scoping.
+    pub(crate) requested_url: url::Url,
     /// `Some` when a known pair's location should be reused (resuming, a `.fd`
     /// whose `.part` is gone, a lone `.part` left by an interrupted run, or a
     /// pair found while resume was disabled); `None` when `start` must claim a
@@ -120,6 +125,10 @@ impl fmt::Debug for Ready {
         f.debug_struct("Ready")
             .field("origin_config", &self.origin_config)
             .field("record", &self.record)
+            .field(
+                "requested_url",
+                &super::error::redacted_url(&self.requested_url),
+            )
             .field("fd_path", &self.fd_path)
             .field("final_path", &self.final_path)
             .field("info", &self.info)
@@ -166,6 +175,7 @@ impl Ready {
         crate::engine::run(
             crate::engine::PreparedRun {
                 record: self.record,
+                requested_url: self.requested_url,
                 origin_config: self.origin_config,
                 fd_path: self.fd_path,
                 final_path: self.final_path,
