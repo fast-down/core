@@ -106,6 +106,7 @@ impl CookieStore {
     ///
     /// A store created with [`new(false)`](Self::new) ignores the headers, and
     /// without the `cookie-store` feature this is always a no-op.
+    #[cfg_attr(not(feature = "cookie-store"), allow(clippy::missing_const_for_fn))]
     pub fn store_response_cookies(&self, url: &Url, headers: &HeaderMap) {
         #[cfg(feature = "cookie-store")]
         if let Some(jar) = &self.jar {
