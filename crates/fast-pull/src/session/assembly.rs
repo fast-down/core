@@ -298,8 +298,11 @@ mod tests {
         ));
 
         let (pull_dropped_tx, pull_dropped_rx) = tokio::sync::oneshot::channel();
+        // Build the flag before spawning and move it into the task so it drops
+        // even if the task is aborted before its first poll.
+        let pull_flag = DropFlag(Some(pull_dropped_tx));
         let pull_handle = tokio::spawn(async move {
-            let _flag = DropFlag(Some(pull_dropped_tx));
+            let _flag = pull_flag;
             std::future::pending::<()>().await;
         });
         let push_handle = tokio::spawn(std::future::pending::<()>());
