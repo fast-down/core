@@ -39,6 +39,7 @@ const FILE_SIZE: usize = 1024 * 1024;
 const PARTIAL: u64 = FILE_SIZE as u64 / 2;
 type RespBody = BoxBody<Bytes, Infallible>;
 
+#[allow(clippy::struct_excessive_bools)]
 struct FileData {
     body: Vec<u8>,
     etag: String,
@@ -57,6 +58,11 @@ struct FileData {
     /// When set, every request that asks for a `Range` fails with a `500`: the
     /// range probe can never learn whether ranges are supported.
     fail_ranges: bool,
+    /// When set, every request that asks for a `Range` is refused with `416`,
+    /// as a zero-byte resource or a server with no range support does.
+    reject_ranges_416: bool,
+    /// When set, every response is this bodyless success status (`204`/`205`).
+    empty_status: Option<u16>,
 }
 
 #[derive(Clone)]
@@ -114,7 +120,20 @@ async fn handle(
     let stall = data.stall;
     let session = data.session;
     let fail_ranges = data.fail_ranges;
+    let reject_ranges_416 = data.reject_ranges_416;
+    let empty_status = data.empty_status;
     drop(data);
+
+    if let Some(status) = empty_status {
+        let status = StatusCode::from_u16(status).expect("valid empty status");
+        let body = Response::builder()
+            .status(status)
+            .header(ETAG, etag.as_str())
+            .header(LAST_MODIFIED, last_modified.as_str())
+            .body(http_body_util::Full::new(Bytes::new()).boxed())
+            .expect("empty success");
+        return Ok(body);
+    }
 
     let range = req
         .headers()
@@ -129,6 +148,14 @@ async fn handle(
             .status(StatusCode::INTERNAL_SERVER_ERROR)
             .body(http_body_util::Full::new(Bytes::new()).boxed())
             .expect("500"));
+    }
+    if reject_ranges_416 && range.is_some() {
+        return Ok(Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .header(CONTENT_RANGE, format!("bytes */{total}"))
+            .header(CONTENT_LENGTH, "0")
+            .body(http_body_util::Full::new(Bytes::new()).boxed())
+            .expect("416"));
     }
 
     // Range traffic must present the cookie the probe earned -- except the
@@ -301,6 +328,54 @@ async fn start_server_with(
             stall,
             session: None,
             fail_ranges: false,
+            reject_ranges_416: false,
+            empty_status: None,
+        })),
+        ranged_requests: Arc::new(AtomicU64::new(0)),
+        missing_session_requests: Arc::new(AtomicU64::new(0)),
+    };
+    let url = server.serve().await;
+    (server, url)
+}
+
+/// A server whose metadata request succeeds but whose ranged requests are
+/// always refused with `416`, as a zero-byte resource or no-range server does.
+async fn start_server_rejecting_ranges_416(body: Vec<u8>, etag: &str) -> (TestServer, String) {
+    let server = TestServer {
+        data: Arc::new(RwLock::new(FileData {
+            body,
+            etag: etag.to_string(),
+            last_modified: "Wed, 21 Oct 2026 07:28:00 GMT".to_string(),
+            supports_range: true,
+            throttle: None,
+            stall: false,
+            session: None,
+            fail_ranges: false,
+            reject_ranges_416: true,
+            empty_status: None,
+        })),
+        ranged_requests: Arc::new(AtomicU64::new(0)),
+        missing_session_requests: Arc::new(AtomicU64::new(0)),
+    };
+    let url = server.serve().await;
+    (server, url)
+}
+
+/// A server that answers every request with a terminal bodyless success status
+/// (`204 No Content` / `205 Reset Content`).
+async fn start_server_empty_status(status: u16) -> (TestServer, String) {
+    let server = TestServer {
+        data: Arc::new(RwLock::new(FileData {
+            body: Vec::new(),
+            etag: "empty".to_string(),
+            last_modified: "Wed, 21 Oct 2026 07:28:00 GMT".to_string(),
+            supports_range: false,
+            throttle: None,
+            stall: false,
+            session: None,
+            fail_ranges: false,
+            reject_ranges_416: false,
+            empty_status: Some(status),
         })),
         ranged_requests: Arc::new(AtomicU64::new(0)),
         missing_session_requests: Arc::new(AtomicU64::new(0)),
@@ -322,6 +397,8 @@ async fn start_server_failing_probe(body: Vec<u8>, etag: &str) -> (TestServer, S
             stall: false,
             session: None,
             fail_ranges: true,
+            reject_ranges_416: false,
+            empty_status: None,
         })),
         ranged_requests: Arc::new(AtomicU64::new(0)),
         missing_session_requests: Arc::new(AtomicU64::new(0)),
@@ -444,6 +521,142 @@ async fn fresh_download_completes_and_renames() {
     assert!(
         !final_path.with_added_extension("fd").exists(),
         "the .fd is removed once the file lands"
+    );
+}
+
+/// A zero-byte `200 OK` resource whose `Range: bytes=0-0` probe is answered
+/// with `416` must build a zero-byte task and complete, not fail the prefetch.
+/// The probe is tried once and the download reuses the metadata response.
+#[tokio::test(flavor = "multi_thread")]
+async fn zero_byte_200_with_416_probe_completes() {
+    let (server, url) = start_server_rejecting_ranges_416(Vec::new(), "v0").await;
+    let dir = temp_dir("zero_416");
+
+    let (tx, rx) = create_channel();
+    let ctx = Ctx::new();
+    let ready = State::new(Url::parse(&url).unwrap(), make_config(&dir))
+        .build(&tx)
+        .await
+        .expect("a 416 probe must not fail a zero-byte prefetch");
+    assert_eq!(ready.info.size, 0);
+    assert!(!ready.info.fast_download);
+    assert_eq!(ready.info.range_probe, fast_down::RangeProbe::Unsupported);
+    let final_path = ready.final_path.clone();
+
+    let drain = tokio::spawn(run_to_end(rx));
+    let _handle = ready.start(StartMode::Auto, tx, &ctx);
+    assert_eq!(drain.await.unwrap(), TerminationReason::Completed);
+    assert_eq!(
+        tokio::fs::metadata(&final_path).await.unwrap().len(),
+        0,
+        "the completed file must be zero bytes"
+    );
+    assert_eq!(
+        server.ranged_requests(),
+        1,
+        "the refused probe must not be retried"
+    );
+    assert!(!final_path.with_added_extension("fd").exists());
+}
+
+/// `204 No Content` and `205 Reset Content` are terminal empty success
+/// responses: they must build a zero-byte task and complete with a 0-byte file.
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_success_statuses_complete_with_a_zero_byte_file() {
+    for status in [204u16, 205] {
+        let (_server, url) = start_server_empty_status(status).await;
+        let dir = temp_dir(&format!("empty_{status}"));
+
+        let (tx, rx) = create_channel();
+        let ctx = Ctx::new();
+        let ready = State::new(Url::parse(&url).unwrap(), make_config(&dir))
+            .build(&tx)
+            .await
+            .unwrap_or_else(|e| panic!("HTTP {status} must build a zero-byte task: {e:?}"));
+        assert_eq!(ready.info.size, 0);
+        assert!(!ready.info.fast_download);
+        assert_eq!(ready.info.range_probe, fast_down::RangeProbe::Unsupported);
+        let final_path = ready.final_path.clone();
+
+        let drain = tokio::spawn(run_to_end(rx));
+        let _handle = ready.start(StartMode::Auto, tx, &ctx);
+        assert_eq!(drain.await.unwrap(), TerminationReason::Completed);
+        let got = tokio::fs::read(&final_path).await.expect("read final file");
+        assert!(got.is_empty(), "HTTP {status} must produce a 0-byte file");
+        assert!(!final_path.with_added_extension("fd").exists());
+    }
+}
+
+/// A non-empty resource whose server refuses the range probe with `416`
+/// falls back to the already-fetched whole-file response (single stream),
+/// tries the refused range only once, and downloads the full payload.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_416_probe_falls_back_to_single_stream() {
+    let payload: Vec<u8> = (0..FILE_SIZE).map(|i| (i % 251) as u8).collect();
+    let (server, url) = start_server_rejecting_ranges_416(payload.clone(), "v1").await;
+    let dir = temp_dir("probe_416");
+
+    let (tx, rx) = create_channel();
+    let ctx = Ctx::new();
+    let ready = State::new(Url::parse(&url).unwrap(), make_config(&dir))
+        .build(&tx)
+        .await
+        .expect("a 416 probe must fall back to single stream");
+    assert_eq!(ready.info.size, payload.len() as u64);
+    assert!(!ready.info.fast_download);
+    assert_eq!(ready.info.range_probe, fast_down::RangeProbe::Unsupported);
+    let final_path = ready.final_path.clone();
+
+    let drain = tokio::spawn(run_to_end(rx));
+    let _handle = ready.start(StartMode::Auto, tx, &ctx);
+    assert_eq!(drain.await.unwrap(), TerminationReason::Completed);
+    assert_eq!(tokio::fs::read(&final_path).await.unwrap(), payload);
+    assert_eq!(
+        server.ranged_requests(),
+        1,
+        "the fallback single-stream download must not issue more ranged requests"
+    );
+    assert!(!final_path.with_added_extension("fd").exists());
+}
+
+/// A genuine HTTP error status during metadata prefetch (404) still fails the
+/// build instead of being mistaken for an empty resource.
+#[tokio::test(flavor = "multi_thread")]
+async fn metadata_404_still_fails_the_build() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let io = TokioIo::new(stream);
+            let service = service_fn(|_req: Request<Incoming>| async {
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .header(CONTENT_LENGTH, "0")
+                        .body(BoxBody::new(Full::new(Bytes::new())))
+                        .expect("404"),
+                )
+            });
+            let _ = http1::Builder::new().serve_connection(io, service).await;
+        }
+    });
+    let url = format!("http://{addr}/missing");
+    let dir = temp_dir("metadata_404");
+    let (tx, _rx) = create_channel();
+    let err = State::new(Url::parse(&url).unwrap(), make_config(&dir))
+        .build(&tx)
+        .await
+        .expect_err("a 404 metadata response must fail the build");
+    assert!(
+        matches!(err, PlanError::Prefetch(_)),
+        "expected PlanError::Prefetch for 404, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("404"),
+        "the failure must name the 404 status: {err}"
     );
 }
 
@@ -2354,6 +2567,8 @@ async fn start_server_with_session(
             stall: false,
             session: Some(session),
             fail_ranges: false,
+            reject_ranges_416: false,
+            empty_status: None,
         })),
         ranged_requests: Arc::new(AtomicU64::new(0)),
         missing_session_requests: Arc::new(AtomicU64::new(0)),
