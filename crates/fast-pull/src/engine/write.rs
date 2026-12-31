@@ -426,10 +426,15 @@ mod tests {
         let token = CancellationToken::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
 
-        let stall_timeout = Duration::from_millis(100);
+        let stall_timeout = Duration::from_millis(500);
         // Let the session look idle for longer than the whole stall window, as
         // a slow sink does between two chunks.
-        std::thread::sleep(stall_timeout + Duration::from_millis(100));
+        std::thread::sleep(stall_timeout + Duration::from_millis(200));
+        let stamp_before = clock.stamp();
+        assert!(
+            clock.idle_at(std::time::Instant::now()) >= stall_timeout,
+            "the clock must look idle before the partial write"
+        );
 
         let pushes = Arc::new(AtomicUsize::new(0));
         let control = SessionControl::new(&tx, token.clone(), clock.clone(), stall_timeout);
@@ -452,12 +457,19 @@ mod tests {
                 }
             },
         );
+        let after_run = std::time::Instant::now();
 
         assert_eq!(pushes.load(Ordering::SeqCst), 1);
+        let stamp_after = clock.stamp();
+        assert!(
+            stamp_after > stamp_before,
+            "a partial write must advance the progress stamp: {stamp_after} <= {stamp_before}"
+        );
         // The stall timer judges a session stalled once the clock's idle time
         // reaches the timeout; the partial write must have moved the clock well
-        // inside that window.
-        let idle = clock.idle_at(std::time::Instant::now());
+        // inside that window. The sleeper part of the test is already past the
+        // window before the write, so only the beat can reset it.
+        let idle = clock.idle_at(after_run);
         assert!(
             idle < stall_timeout,
             "a partial write must beat the stall clock: idle {idle:?} >= {stall_timeout:?}",

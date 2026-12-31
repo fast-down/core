@@ -1477,24 +1477,39 @@ mod tests {
                 max_unproductive_pushes: 3,
             },
         );
-        let started = Instant::now();
+        // The `PushError` event is emitted right before the driver enters
+        // `Waiter::park` for the 60 s retry gap. Let it settle into the park so
+        // the abort below lands on a parked driver rather than racing the
+        // short path to `park`; the poll slice is 500 ms, so 50 ms is enough
+        // to enter the wait while leaving most of the slice ahead.
         let mut aborted = false;
+        let mut abort_started = None;
         timeout(Duration::from_secs(5), async {
             while let Ok(event) = result.event_chain().recv().await {
                 if matches!(event, Event::PushError(..)) && !aborted {
+                    sleep(Duration::from_millis(50)).await;
                     aborted = true;
+                    abort_started = Some(Instant::now());
                     result.abort();
                 }
             }
         })
         .await
         .expect("abort must wake a driver parked in the retry gap");
+        let closed_at = Instant::now();
         assert!(aborted, "the sink's first push must have failed");
         assert!(result.is_aborted());
+        let wake_budget = Duration::from_millis(250);
         assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "the parked driver must wake on abort without waiting for a poll slice, took {:?}",
-            started.elapsed()
+            wake_budget < PUSH_POLL,
+            "the wake budget must stay below the poll slice"
+        );
+        let wake_latency = closed_at
+            .saturating_duration_since(abort_started.expect("abort must have been recorded"));
+        assert!(
+            wake_latency < wake_budget,
+            "the parked driver must wake on abort without waiting for a poll slice, \
+             took {wake_latency:?} (abort to event stream close)"
         );
     }
 
@@ -1526,24 +1541,38 @@ mod tests {
                 max_unproductive_pushes: 0,
             },
         );
-        let started = Instant::now();
+        // The `FlushError` event is emitted right before the flush driver
+        // enters `Waiter::park` for the 60 s retry gap. Let it settle into the
+        // park so the abort lands after the driver has actually parked; 50 ms
+        // is well inside the 500 ms poll slice.
         let mut aborted = false;
+        let mut abort_started = None;
         timeout(Duration::from_secs(5), async {
             while let Ok(event) = result.event_chain().recv().await {
                 if matches!(event, Event::FlushError(_)) && !aborted {
+                    sleep(Duration::from_millis(50)).await;
                     aborted = true;
+                    abort_started = Some(Instant::now());
                     result.abort();
                 }
             }
         })
         .await
         .expect("abort must wake a driver parked in the flush retry gap");
+        let closed_at = Instant::now();
         assert!(aborted, "the sink's first flush must have failed");
         assert!(result.is_aborted());
+        let wake_budget = Duration::from_millis(250);
         assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "the parked flush driver must wake on abort without waiting for a poll slice, took {:?}",
-            started.elapsed()
+            wake_budget < PUSH_POLL,
+            "the wake budget must stay below the poll slice"
+        );
+        let wake_latency = closed_at
+            .saturating_duration_since(abort_started.expect("abort must have been recorded"));
+        assert!(
+            wake_latency < wake_budget,
+            "the parked flush driver must wake on abort without waiting for a poll slice, \
+             took {wake_latency:?} (abort to event stream close)"
         );
     }
 

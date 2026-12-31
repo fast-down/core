@@ -329,7 +329,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn spawning_the_supervisor_restarts_the_stall_window() {
-        let stall_timeout = Duration::from_millis(50);
+        let stall_timeout = Duration::from_millis(500);
         let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let token = CancellationToken::new();
         let clock = Arc::new(ProgressClock::new());
@@ -359,8 +359,13 @@ mod tests {
             .expect("a running session with a timeout has a deadline");
         let remaining = deadline.saturating_duration_since(Instant::now());
         assert!(
-            remaining > Duration::from_millis(5),
+            remaining > stall_timeout / 2,
             "setup time must not count against the stall window: remaining {remaining:?}"
+        );
+        assert!(
+            remaining <= stall_timeout,
+            "the restarted window must not exceed the configured stall timeout: \
+             remaining {remaining:?}"
         );
         assert_eq!(control.state(), SessionState::RUNNING);
         assert!(!token.is_cancelled());
