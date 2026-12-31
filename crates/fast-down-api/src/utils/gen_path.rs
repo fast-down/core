@@ -1,8 +1,11 @@
 use crate::{Config, utils::parse_filename_template};
 use fast_down::UrlInfo;
-use path_helper::{auto_ext, comparable, sanitize_filename, sanitize_path};
+use path_helper::{auto_ext, sanitize_filename, sanitize_path};
 use soft_canonicalize::soft_canonicalize;
-use std::{borrow::Cow, path::PathBuf};
+use std::{
+    borrow::Cow,
+    path::{Component, PathBuf},
+};
 use url::Url;
 
 pub fn gen_path(url: &Url, info: &UrlInfo, config: &Config) -> std::io::Result<PathBuf> {
@@ -29,21 +32,53 @@ pub fn gen_path_from_name(url: &Url, config: &Config) -> Option<std::io::Result<
 }
 
 fn gen_path_named(url: &Url, config: &Config, initial: &str) -> std::io::Result<PathBuf> {
-    let mut filename = checked_filename(initial)?;
     let mut save_dir = soft_canonicalize::soft_canonicalize(&config.save_dir)?;
-    if config.parse_filename && !config.filename.is_empty() {
-        let path = PathBuf::from(parse_filename_template(&config.filename, url, &filename));
-        if let Some(s) = path.file_name() {
-            filename = checked_filename(s.to_string_lossy().as_ref())?;
+    let filename = if config.parse_filename && !config.filename.is_empty() {
+        let expanded = parse_filename_template(&config.filename, url, initial);
+        let path = PathBuf::from(&expanded);
+        // The leaf must be a real name component: an expansion that is empty,
+        // `.` or `..` would otherwise silently fall back to the initial remote
+        // name or resolve to `save_dir` itself.
+        let leaf = match path.components().next_back() {
+            Some(Component::Normal(leaf)) => leaf.to_string_lossy().into_owned(),
+            _ => {
+                return Err(template_name_error(&config.filename, &expanded));
+            }
+        };
+        let filename = checked_filename(&leaf)?;
+        if let Some(parent_path) = path.parent() {
+            let cleaned_parent = sanitize_path(parent_path);
+            if !cleaned_parent.as_os_str().is_empty()
+                && let Ok(new_save_dir) = soft_canonicalize(save_dir.join(cleaned_parent))
+                && path_within(&new_save_dir, &save_dir)
+            {
+                save_dir = new_save_dir;
+            }
         }
-        if let Some(parent_path) = path.parent()
-            && let Ok(new_save_dir) = soft_canonicalize(save_dir.join(sanitize_path(parent_path)))
-            && comparable(&new_save_dir).starts_with(comparable(&save_dir))
-        {
-            save_dir = new_save_dir;
-        }
-    }
-    Ok(save_dir.join(&filename))
+        filename
+    } else {
+        // Fixed templates must not fail just because the remote supplied an
+        // empty initial name: only the branch that actually uses `initial`
+        // validates it.
+        checked_filename(initial)?
+    };
+    Ok(save_dir.join(filename))
+}
+
+/// Whether `path` is inside `base`, comparing case-insensitively on Windows and
+/// macOS (through the same normalization `path_key` uses).
+fn path_within(path: &std::path::Path, base: &std::path::Path) -> bool {
+    crate::utils::path_key(path).starts_with(crate::utils::path_key(base))
+}
+
+/// The configuration error for a template that expanded to no usable name.
+fn template_name_error(template: &str, expanded: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!(
+            "the output filename template {template:?} expanded to an unusable name {expanded:?}"
+        ),
+    )
 }
 
 /// Sanitize one output name and refuse a name that ends up naming nothing.
@@ -64,6 +99,12 @@ fn checked_filename(name: &str) -> std::io::Result<String> {
     let cleaned = sanitize_filename(name, 248);
     if cleaned.trim().is_empty() {
         return Err(blank_name(name));
+    }
+    if matches!(cleaned.as_str(), "." | "..") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("the output filename {name:?} names a directory"),
+        ));
     }
     Ok(cleaned)
 }
@@ -187,6 +228,34 @@ mod tests {
             !p.parent().unwrap().exists(),
             "gen_path must not touch the filesystem"
         );
+    }
+
+    #[tokio::test]
+    async fn template_that_expands_to_empty_dot_or_dotdot_is_refused() {
+        let dir = tempdir("template_bad_leaf");
+        let url = Url::parse("https://example.com/").unwrap();
+        let info = make_info("", None);
+        for template in ["{parent_path}", ".", "..", "a/..", "{file_ext}"] {
+            let cfg = make_config(&dir, template, true);
+            let err = gen_path(&url, &info, &cfg)
+                .expect_err("an empty/dot/dotdot template leaf must be refused");
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "template {template:?} must report InvalidInput: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fixed_template_does_not_fail_on_an_empty_remote_name() {
+        let dir = tempdir("template_empty_initial");
+        let url = Url::parse("https://example.com/").unwrap();
+        let info = make_info("", None);
+        let cfg = make_config(&dir, "{host}.bin", true);
+        let path = gen_path(&url, &info, &cfg)
+            .expect("a fixed template names the output without the remote name");
+        assert_eq!(path.file_name().unwrap(), "example.com.bin");
     }
 
     #[tokio::test]

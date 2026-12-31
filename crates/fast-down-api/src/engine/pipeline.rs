@@ -31,6 +31,10 @@ use tokio_util::sync::CancellationToken;
 ///   origins — the prefetch already strips them across an origin boundary, and
 ///   rebuilding the client on the target must not put them back.
 /// * `path` is the `.part` file to write; `tx` receives error events.
+/// * `pre_reported_invalid` names the headers the prefetch already reported as
+///   [`Event::InvalidHeader`] from its probe configuration (the caller's layer,
+///   plus the recorded layer when a pinned `.fd` was merged for the probe), so
+///   the merged config below does not report the same rejected header twice.
 ///
 /// The prefetched response is **not** stored in the puller: the caller passes it
 /// to the download entry point, which hands it to the one pull that starts at
@@ -48,16 +52,21 @@ pub async fn build_pipeline(
     tx: &Tx,
     token: &CancellationToken,
     cookie_store: CookieStore,
+    pre_reported_invalid: &[String],
 ) -> Option<Result<(FastDownPuller, BoxPusher), Event>> {
     token
         .run_until_cancelled(async move {
             // Report rejected headers here: this map is built from the run's
             // merged config, so it covers every header the download request
             // would carry (the prefetch probe only sees the caller's layer).
+            // Names the prefetch already reported from that caller layer are
+            // skipped, so one rejected header produces one event per run.
             let (headers, invalid) =
                 build_download_header(&config.headers, requested_url, &info.final_url);
             for name in invalid {
-                let _ = tx.send(Event::InvalidHeader(name));
+                if !pre_reported_invalid.iter().any(|seen| seen == &name) {
+                    let _ = tx.send(Event::InvalidHeader(name));
+                }
             }
             let puller = FastDownPuller::new(FastDownPullerOptions {
                 url: info.final_url.clone(),
@@ -178,6 +187,7 @@ mod tests {
             &tx,
             &token,
             CookieStore::default(),
+            &[],
         )
         .await;
         let Some(Err(event)) = built else {
@@ -186,6 +196,72 @@ mod tests {
         assert!(
             matches!(event, Event::BuildPusherError(_)),
             "expected BuildPusherError, got {event:?}"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A header the prefetch already reported from the caller's layer must not
+    /// be reported a second time when the pipeline sees the merged config; a
+    /// header only the merged layer carries is still reported once.
+    #[tokio::test]
+    async fn invalid_headers_already_reported_by_prefetch_are_not_repeated() {
+        let dir =
+            std::env::temp_dir().join(format!("fd_pipeline_invalid_header_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let path = dir.join("out.part");
+        tokio::fs::write(&path, b"").await.unwrap();
+
+        let url = url::Url::parse("https://example.com/file.bin").unwrap();
+        let info = UrlInfo {
+            size: 16,
+            raw_name: "file.bin".to_string(),
+            range_probe: fast_down::RangeProbe::Unsupported,
+            fast_download: false,
+            final_url: url.clone(),
+            file_id: fast_down::FileId::default(),
+            content_type: None,
+        };
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("Invalid Name".to_string(), "x".to_string());
+        headers.insert("Another Bad Name".to_string(), "y".to_string());
+        let config = Config {
+            headers: headers.into(),
+            ..Config::default()
+        };
+
+        // Prefetch reported "Invalid Name" from the caller's layer; the
+        // pipeline sees both names in the merged config and must only report
+        // the one not reported yet.
+        let (tx, rx) = create_channel();
+        let token = CancellationToken::new();
+        let built = build_pipeline(
+            &config,
+            &info,
+            &url,
+            &path,
+            &tx,
+            &token,
+            CookieStore::default(),
+            &["Invalid Name".to_string()],
+        )
+        .await;
+        assert!(
+            matches!(built, Some(Ok(_))),
+            "the pipeline must still build despite invalid headers"
+        );
+        drop(tx);
+        let mut reported = Vec::new();
+        while let Ok(event) = rx.recv().await {
+            if let Event::InvalidHeader(name) = event {
+                reported.push(name);
+            }
+        }
+        assert_eq!(
+            reported,
+            ["Another Bad Name"],
+            "only the header not already reported by the prefetch is emitted"
         );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;

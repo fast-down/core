@@ -3,8 +3,8 @@ use fast_down::{
     UrlInfo,
     fast_puller::{CookieStore, build_client},
     http::{Prefetch, PrefetchOptions},
+    reqwest::Response,
 };
-use reqwest::Response;
 use std::time::Duration;
 use url::Url;
 
@@ -30,6 +30,22 @@ const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 #[must_use]
 fn retry_wait(retry_after: Option<Duration>, gap: Duration) -> Duration {
     retry_after.map_or(gap, |server| server.min(MAX_RETRY_WAIT).max(gap))
+}
+
+/// Choose the local address for prefetch attempt `attempt` (0-based).
+///
+/// Retries rotate through `config.local_address` instead of always binding the
+/// first address, so a failing interface gets another one on the next attempt.
+#[must_use]
+const fn local_address_for_attempt(
+    addresses: &[std::net::IpAddr],
+    attempt: usize,
+) -> Option<std::net::IpAddr> {
+    if addresses.is_empty() {
+        None
+    } else {
+        Some(addresses[attempt % addresses.len()])
+    }
 }
 
 /// Resolve the remote file's metadata, retrying up to
@@ -68,27 +84,18 @@ pub async fn prefetch(
     tx: &Tx,
 ) -> Result<(UrlInfo, Response), PlanError> {
     let (headers, invalid) = build_header(&config.headers);
-    // The probe is the first request a run sends, and it only carries the
-    // caller's layer. A header rejected here is silently absent from every
-    // attempt, so report it now instead of leaving the caller with an
-    // unexplained 401/403 from a mistyped `Authorization`. The download
-    // pipeline reports the same names again from the fully merged
-    // configuration (which also covers headers read back from a `.fd`).
+    // The probe is the first request a run sends. A header rejected here is
+    // silently absent from every attempt, so report it now instead of leaving
+    // the caller with an unexplained 401/403 from a mistyped `Authorization`.
+    // This reports names from the prefetch configuration (which, for a pinned
+    // `.fd`, already includes recorded headers); the pipeline builds from the
+    // fully merged run configuration and must deduplicate against the names
+    // already reported here instead of emitting them a second time.
     for name in invalid {
         let _ = tx.send(Event::InvalidHeader(name));
     }
-    let client = build_client(
-        headers,
-        config.proxy.as_deref(),
-        config.accept_invalid_certs,
-        config.accept_invalid_hostnames,
-        cookie_store,
-        config.local_address.first().copied(),
-        config.max_redirects,
-        config.connect_timeout,
-    )
-    .map_err(PlanError::BuildClient)?;
     let mut retry_count = 0;
+    let mut attempt = 0usize;
     let options = PrefetchOptions::new(
         config.probe_timeout,
         config.prefetch_timeout,
@@ -96,6 +103,17 @@ pub async fn prefetch(
         config.probe_gap,
     );
     loop {
+        let client = build_client(
+            headers.clone(),
+            config.proxy.as_deref(),
+            config.accept_invalid_certs,
+            config.accept_invalid_hostnames,
+            cookie_store,
+            local_address_for_attempt(&config.local_address, attempt),
+            config.max_redirects,
+            config.connect_timeout,
+        )
+        .map_err(PlanError::BuildClient)?;
         match client.prefetch(url.clone(), options).await {
             Ok(t) => {
                 let _ = tx.send(Event::Prefetch(t.0.clone()));
@@ -103,6 +121,7 @@ pub async fn prefetch(
             }
             Err((e, t)) => {
                 retry_count += 1;
+                attempt += 1;
                 if retry_count >= config.retry_times {
                     return Err(PlanError::Prefetch(e));
                 }
@@ -341,7 +360,7 @@ mod tests {
             proxy: Proxy::No,
             retry_times: 1,
             retry_gap: Duration::ZERO,
-            headers,
+            headers: headers.into(),
             ..Config::default()
         };
         let (tx, rx) = create_channel();
@@ -360,6 +379,20 @@ mod tests {
             "only the rejected header is reported, and it is reported before \
              the attempt that it would have been missing from"
         );
+    }
+
+    #[test]
+    fn local_address_rotates_across_prefetch_attempts() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let b = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        let list = [a, b];
+        assert_eq!(local_address_for_attempt(&[], 0), None);
+        assert_eq!(local_address_for_attempt(&list, 0), Some(a));
+        assert_eq!(local_address_for_attempt(&list, 1), Some(b));
+        assert_eq!(local_address_for_attempt(&list, 2), Some(a));
+        assert_eq!(local_address_for_attempt(&list, 3), Some(b));
     }
 
     #[test]
