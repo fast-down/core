@@ -13,8 +13,9 @@
 
 use crate::http::{
     ContentRange, FileId, GetResponse, HttpClient, HttpError, HttpHeaders, HttpRequestBuilder,
-    HttpResponse, content_encoding, declared_body_length, redacted_url,
+    HttpResponse, content_encoding, declared_body_length,
 };
+use crate::redact::redacted_url;
 use async_stream::stream;
 use fast_pull::{ProgressEntry, PullResult, PullStream, Puller};
 use std::{fmt::Debug, sync::Arc, time::Duration};
@@ -271,6 +272,12 @@ const fn reject_wrong_start<Client: HttpClient>(
 /// resource instead of letting the body stop short and surface as an endless
 /// short-body `Irrecoverable` downstream.
 ///
+/// The response's declared span does not shorten a finite range: a `206` that
+/// announces only `bytes 0-49/200` for a `0..100` request still owes 100 bytes,
+/// so stopping at 50 is a short read reported by [`complete_stream`] instead of
+/// a clean end. The declared span is kept separately as `declared_len` so a body
+/// that outgrows its own announcement is still reported as over-delivery.
+///
 /// The remaining bounds all come from the response's own declarations; their
 /// meaning as a [`Span`] is documented there.
 fn accept_span<Client: HttpClient>(
@@ -321,20 +328,20 @@ fn accept_span<Client: HttpClient>(
         .or_else(|| declared_body_length(current.headers()));
     let declared_end = declared_len.map(|len| start.saturating_add(len));
 
-    // Delivery cap. A finite range ends at its own end, or earlier at the
-    // end the response declared, whichever comes first — the puller must
-    // never hand a caller bytes past the range it asked for, and must not
-    // read them either. A whole-file pull (`range == None`, or the
-    // `u64::MAX` sentinel) names no end, so it has no cap. This is the
-    // delivery limit only; the body's own declaration is checked separately
-    // in `complete_stream`, so a response that outgrows it is still reported.
-    let limit = requested_end.map(|end| end.min(declared_end.unwrap_or(u64::MAX)));
+    // Delivery cap. A finite range ends at its own end and must never hand a
+    // caller bytes past the range it asked for, nor read them. The response's
+    // own shorter declaration must not shrink the range into a clean end: a
+    // body that stops at the shorter span is a short read caught by
+    // `complete_stream`. A whole-file pull (`range == None`, or the
+    // `u64::MAX` sentinel) names no end, so it has no cap.
+    let limit = requested_end;
 
-    // The absolute end this attempt must reach for a clean finish: the cap
-    // above, else the resource's declared size (`Content-Range` on a `206`),
-    // else the body's own declaration. Without any of them an early stop is
-    // a genuine EOF and a truncated body would pass as a completed download.
-    let expected_end = limit.or(resource_len).or(declared_end);
+    // The absolute end this attempt must reach for a clean finish: the
+    // requested end for a finite range, else the resource's declared size
+    // (`Content-Range` on a `206`), else the body's own declaration. Without any
+    // of them an early stop is a genuine EOF and a truncated body would pass as
+    // a completed download.
+    let expected_end = requested_end.or(resource_len).or(declared_end);
 
     Ok((
         current,
@@ -1799,6 +1806,37 @@ mod tests {
                 Err((HttpError::Irrecoverable, None))
             ),
             "40 bytes are short of both the request's 100 and the declared span's 50"
+        );
+    }
+
+    /// A `206` whose `Content-Range` announces a span shorter than the
+    /// requested range cannot complete that range. Delivering the announced 50
+    /// bytes and then returning a clean EOF would report a truncated download as
+    /// finished; the short body must end in `Irrecoverable` instead.
+    #[tokio::test]
+    async fn a_206_span_shorter_than_the_requested_range_is_not_a_clean_eof() {
+        let url = Url::parse("http://localhost").unwrap();
+        let mut puller = HttpPuller::new(
+            Arc::new(url),
+            EndingClient::new(50, Some("bytes 0-49/200")),
+            FileId::new(None, None),
+        );
+        let range = 0..100;
+        let mut stream = Puller::pull(&mut puller, Some(&range), None).await.unwrap();
+        assert_eq!(stream.try_next().await.unwrap().unwrap().len(), 50);
+        assert!(
+            matches!(
+                stream.try_next().await,
+                Err((HttpError::Irrecoverable, None))
+            ),
+            "50 delivered bytes are short of the requested 100-byte range"
+        );
+        assert!(
+            matches!(
+                stream.try_next().await,
+                Err((HttpError::Irrecoverable, None))
+            ),
+            "a short ranged body must keep reporting the failure, never EOF"
         );
     }
 

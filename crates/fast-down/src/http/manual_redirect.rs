@@ -9,12 +9,18 @@
 use url::Url;
 
 /// Serialize a URL for use as a `Referer` header value,
-/// stripping `userinfo` and `fragment` per RFC 9110 §7.4.
+/// stripping `userinfo`, `query`, and `fragment`.
+///
+/// The query is stripped because a download URL often signs it (a presigned
+/// URL's credential lives there) and forwarding it in `Referer` would hand that
+/// credential to the next hop. RFC 9110 §7.4 allows stripping the query.
 fn referer_url(url: &Url) -> String {
     let mut cleaned = url.clone();
     // Strip userinfo (username:password@)
     let _ = cleaned.set_username("");
     let _ = cleaned.set_password(None);
+    // Strip query (presigned URLs sign with it)
+    cleaned.set_query(None);
     // Strip fragment (#section)
     cleaned.set_fragment(None);
     cleaned.to_string()
@@ -294,10 +300,10 @@ mod tests {
 
     #[test]
     fn compute_referer_strips_userinfo_and_fragment() {
-        let with_auth = u("https://user:pass@a.com/p#frag");
+        let with_auth = u("https://user:pass@a.com/p?token=hunter2#frag");
         let other = u("https://b.com/q");
         let same = u("https://user:pass@a.com/r#x");
-        // cross-origin -> only origin (no userinfo/fragment)
+        // cross-origin -> only origin (no userinfo/fragment/query)
         assert_eq!(
             compute_referer(
                 Some(ReferrerPolicy::OriginWhenCrossOrigin),
@@ -306,26 +312,44 @@ mod tests {
             ),
             Some("https://a.com".to_string())
         );
-        // same-origin -> full referer with userinfo & fragment stripped
+        // same-origin -> referer with userinfo, query & fragment stripped
+        let same_origin = compute_referer(
+            Some(ReferrerPolicy::OriginWhenCrossOrigin),
+            &with_auth,
+            &same,
+        )
+        .unwrap();
+        assert_eq!(same_origin, "https://a.com/p");
+        assert!(!same_origin.contains("pass") && !same_origin.contains("hunter2"));
+    }
+
+    #[test]
+    fn referer_strips_query_and_fragment() {
+        // `referer_url` drops both the query (which may carry a presigned
+        // credential) and the fragment.
+        let prev = u("https://a.com/p?x=1&y=2#section");
+        let next = u("https://a.com/q");
         assert_eq!(
-            compute_referer(
-                Some(ReferrerPolicy::OriginWhenCrossOrigin),
-                &with_auth,
-                &same
-            ),
+            compute_referer(Some(ReferrerPolicy::UnsafeUrl), &prev, &next),
+            Some("https://a.com/p".to_string())
+        );
+        assert_eq!(
+            compute_referer(None, &prev, &next),
+            Some("https://a.com/p".to_string())
+        );
+        assert_eq!(
+            compute_referer(Some(ReferrerPolicy::SameOrigin), &prev, &next),
             Some("https://a.com/p".to_string())
         );
     }
 
     #[test]
-    fn referer_preserves_query_strips_fragment() {
-        // `referer_url` keeps the query string but drops the fragment.
-        let prev = u("https://a.com/p?x=1&y=2#section");
+    fn referer_strips_presigned_query_on_same_origin() {
+        let prev = u("https://a.com/p?X-Amz-Signature=hunter2");
         let next = u("https://a.com/q");
-        assert_eq!(
-            compute_referer(Some(ReferrerPolicy::UnsafeUrl), &prev, &next),
-            Some("https://a.com/p?x=1&y=2".to_string())
-        );
+        let referer = compute_referer(None, &prev, &next).unwrap();
+        assert_eq!(referer, "https://a.com/p");
+        assert!(!referer.contains("hunter2"));
     }
 
     #[test]

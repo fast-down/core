@@ -131,7 +131,11 @@ async fn prefetch_within<Client: HttpClient>(
     // bounds the wait this adds.
     let (mut info, resp, declared_size) =
         prefetch_no_range(client, url.clone(), options.metadata_timeout).await?;
-    let answer = is_support_range(client, url, options).await;
+    // Probe the URL the resource actually lives at (after any redirects), the
+    // same URL the download itself will use. Probing the original URL would
+    // replay the redirect chain on every attempt and can miss a server that
+    // signed or routes the final target differently from the entry URL.
+    let answer = is_support_range(client, info.final_url.clone(), options).await;
     match answer {
         ProbeAnswer::Supported(range) => {
             info.range_probe = RangeProbe::Supported;
@@ -194,6 +198,16 @@ async fn prefetch_no_range<Client: HttpClient>(
     let resp = attempt
         .map_err(|_| (HttpError::Timeout(timeout), None))?
         .map_err(|(e, retry)| (HttpError::Request(e), retry))?;
+    // A metadata request asks for the whole resource. Only `200 OK` describes
+    // it: `206` is a slice even when it omits `Content-Range` (the range probe
+    // is the only request that may use a `206`), and other `2xx` statuses carry
+    // no resource representation. When the backend exposes the status, refuse
+    // anything else before assembling a `UrlInfo` from it.
+    if let Some(status) = resp.status()
+        && status != 200
+    {
+        return Err((HttpError::UnexpectedStatus { status, resp }, None));
+    }
     // `Accept-Encoding: identity` only negotiates, and the backend may decode a
     // coded body on its own, so the response itself is checked: its bytes have to
     // be the resource's bytes, because the downloader writes them at absolute
@@ -429,7 +443,7 @@ mod tests {
     use std::borrow::Cow;
     use std::collections::HashMap;
     use std::sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
@@ -566,12 +580,19 @@ mod tests {
         probe_encoding: Option<&'static str>,
         /// The `Content-Range` the metadata response carries, if any.
         metadata_range: Option<&'static str>,
+        /// The status the metadata response carries, when known.
+        metadata_status: Option<u16>,
         /// The complete length the probe's `Content-Range` names.
         probe_complete: u64,
         /// Chunks the probe response's body hands out before ending.
         probe_body_chunks: usize,
         /// Body chunks read off the responses handed to the caller.
         body_reads: Arc<AtomicUsize>,
+        /// Every `(url, ranged)` request the fixture received, in order.
+        requested_urls: Arc<Mutex<Vec<(Url, bool)>>>,
+        /// URL a metadata response reports as `resp.url()`, simulating a
+        /// redirect without a client that follows one.
+        metadata_final_url: Option<Url>,
     }
 
     impl ProbeFixture {
@@ -584,10 +605,20 @@ mod tests {
                 metadata_encoding: None,
                 probe_encoding: None,
                 metadata_range: None,
+                metadata_status: Some(200),
                 probe_complete: 1024,
                 probe_body_chunks: 1,
                 body_reads: Arc::new(AtomicUsize::new(0)),
+                requested_urls: Arc::new(Mutex::new(Vec::new())),
+                metadata_final_url: None,
             }
+        }
+
+        /// Make the metadata response report `url` as the URL it was served
+        /// from, as a followed redirect does.
+        fn with_metadata_final_url(mut self, url: Url) -> Self {
+            self.metadata_final_url = Some(url);
+            self
         }
 
         /// A metadata response with no `Content-Length`, as a chunked one has.
@@ -624,6 +655,12 @@ mod tests {
             self
         }
 
+        /// Give the metadata response a status other than `200 OK`.
+        fn with_metadata_status(mut self, status: Option<u16>) -> Self {
+            self.metadata_status = status;
+            self
+        }
+
         /// Give the probe response a body of `chunks` one-byte chunks, so how
         /// much of it the drain reads is observable.
         fn long_probe_body(mut self, chunks: usize) -> Self {
@@ -644,9 +681,14 @@ mod tests {
         type RequestBuilder = FixtureRequestBuilder;
 
         fn get(&self, url: Url, range: Option<fast_pull::ProgressEntry>) -> Self::RequestBuilder {
+            let ranged = range.is_some();
+            self.requested_urls
+                .lock()
+                .unwrap()
+                .push((url.clone(), ranged));
             FixtureRequestBuilder {
                 url,
-                ranged: range.is_some(),
+                ranged,
                 fixture: self.clone(),
             }
         }
@@ -689,9 +731,23 @@ mod tests {
                     headers.insert("content-encoding".to_string(), encoding.to_string());
                 }
             }
+            let status = if self.ranged {
+                Some(206)
+            } else {
+                self.fixture.metadata_status
+            };
+            let response_url = if self.ranged {
+                self.url.clone()
+            } else {
+                self.fixture
+                    .metadata_final_url
+                    .clone()
+                    .unwrap_or_else(|| self.url.clone())
+            };
             Ok(
-                FixtureResponse::new(self.url, MapHeaders(headers), self.fixture.body_reads)
-                    .with_chunk_count(self.fixture.probe_body_chunks),
+                FixtureResponse::new(response_url, MapHeaders(headers), self.fixture.body_reads)
+                    .with_chunk_count(self.fixture.probe_body_chunks)
+                    .with_status(status),
             )
         }
     }
@@ -715,6 +771,7 @@ mod tests {
         /// can be told apart from one that drops it unread.
         chunks_left: usize,
         body_reads: Arc<AtomicUsize>,
+        status: Option<u16>,
     }
 
     impl FixtureResponse {
@@ -724,12 +781,19 @@ mod tests {
                 headers,
                 chunks_left: 1,
                 body_reads,
+                status: Some(200),
             }
         }
 
         /// Hand out `chunks` one-byte chunks before ending the body.
         fn with_chunk_count(mut self, chunks: usize) -> Self {
             self.chunks_left = chunks;
+            self
+        }
+
+        /// Report `status` from [`HttpResponse::status`].
+        fn with_status(mut self, status: Option<u16>) -> Self {
+            self.status = status;
             self
         }
     }
@@ -744,6 +808,10 @@ mod tests {
 
         fn url(&self) -> &Url {
             &self.url
+        }
+
+        fn status(&self) -> Option<u16> {
+            self.status
         }
 
         fn chunk(
@@ -938,6 +1006,72 @@ mod tests {
             info.size, 0,
             "a server that says no ranges declares no size"
         );
+    }
+
+    /// The range probe must ask the URL the metadata request was actually served
+    /// from, not replay the original (possibly redirecting or signed) entry URL.
+    #[tokio::test]
+    async fn probe_uses_the_metadata_final_url() {
+        let entry = Url::parse("http://origin.example.com/entry.bin").unwrap();
+        let final_url = Url::parse("http://cdn.example.com/final.bin").unwrap();
+        let client = ProbeFixture::new(0, true).with_metadata_final_url(final_url.clone());
+
+        let (info, _resp) = prefetch_within(&client, entry.clone(), options())
+            .await
+            .unwrap();
+
+        assert_eq!(info.final_url, final_url);
+        let requested = client.requested_urls.lock().unwrap().clone();
+        assert_eq!(
+            requested,
+            vec![(entry, false), (final_url, true)],
+            "metadata asks the entry URL; the probe and download use the final URL"
+        );
+    }
+
+    /// A metadata request asks for the whole resource. A `206` without a
+    /// `Content-Range` is still a partial answer, not the whole resource; when
+    /// the backend exposes the status it must be refused instead of being read
+    /// as a plain 200.
+    #[tokio::test]
+    async fn a_metadata_206_without_content_range_is_refused() {
+        let client = ProbeFixture::new(0, true).with_metadata_status(Some(206));
+        let url = Url::parse("http://example.com/file.bin").unwrap();
+
+        let err = match prefetch_within(&client, url, options()).await {
+            Ok(_) => panic!("a 206 metadata response must not define the whole resource"),
+            Err((e, _)) => e,
+        };
+
+        assert!(
+            matches!(err, HttpError::UnexpectedStatus { status: 206, .. }),
+            "expected UnexpectedStatus(206), got {err:?}"
+        );
+        assert_eq!(
+            client.probes(),
+            0,
+            "the metadata failure must not wait for or issue the probe"
+        );
+    }
+
+    /// Other `2xx` statuses are not the resource's bytes either: `204`, `202`,
+    /// and `205` all pass `is_success()` but carry no resource representation.
+    #[tokio::test]
+    async fn non_200_metadata_success_statuses_are_refused() {
+        for status in [204, 202, 205] {
+            let client = ProbeFixture::new(0, true).with_metadata_status(Some(status));
+            let url = Url::parse("http://example.com/file.bin").unwrap();
+
+            let err = match prefetch_within(&client, url, options()).await {
+                Ok(_) => panic!("HTTP {status} must not be accepted as metadata"),
+                Err((e, _)) => e,
+            };
+
+            assert!(
+                matches!(err, HttpError::UnexpectedStatus { status: got, .. } if got == status),
+                "expected UnexpectedStatus({status}), got {err:?}"
+            );
+        }
     }
 
     /// A metadata request asks for the whole resource. A response that names a

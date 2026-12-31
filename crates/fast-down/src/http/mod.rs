@@ -70,6 +70,14 @@ pub trait HttpResponse: Send + Sync + Debug + Unpin {
     fn headers(&self) -> &Self::Headers;
     /// The URL the response was served from, after redirects.
     fn url(&self) -> &Url;
+    /// The HTTP status code of the response, when the backend exposes one.
+    ///
+    /// The default is `None` for backends that do not track a status code.
+    /// Callers that need to refuse unexpected statuses (for example a `206`
+    /// metadata answer) check it only when it is known.
+    fn status(&self) -> Option<u16> {
+        None
+    }
     /// Read the next body chunk, or `None` at end of body.
     fn chunk(&mut self) -> impl Future<Output = Result<Option<Bytes>, Self::ChunkError>> + Send;
 }
@@ -82,6 +90,18 @@ pub trait HttpHeaders {
     /// # Errors
     /// Returns an error if the header cannot be retrieved
     fn get(&self, header: &str) -> Result<Cow<'_, str>, Self::GetHeaderError>;
+
+    /// Get every value of a header by name.
+    ///
+    /// Header fields may be repeated (for example `Content-Encoding`), and
+    /// treating a repeated header as a single value can hide a non-identity
+    /// coding or a second token. The default implementation returns at most the
+    /// single value from [`get`](Self::get), so existing implementors keep
+    /// compiling; backends whose header map can carry repeated values should
+    /// override it to return all of them in order.
+    fn get_all(&self, header: &str) -> Vec<Cow<'_, str>> {
+        self.get(header).ok().into_iter().collect()
+    }
 }
 
 /// Projected [`HttpClient::RequestBuilder`] type for a given client.
@@ -141,10 +161,23 @@ impl ContentRange {
             return None;
         }
         let rest = trimmed[unit_end..].trim_start();
-        // The complete length is optional: a truncated value still yields the
-        // offsets it does carry, and `*` names no length at all.
-        let (range, complete) = rest.split_once('/').unwrap_or((rest, ""));
-        let complete = complete.trim().parse().ok();
+        // The complete length is optional: a value with no `/` still yields the
+        // offsets it does carry, and `*` names no length at all. When a `/` is
+        // present, however, the part after it must be `*` or a number: a
+        // malformed suffix such as `bytes 0-0/abc` is not a valid byte range and
+        // must be rejected instead of silently losing its complete length.
+        let (range, complete) = match rest.split_once('/') {
+            Some((range, raw_complete)) => {
+                let raw_complete = raw_complete.trim();
+                let complete = if raw_complete == "*" {
+                    None
+                } else {
+                    Some(raw_complete.parse().ok()?)
+                };
+                (range, complete)
+            }
+            None => (rest, None),
+        };
         // `bytes */<size>` answers an unsatisfiable range: a valid value, but
         // it describes no body offset.
         if range.trim() == "*" {
@@ -155,9 +188,16 @@ impl ContentRange {
             });
         }
         let (first, last) = range.split_once('-')?;
+        let first = first.trim().parse().ok()?;
+        let last = last.trim().parse().ok()?;
+        // `first > last` encloses no byte and is malformed; rejecting it here
+        // keeps a reversed range from being accepted as a valid offset.
+        if first > last {
+            return None;
+        }
         Some(Self {
-            first: Some(first.trim().parse().ok()?),
-            last: Some(last.trim().parse().ok()?),
+            first: Some(first),
+            last: Some(last),
             complete,
         })
     }
@@ -172,7 +212,8 @@ impl ContentRange {
     ///
     /// `None` for a value that names no body (`bytes */<size>`) and for one whose
     /// end precedes its start — that encloses no byte, and the subtraction must
-    /// not wrap.
+    /// not wrap. [`parse`](Self::parse) rejects such a reversed range, so this
+    /// is a defensive check on a value built some other way.
     pub(crate) fn span_len(self) -> Option<u64> {
         let last = self.last?;
         let first = self.first?;
@@ -195,17 +236,23 @@ impl ContentRange {
 /// The content coding a response declares, when it changes the body's bytes.
 ///
 /// `None` when the header is missing, empty, or `identity` (case-insensitive):
-/// all three say the bytes on the wire are the resource's own. Any other value
-/// (including a comma-separated list) is returned so the caller can report it —
-/// the downloader writes body bytes at the absolute offsets it asked for, which
-/// a coded representation does not line up with.
+/// all three say the bytes on the wire are the resource's own. Every value the
+/// backend reports is checked (repeated header fields and comma-separated lists
+/// are split and trimmed), and any non-empty token other than `identity` is
+/// returned so the caller can report it — the downloader writes body bytes at
+/// the absolute offsets it asked for, which a coded representation does not
+/// line up with.
 pub(crate) fn content_encoding(headers: &impl HttpHeaders) -> Option<String> {
-    let raw = headers.get("content-encoding").ok()?;
-    let encoding = raw.trim();
-    if encoding.is_empty() || encoding.eq_ignore_ascii_case("identity") {
-        return None;
+    for raw in headers.get_all("content-encoding") {
+        for token in raw.split(',') {
+            let token = token.trim();
+            if token.is_empty() || token.eq_ignore_ascii_case("identity") {
+                continue;
+            }
+            return Some(token.to_string());
+        }
     }
-    Some(encoding.to_string())
+    None
 }
 
 /// The body length a response's `Content-Length` declares, if it carries a
@@ -217,28 +264,17 @@ pub(crate) fn declared_body_length(headers: &impl HttpHeaders) -> Option<u64> {
         .and_then(|raw| raw.trim().parse::<u64>().ok())
 }
 
-/// A URL rendered for logs: scheme, host, port and path only.
-///
-/// Userinfo and the query are credentials in practice: a presigned download URL
-/// signs with its query, and a proxy URL can embed `user:password`.
-pub(crate) fn redacted_url(url: &Url) -> String {
-    let mut cleaned = url.clone();
-    let _ = cleaned.set_username("");
-    let _ = cleaned.set_password(None);
-    cleaned.set_query(None);
-    cleaned.set_fragment(None);
-    cleaned.to_string()
-}
-
-/// A response rendered for an error message: its URL, without userinfo or query.
+/// A response rendered for an error message: its URL without userinfo,
+/// fragment, or query values (query parameter names are kept), and none of its
+/// header values.
 ///
 /// A response's own `Debug` prints the full URL and every header value, and both
 /// routinely carry credentials (a presigned URL signs with its query, a failure
 /// may carry `Set-Cookie`). An error message ends up in a log, so it carries
-/// only the redacted URL — the same policy [`redacted_url`] applies to the URL
-/// itself, extended to the response wrapper.
+/// only the redacted URL — the same policy [`crate::redact::redacted_url`]
+/// applies to the URL itself, extended to the response wrapper.
 pub(crate) fn redacted_response(resp: &impl HttpResponse) -> String {
-    redacted_url(resp.url())
+    crate::redact::redacted_url(resp.url())
 }
 
 /// Errors that can occur during HTTP download operations.
@@ -307,6 +343,22 @@ pub enum HttpError<Client: HttpClient> {
     UnexpectedContentRange {
         /// The `Content-Range` value the metadata response declared.
         range: String,
+        /// The response that carried it.
+        resp: GetResponse<Client>,
+    },
+    /// The metadata response carried a status other than `200 OK`.
+    ///
+    /// A metadata request asks for the whole resource. A `206 Partial Content`
+    /// answer is a slice even when it omits `Content-Range`, and other `2xx`
+    /// statuses carry no resource representation; only `200 OK` can define the
+    /// download's size and bytes.
+    #[error(
+        "the metadata response had HTTP status {status}, expected 200 OK\n  response: {}",
+        redacted_response(resp)
+    )]
+    UnexpectedStatus {
+        /// The status code the metadata response carried.
+        status: u16,
         /// The response that carried it.
         resp: GetResponse<Client>,
     },
@@ -396,6 +448,11 @@ impl<Client: HttpClient> std::fmt::Debug for HttpError<Client> {
                 .field("range", range)
                 .field("resp", &redacted_response(resp))
                 .finish(),
+            Self::UnexpectedStatus { status, resp } => f
+                .debug_struct("UnexpectedStatus")
+                .field("status", status)
+                .field("resp", &redacted_response(resp))
+                .finish(),
             Self::SizeMismatch {
                 metadata,
                 probe,
@@ -447,7 +504,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::{
         ContentRange, HttpClient, HttpError, HttpHeaders, HttpRequestBuilder, HttpResponse,
-        prefetch::zero_range_answer,
+        content_encoding, prefetch::zero_range_answer,
     };
     use crate::url_info::FileId;
     use bytes::Bytes;
@@ -520,6 +577,71 @@ mod tests {
         // Multi-byte UTF-8 must be rejected, never sliced mid-character.
         assert_eq!(ContentRange::parse("字节 0-0/1024"), None);
         assert_eq!(ContentRange::parse("bytes 😀"), None);
+    }
+
+    #[test]
+    fn content_range_parser_rejects_reversed_and_malformed_values() {
+        // `first > last` encloses no byte.
+        assert_eq!(ContentRange::parse("bytes 5-4/10"), None);
+        assert_eq!(ContentRange::parse("bytes 5-4/*"), None);
+        // A slash must be followed by `*` or a number; a malformed suffix is
+        // not a valid range even when the offsets parse.
+        assert_eq!(ContentRange::parse("bytes 0-0/abc"), None);
+        assert_eq!(ContentRange::parse("bytes 0-0/"), None);
+        assert_eq!(ContentRange::parse("bytes */abc"), None);
+        assert_eq!(ContentRange::parse("bytes */"), None);
+        // The valid wildcard forms still parse.
+        assert_eq!(
+            ContentRange::parse("bytes 0-0/*")
+                .unwrap()
+                .complete_length(),
+            None
+        );
+        let unsatisfied = ContentRange::parse("bytes */1024").unwrap();
+        assert_eq!(unsatisfied.first_byte(), None);
+        assert_eq!(unsatisfied.complete_length(), Some(1024));
+    }
+
+    /// A header repeated across several fields, as `HeaderMap::get_all` reports.
+    struct MultiEncodingHeaders(Vec<&'static str>);
+    impl HttpHeaders for MultiEncodingHeaders {
+        type GetHeaderError = std::convert::Infallible;
+        fn get(&self, header: &str) -> Result<Cow<'_, str>, Self::GetHeaderError> {
+            Ok(Cow::Borrowed(if header == "content-encoding" {
+                self.0.first().copied().unwrap_or("")
+            } else {
+                ""
+            }))
+        }
+        fn get_all(&self, header: &str) -> Vec<Cow<'_, str>> {
+            if header == "content-encoding" {
+                self.0.iter().map(|value| Cow::Borrowed(*value)).collect()
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    #[test]
+    fn content_encoding_checks_all_values_and_splits_lists() {
+        assert_eq!(
+            content_encoding(&MultiEncodingHeaders(vec!["identity", "gzip"])).as_deref(),
+            Some("gzip"),
+            "a coding in a repeated header field must not be hidden by the first identity value"
+        );
+        assert_eq!(
+            content_encoding(&MultiEncodingHeaders(vec!["identity, identity"])),
+            None
+        );
+        assert_eq!(
+            content_encoding(&MultiEncodingHeaders(vec![" identity , br "])).as_deref(),
+            Some("br")
+        );
+        assert_eq!(
+            content_encoding(&MultiEncodingHeaders(vec!["", "identity"])),
+            None
+        );
+        assert_eq!(content_encoding(&MultiEncodingHeaders(vec![])), None);
     }
 
     /// Both call sites read the same header through the same parser, so they
@@ -600,6 +722,10 @@ mod tests {
                 range: "bytes 0-9/10".to_string(),
                 resp: secret_response(),
             },
+            HttpError::UnexpectedStatus {
+                status: 206,
+                resp: secret_response(),
+            },
             HttpError::SizeMismatch {
                 metadata: 1,
                 probe: 2,
@@ -621,16 +747,20 @@ mod tests {
         for error in &errors {
             let shown = error.to_string();
             assert!(
-                !shown.contains("hunter2") && !shown.contains("X-Amz-Signature"),
+                !shown.contains("hunter2"),
                 "Display leaked a credential: {shown}"
             );
             assert!(
                 shown.contains("/a.bin"),
                 "the path must stay for diagnosis: {shown}"
             );
+            assert!(
+                shown.contains("X-Amz-Signature=<redacted>"),
+                "the query parameter name must stay while its value is hidden: {shown}"
+            );
             let debug = format!("{error:?}");
             assert!(
-                !debug.contains("hunter2") && !debug.contains("X-Amz-Signature"),
+                !debug.contains("hunter2"),
                 "Debug leaked a credential: {debug}"
             );
         }
@@ -717,6 +847,12 @@ mod tests {
             resp: MockResponse::new(),
         };
         assert!(format!("{unexpected_range:?}").contains("UnexpectedContentRange"));
+
+        let unexpected_status = HttpError::<MockClient>::UnexpectedStatus {
+            status: 206,
+            resp: MockResponse::new(),
+        };
+        assert!(format!("{unexpected_status:?}").contains("UnexpectedStatus"));
 
         let size_mismatch = HttpError::<MockClient>::SizeMismatch {
             metadata: 10,
