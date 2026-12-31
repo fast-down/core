@@ -81,14 +81,27 @@ impl HttpClient for Client {
     }
 }
 
-/// The only success statuses the download layer accepts.
+/// Statuses the reqwest backend hands to the download layer, which validates
+/// them per request.
 ///
 /// `200 OK` carries the whole resource (or a ranged request the server ignored
 /// and answered with the whole file); `206 Partial Content` carries a ranged
-/// slice. Other `2xx` statuses (`202`, `204`, `205`, …) carry no resource
-/// representation and must become status errors instead of an empty response.
+/// slice. `204 No Content` and `205 Reset Content` are terminal bodyless
+/// successes and become an empty (zero-byte) resource; `202 Accepted` is only
+/// an acknowledgement and must remain an error, not an empty response. `416
+/// Range Not Satisfiable` is handed through instead of being turned into a
+/// status error so the prefetch probe can classify it as "no range support" and
+/// fall back to a single stream; the metadata request and the puller refuse it
+/// through the same contract as any other unexpected status.
 fn is_download_success(status: StatusCode) -> bool {
-    matches!(status, StatusCode::OK | StatusCode::PARTIAL_CONTENT)
+    matches!(
+        status,
+        StatusCode::OK
+            | StatusCode::NO_CONTENT
+            | StatusCode::RESET_CONTENT
+            | StatusCode::PARTIAL_CONTENT
+            | StatusCode::RANGE_NOT_SATISFIABLE
+    )
 }
 
 impl HttpRequestBuilder for RequestBuilder {
@@ -1840,9 +1853,13 @@ mod tests {
         dst.assert_async().await;
     }
 
+    /// `204 No Content` and `205 Reset Content` are terminal bodyless successes
+    /// (the download layer records them as zero-byte resources), while `202
+    /// Accepted` is only an acknowledgement and must stay a status error. `416`
+    /// is exposed so the prefetch probe can fall back to a single stream.
     #[tokio::test]
-    async fn test_smart_redirect_rejects_other_2xx_success_statuses() {
-        for status in [202u16, 204, 205] {
+    async fn test_smart_redirect_handles_empty_success_and_range_refusal_statuses() {
+        for (status, accepted) in [(202u16, false), (204, true), (205, true), (416, true)] {
             let mut server = mockito::Server::new_async().await;
             let client = Client::builder()
                 .no_proxy()

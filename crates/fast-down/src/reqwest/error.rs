@@ -662,10 +662,11 @@ mod tests {
             }
         });
         let client = Client::builder().no_proxy().build().unwrap();
-        let url = Url::parse(&format!("http://{addr}/x?token=hunter2")).unwrap();
+        let url = Url::parse(&format!("http://{addr}/x?token=hunter2&x=1")).unwrap();
 
         // A raw error still carries its URL; wrapping one directly (the public
-        // `From`) must not put that URL into `Debug`.
+        // `From`) must replace it with the redacted form in `Display`/`Debug`
+        // and keep it out of `source`.
         let raw = client
             .get(url.clone())
             .send()

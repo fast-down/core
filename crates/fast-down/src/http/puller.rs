@@ -249,14 +249,16 @@ fn accept_span<Client: HttpClient>(
     let requested_start = range.map_or(0, |r| r.start);
     let answered_start = content_range.and_then(ContentRange::first_byte);
     // When the backend exposes a status, enforce the download contract before
-    // trusting any header: a whole-file request requires `200`; a ranged
-    // request accepts `200` (server ignored Range, checked below) or `206`
-    // with a valid enclosed `Content-Range`; every other status is an error
-    // instead of a body that might be an error page. `None` keeps custom
-    // backends that do not track a status working.
+    // trusting any header: a whole-file request requires `200` (or a terminal
+    // bodyless `204`/`205`, which yields an empty resource); a ranged request
+    // accepts `200` (server ignored Range, checked below) or `206` with a valid
+    // enclosed `Content-Range`; every other status is an error instead of a
+    // body that might be an error page. `None` keeps custom backends that do
+    // not track a status working.
     if let Some(status) = current.status() {
         match status {
             200 => {}
+            204 | 205 if range.is_none() && !parsed.is_present() => {}
             206 => {
                 if range.is_none() {
                     return Err((
@@ -2277,6 +2279,20 @@ mod tests {
             assert!(
                 matches!(err, HttpError::UnexpectedStatus { status: got, .. } if got == status),
                 "expected UnexpectedStatus({status}), got {err:?}"
+            );
+        }
+
+        // `204`/`205` are terminal bodyless successes: a whole-file pull
+        // accepts them as an empty resource.
+        for status in [204u16, 205] {
+            let mut puller = HttpPuller::new(
+                url.clone(),
+                EndingClient::new(0, None).with_status(status),
+                FileId::new(None, None),
+            );
+            assert!(
+                Puller::pull(&mut puller, None, None).await.is_ok(),
+                "HTTP {status} must be accepted as a zero-byte whole-file response"
             );
         }
 

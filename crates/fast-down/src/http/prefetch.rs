@@ -203,13 +203,16 @@ async fn prefetch_no_range<Client: HttpClient>(
     let resp = attempt
         .map_err(|_| (HttpError::Timeout(timeout), None))?
         .map_err(|(e, retry)| (HttpError::Request(e), retry))?;
-    // A metadata request asks for the whole resource. Only `200 OK` describes
-    // it: `206` is a slice even when it omits `Content-Range` (the range probe
-    // is the only request that may use a `206`), and other `2xx` statuses carry
-    // no resource representation. When the backend exposes the status, refuse
-    // anything else before assembling a `UrlInfo` from it.
+    // A metadata request asks for the whole resource. `200 OK` describes it,
+    // and the terminal bodyless successes (`204 No Content`, `205 Reset
+    // Content`) describe it as empty. `202 Accepted` is only an acknowledgement
+    // that processing was accepted, not a completed representation; `206` is a
+    // slice even when it omits `Content-Range` (the range probe is the only
+    // request that may use a `206`), and other statuses are errors. When the
+    // backend exposes the status, refuse anything else before assembling a
+    // `UrlInfo` from it.
     if let Some(status) = resp.status()
-        && status != 200
+        && !matches!(status, 200 | 204 | 205)
     {
         return Err((HttpError::UnexpectedStatus { status, resp }, None));
     }
@@ -735,6 +738,13 @@ mod tests {
         /// Give the metadata response a status other than `200 OK`.
         fn with_metadata_status(mut self, status: Option<u16>) -> Self {
             self.metadata_status = status;
+            self
+        }
+
+        /// Set the `Content-Length` the metadata response carries (`None` for
+        /// no declared length).
+        fn with_metadata_length(mut self, length: Option<&'static str>) -> Self {
+            self.metadata_length = length;
             self
         }
 
