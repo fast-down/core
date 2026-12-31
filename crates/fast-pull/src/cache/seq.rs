@@ -4,7 +4,7 @@ use crate::{ProgressEntry, ProgressListener, Pusher};
 use bytes::Bytes;
 use std::collections::BTreeMap;
 
-use super::util::{insert_chunk, rebuffer_tail};
+use super::util::{insert_chunk, rebuffer_tail, validate_push};
 
 /// Pusher wrapper that reorders out-of-order chunks into sequential order.
 ///
@@ -81,7 +81,9 @@ impl<P: Pusher> CacheSeqPusher<P> {
             }
             let chunk = entry.remove();
             let chunk_len = chunk.len();
-            let next_pos = start + chunk_len as u64;
+            let next_pos = start
+                .checked_add(chunk_len as u64)
+                .expect("a cached chunk end must fit in the offset space");
             self.cache_size -= chunk_len;
             // Keep the chunk so a contract-violating remainder can be replaced
             // with the original bytes instead of being trusted.
@@ -111,11 +113,7 @@ impl<P: Pusher> Pusher for CacheSeqPusher<P> {
     }
 
     fn push(&mut self, range: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
-        debug_assert_eq!(
-            Some(bytes.len() as u64),
-            range.end.checked_sub(range.start),
-            "push content length must equal the range length"
-        );
+        validate_push(range, bytes.len());
         if bytes.is_empty() {
             return Ok(());
         }
@@ -530,7 +528,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(debug_assertions)]
     #[should_panic(expected = "push content length must equal the range length")]
     fn push_rejects_a_length_mismatch() {
         let mut p = CacheSeqPusher::new(RecordingSink::new(), 100, 0);
@@ -538,12 +535,63 @@ mod tests {
     }
 
     #[test]
-    #[cfg(debug_assertions)]
     #[should_panic(expected = "push content length must equal the range length")]
     fn push_rejects_a_reversed_range_without_overflowing() {
         let mut p = CacheSeqPusher::new(RecordingSink::new(), 100, 0);
         let range = ProgressEntry { start: 5, end: 3 };
         let _ = p.push(&range, bb("ab"));
+    }
+
+    #[test]
+    #[should_panic(expected = "push content length must equal the range length")]
+    fn push_rejects_an_empty_chunk_with_a_reversed_range() {
+        let mut p = CacheSeqPusher::new(RecordingSink::new(), 100, 0);
+        let range = ProgressEntry { start: 5, end: 3 };
+        let _ = p.push(&range, Bytes::new());
+    }
+
+    #[test]
+    #[should_panic(expected = "overflows the offset space")]
+    fn push_rejects_a_range_whose_end_overflows() {
+        let mut p = CacheSeqPusher::new(RecordingSink::new(), 100, 0);
+        let range = ProgressEntry {
+            start: u64::MAX,
+            end: u64::MAX,
+        };
+        let _ = p.push(&range, bb("a"));
+    }
+
+    #[test]
+    fn accepts_a_chunk_ending_at_the_maximum_offset() {
+        // The legal maximum boundary: a one-byte chunk at u64::MAX - 1 ends
+        // exactly at u64::MAX and must pass validation and reach the sink with
+        // the same range and byte.
+        let sink = RecordingSink::new();
+        let mut p = CacheSeqPusher::new(sink.clone(), 100, 0);
+        let range = ProgressEntry {
+            start: u64::MAX - 1,
+            end: u64::MAX,
+        };
+        p.push(&range, bb("z")).unwrap();
+        p.flush().unwrap();
+        let pushes = sink.pushes.lock().unwrap();
+        assert_eq!(pushes.len(), 1);
+        assert_eq!(pushes[0].0, range);
+        assert_eq!(&pushes[0].1[..], b"z");
+    }
+
+    #[test]
+    fn a_rejected_push_leaves_the_cache_usable() {
+        let sink = RecordingSink::new();
+        let mut p = CacheSeqPusher::new(sink.clone(), 100, 0);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = p.push(&(0..2), bb("abc"));
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(p.cache_size, 0, "a rejected push must not buffer bytes");
+        p.push(&(0..3), bb("abc")).unwrap();
+        p.flush().unwrap();
+        assert_eq!(sink.pushes.lock().unwrap().len(), 1);
     }
 
     #[test]

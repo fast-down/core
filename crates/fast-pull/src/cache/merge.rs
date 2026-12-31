@@ -4,7 +4,7 @@ use crate::{ProgressEntry, ProgressListener, Pusher};
 use bytes::{Bytes, BytesMut};
 use std::collections::{BTreeMap, btree_map::Entry};
 
-use super::util::{insert_chunk, rebuffer_tail, runs_longest_first};
+use super::util::{insert_chunk, rebuffer_tail, runs_longest_first, validate_push};
 
 /// Pusher wrapper that buffers chunks and merges each flush run into a single [`Bytes`].
 ///
@@ -119,20 +119,28 @@ impl<P: Pusher> CacheMergePusher<P> {
             } else {
                 curr_buf.reserve(total_len);
                 curr_buf.extend_from_slice(&first_bytes);
-                let mut curr_key = start + first_bytes.len() as u64;
-                let end = start + total_len as u64;
+                let mut curr_key = start
+                    .checked_add(first_bytes.len() as u64)
+                    .expect("a cached chunk end must fit in the offset space");
+                let end = start
+                    .checked_add(total_len as u64)
+                    .expect("a cached run end must fit in the offset space");
                 while curr_key < end {
                     let bytes = self
                         .cache
                         .remove(&curr_key)
                         .expect("the coalesced run is contiguous in the cache");
                     curr_buf.extend_from_slice(&bytes);
-                    curr_key += bytes.len() as u64;
+                    curr_key = curr_key
+                        .checked_add(bytes.len() as u64)
+                        .expect("a cached run end must fit in the offset space");
                 }
                 curr_buf.split().freeze()
             };
             if need_push {
-                let end = start + total_len as u64;
+                let end = start
+                    .checked_add(total_len as u64)
+                    .expect("a cached run end must fit in the offset space");
                 let range = start..end;
                 self.cache_size -= total_len;
                 // Keep the merged run so a contract-violating remainder can be
@@ -167,11 +175,7 @@ impl<P: Pusher> Pusher for CacheMergePusher<P> {
     }
 
     fn push(&mut self, range: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
-        debug_assert_eq!(
-            Some(bytes.len() as u64),
-            range.end.checked_sub(range.start),
-            "push content length must equal the range length"
-        );
+        validate_push(range, bytes.len());
         if bytes.is_empty() {
             return Ok(());
         }
@@ -555,7 +559,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(debug_assertions)]
     #[should_panic(expected = "push content length must equal the range length")]
     fn push_rejects_a_length_mismatch() {
         let mut p = CacheMergePusher::new(RecordingSink::new(), 100, 0);
@@ -563,12 +566,63 @@ mod tests {
     }
 
     #[test]
-    #[cfg(debug_assertions)]
     #[should_panic(expected = "push content length must equal the range length")]
     fn push_rejects_a_reversed_range_without_overflowing() {
         let mut p = CacheMergePusher::new(RecordingSink::new(), 100, 0);
         let range = ProgressEntry { start: 5, end: 3 };
         let _ = p.push(&range, bb("ab"));
+    }
+
+    #[test]
+    #[should_panic(expected = "push content length must equal the range length")]
+    fn push_rejects_an_empty_chunk_with_a_reversed_range() {
+        let mut p = CacheMergePusher::new(RecordingSink::new(), 100, 0);
+        let range = ProgressEntry { start: 5, end: 3 };
+        let _ = p.push(&range, Bytes::new());
+    }
+
+    #[test]
+    #[should_panic(expected = "overflows the offset space")]
+    fn push_rejects_a_range_whose_end_overflows() {
+        let mut p = CacheMergePusher::new(RecordingSink::new(), 100, 0);
+        let range = ProgressEntry {
+            start: u64::MAX,
+            end: u64::MAX,
+        };
+        let _ = p.push(&range, bb("a"));
+    }
+
+    #[test]
+    fn accepts_a_chunk_ending_at_the_maximum_offset() {
+        // The legal maximum boundary: a one-byte chunk at u64::MAX - 1 ends
+        // exactly at u64::MAX and must pass validation and reach the sink with
+        // the same range and byte.
+        let sink = RecordingSink::new();
+        let mut p = CacheMergePusher::new(sink.clone(), 100, 0);
+        let range = ProgressEntry {
+            start: u64::MAX - 1,
+            end: u64::MAX,
+        };
+        p.push(&range, bb("z")).unwrap();
+        p.flush().unwrap();
+        let pushes = sink.pushes.lock().unwrap();
+        assert_eq!(pushes.len(), 1);
+        assert_eq!(pushes[0].0, range);
+        assert_eq!(&pushes[0].1[..], b"z");
+    }
+
+    #[test]
+    fn a_rejected_push_leaves_the_cache_usable() {
+        let sink = RecordingSink::new();
+        let mut p = CacheMergePusher::new(sink.clone(), 100, 0);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = p.push(&(0..2), bb("abc"));
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(p.cache_size, 0, "a rejected push must not buffer bytes");
+        p.push(&(0..3), bb("abc")).unwrap();
+        p.flush().unwrap();
+        assert_eq!(sink.pushes.lock().unwrap().len(), 1);
     }
 
     #[test]

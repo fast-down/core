@@ -1,7 +1,28 @@
 //! Helpers shared by the cache decorators.
 
+use crate::ProgressEntry;
 use bytes::Bytes;
 use std::collections::BTreeMap;
+
+/// Validate a push's length contract and range bounds in every build.
+///
+/// `content.len()` must equal `range.end - range.start`, and the range end
+/// `range.start + content.len()` must fit in `u64`. The cache decorators cannot
+/// build an arbitrary inner `P::Error`, so they refuse a contract violation by
+/// panicking before touching their cache; this replaces the old debug-only
+/// assertion and keeps release builds from overflowing the offset arithmetic.
+pub(super) fn validate_push(range: &ProgressEntry, len: usize) {
+    let Ok(len_u64) = u64::try_from(len) else {
+        panic!("push content length {len} does not fit in u64");
+    };
+    let Some(end) = range.start.checked_add(len_u64) else {
+        panic!("push range {range:?} with {len} bytes overflows the offset space");
+    };
+    assert_eq!(
+        range.end, end,
+        "push content length must equal the range length"
+    );
+}
 
 /// Group the buffered chunks into contiguous runs, longest first.
 ///
@@ -11,25 +32,33 @@ use std::collections::BTreeMap;
 pub fn runs_longest_first(cache: &BTreeMap<u64, Bytes>) -> Vec<(u64, usize)> {
     let mut runs: Vec<(u64, usize)> = Vec::with_capacity(cache.len());
     let mut curr_start = None;
-    let mut curr_len = 0;
-    let mut expected_next = 0;
+    let mut curr_len: usize = 0;
+    let mut expected_next: u64 = 0;
 
     for (&start, bytes) in cache {
         let len = bytes.len();
         if let Some(c_start) = curr_start {
             if start == expected_next {
-                curr_len += len;
-                expected_next += len as u64;
+                curr_len = curr_len
+                    .checked_add(len)
+                    .expect("a cached run length must fit in usize");
+                expected_next = expected_next
+                    .checked_add(len as u64)
+                    .expect("a cached run end must fit in the offset space");
             } else {
                 runs.push((c_start, curr_len));
                 curr_start = Some(start);
                 curr_len = len;
-                expected_next = start + len as u64;
+                expected_next = start
+                    .checked_add(len as u64)
+                    .expect("a cached chunk end must fit in the offset space");
             }
         } else {
             curr_start = Some(start);
             curr_len = len;
-            expected_next = start + len as u64;
+            expected_next = start
+                .checked_add(len as u64)
+                .expect("a cached chunk end must fit in the offset space");
         }
     }
     if let Some(c_start) = curr_start {
@@ -65,7 +94,12 @@ pub(super) fn insert_chunk(
     if bytes.is_empty() {
         return;
     }
-    let end = start + bytes.len() as u64;
+    let Some(end) = start.checked_add(bytes.len() as u64) else {
+        panic!(
+            "cached chunk at {start} with {} bytes overflows the offset space",
+            bytes.len()
+        );
+    };
 
     // Entries never overlap and are keyed by their start, so everything that
     // intersects `[start, end)` has a key below `end`. Walking backwards stops
@@ -78,16 +112,21 @@ pub(super) fn insert_chunk(
     let mut keep = Vec::new();
     for (&k, piece) in cache.range(..end).rev() {
         let len = piece.len() as u64;
-        if k + len <= start {
+        let piece_end = k
+            .checked_add(len)
+            .expect("a cached chunk end must fit in the offset space");
+        if piece_end <= start {
             break;
         }
         covered.push(k);
         if k < start {
-            let keep_len = usize::try_from(start - k).unwrap_or(piece.len());
+            let keep_len =
+                usize::try_from(start - k).expect("an overlapping cached prefix must fit in usize");
             keep.push((k, piece.slice(..keep_len)));
         }
-        if k + len > end {
-            let tail_at = usize::try_from(end - k).unwrap_or(piece.len());
+        if piece_end > end {
+            let tail_at = usize::try_from(end - k)
+                .expect("an overlapping cached tail offset must fit in usize");
             keep.push((end, piece.slice(tail_at..)));
         }
     }
@@ -123,7 +162,7 @@ pub fn rebuffer_tail(
     original: &Bytes,
     rem: Bytes,
 ) {
-    debug_assert_eq!(
+    assert_eq!(
         total_len,
         original.len(),
         "the chunk length must describe the chunk it is compared against"
@@ -142,11 +181,14 @@ pub fn rebuffer_tail(
     // `Bytes` keeps the remainder zero-copy, and keeping it <= the chunk's own
     // length is what stops it from reaching into the next cached chunk.
     let written = total_len - rem.len();
+    let tail_start = start
+        .checked_add(written as u64)
+        .expect("the re-buffered tail offset must not overflow");
     // The tail is just another chunk at the shifted offset: routing it through
     // `insert_chunk` clips any cached entry it lands on instead of leaving two
     // entries over the same offsets (which an eviction order would then decide
     // between, and which `cache_size` would count twice).
-    insert_chunk(cache, cache_size, start + written as u64, rem);
+    insert_chunk(cache, cache_size, tail_start, rem);
 }
 
 #[cfg(test)]
@@ -331,5 +373,41 @@ mod tests {
         rebuffer_tail(&mut cache, &mut cache_size, 0, 4, &original, Bytes::new());
         assert_eq!(cache_size, 4);
         assert_accounted(&cache, cache_size);
+    }
+
+    #[test]
+    #[should_panic(expected = "the chunk length must describe the chunk it is compared against")]
+    fn rebuffer_tail_rejects_a_length_mismatch() {
+        // The explicit check runs in release builds too; without it
+        // `total_len - rem.len()` could underflow or shift the tail.
+        let mut cache = BTreeMap::new();
+        let mut cache_size = 0;
+        let original = bb("abcd");
+        rebuffer_tail(&mut cache, &mut cache_size, 0, 3, &original, bb("cd"));
+    }
+
+    #[test]
+    #[should_panic(expected = "overflows the offset space")]
+    fn insert_chunk_rejects_an_overflowing_end() {
+        let mut cache = BTreeMap::new();
+        let mut cache_size = 0;
+        insert_chunk(&mut cache, &mut cache_size, u64::MAX, bb("a"));
+    }
+
+    #[test]
+    fn insert_chunk_accepts_a_chunk_ending_at_u64_max() {
+        // The legal maximum boundary: `start + len == u64::MAX` fits in the
+        // offset space and must be accepted, not treated like the overflowing
+        // `u64::MAX..u64::MAX + 1` case rejected above.
+        let mut cache = BTreeMap::new();
+        let mut cache_size = 0;
+        let start = u64::MAX - 1;
+        insert_chunk(&mut cache, &mut cache_size, start, bb("z"));
+
+        assert_eq!(cache.keys().copied().collect::<Vec<_>>(), vec![start]);
+        assert_eq!(&cache[&start][..], b"z");
+        assert_eq!(cache_size, 1);
+        assert_accounted(&cache, cache_size);
+        assert_eq!(runs_longest_first(&cache), vec![(start, 1)]);
     }
 }

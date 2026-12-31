@@ -4,6 +4,7 @@
 //! The file-backed types named below (`CacheFilePusher`, `StdFilePusher`) are
 //! available with the `file` feature.
 
+use super::util::validate_push;
 use crate::{ProgressEntry, ProgressListener, Pusher};
 use bytes::{Bytes, BytesMut};
 
@@ -154,6 +155,9 @@ impl<P: Pusher> BufWriterPusher<P> {
         }
         let start = self.run_start;
         let len = self.buf.len();
+        let end = start
+            .checked_add(len as u64)
+            .expect("a buffered run end must fit in the offset space");
         // `BytesMut::split()` yields the filled prefix as a `Bytes` (O(1)) and
         // advances `self.buf` past it, so `self.buf` is left empty with
         // `capacity - len` bytes of tail capacity. On the success path the
@@ -172,7 +176,7 @@ impl<P: Pusher> BufWriterPusher<P> {
         // Keep the run itself so a bogus remainder can be replaced instead of
         // trusted. `Bytes` is reference-counted, so this is a refcount bump.
         let original = chunk.clone();
-        match self.inner.push(&(start..start + len as u64), chunk) {
+        match self.inner.push(&(start..end), chunk) {
             Ok(()) => Ok(()),
             Err((e, rem)) => {
                 // Clip an over-long remainder to the run it came from, and
@@ -187,7 +191,9 @@ impl<P: Pusher> BufWriterPusher<P> {
                 };
                 let written = len - rem.len();
                 self.buf.extend_from_slice(&rem);
-                self.run_start = start + written as u64;
+                self.run_start = start
+                    .checked_add(written as u64)
+                    .expect("the unwritten tail offset must fit in the offset space");
                 Err(e)
             }
         }
@@ -202,20 +208,17 @@ impl<P: Pusher> Pusher for BufWriterPusher<P> {
     }
 
     fn push(&mut self, range: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
-        debug_assert_eq!(
-            Some(bytes.len() as u64),
-            range.end.checked_sub(range.start),
-            "push content length must equal the range length"
-        );
+        validate_push(range, bytes.len());
         if bytes.is_empty() {
             return Ok(());
         }
 
         // Flush if the buffer is non-empty and the incoming chunk is either
         // non-contiguous or would overflow the fixed capacity.
+        let run_end = self.run_start.checked_add(self.buf.len() as u64);
         if !self.buf.is_empty()
-            && (range.start != self.run_start + self.buf.len() as u64
-                || self.buf.len() + bytes.len() > self.capacity)
+            && (run_end != Some(range.start)
+                || bytes.len() > self.capacity.saturating_sub(self.buf.len()))
             && let Err(e) = self.flush_buf()
         {
             // We still hold the existing buffered run; the caller's bytes were
@@ -733,25 +736,74 @@ mod tests {
     }
 
     #[test]
-    #[cfg(debug_assertions)]
     #[should_panic(expected = "push content length must equal the range length")]
     fn push_rejects_a_length_mismatch() {
-        // The debug assertion names the violated contract instead of shifting
-        // the following bytes silently. Release builds keep the documented
-        // debug-only check.
+        // The explicit validation names the violated contract in every build
+        // instead of shifting the following bytes silently.
         let mut bp = BufWriterPusher::new(RecordingPusher::default(), 1024);
         let _ = bp.push(&(0..2), Bytes::from_static(b"abc"));
     }
 
     #[test]
-    #[cfg(debug_assertions)]
     #[should_panic(expected = "push content length must equal the range length")]
     fn push_rejects_a_reversed_range_without_overflowing() {
-        // `end - start` used to panic with an arithmetic overflow in debug
-        // builds; `checked_sub` makes it the readable contract assertion.
+        // The explicit check rejects an inverted range in release builds too.
         let mut bp = BufWriterPusher::new(RecordingPusher::default(), 1024);
         let range = ProgressEntry { start: 5, end: 3 };
         let _ = bp.push(&range, Bytes::from_static(b"ab"));
+    }
+
+    #[test]
+    #[should_panic(expected = "push content length must equal the range length")]
+    fn push_rejects_an_empty_chunk_with_a_reversed_range() {
+        let mut bp = BufWriterPusher::new(RecordingPusher::default(), 1024);
+        let range = ProgressEntry { start: 5, end: 3 };
+        let _ = bp.push(&range, Bytes::new());
+    }
+
+    #[test]
+    #[should_panic(expected = "overflows the offset space")]
+    fn push_rejects_a_range_whose_end_overflows() {
+        let mut bp = BufWriterPusher::new(RecordingPusher::default(), 1024);
+        let range = ProgressEntry {
+            start: u64::MAX,
+            end: u64::MAX,
+        };
+        let _ = bp.push(&range, Bytes::from_static(b"a"));
+    }
+
+    #[test]
+    fn accepts_a_chunk_ending_at_the_maximum_offset() {
+        // The legal maximum boundary: a one-byte chunk at u64::MAX - 1 ends
+        // exactly at u64::MAX and must pass validation and reach the sink with
+        // the same range and byte.
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut bp = BufWriterPusher::new(RecordingPusher { log: log.clone() }, 1024);
+        let range = ProgressEntry {
+            start: u64::MAX - 1,
+            end: u64::MAX,
+        };
+        bp.push(&range, Bytes::from_static(b"z")).unwrap();
+        bp.flush().unwrap();
+        let l = log.lock().unwrap();
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0], (u64::MAX - 1, u64::MAX, b"z".to_vec()));
+    }
+
+    #[test]
+    fn a_rejected_push_leaves_the_buffer_usable() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut bp = BufWriterPusher::new(RecordingPusher { log: log.clone() }, 1024);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = bp.push(&(0..2), Bytes::from_static(b"abc"));
+        }));
+        assert!(panicked.is_err());
+        assert!(bp.buf.is_empty(), "a rejected push must not buffer bytes");
+        bp.push(&(0..3), Bytes::from_static(b"abc")).unwrap();
+        bp.flush().unwrap();
+        let l = log.lock().unwrap();
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0], (0, 3, b"abc".to_vec()));
     }
 
     #[test]

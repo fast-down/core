@@ -148,11 +148,13 @@ pub trait Pusher: Send + 'static {
     /// assumes it: the range is the only record of where the chunk belongs, so a
     /// shorter or longer `content` silently shifts every following byte (or makes
     /// a sink that indexes by the range panic). The engine does not verify this
-    /// before calling `push` (it trusts the range it built); the cache decorators
-    /// check it with a `debug_assert_eq!` at the top of `push` (debug builds
-    /// only), and an implementation that can afford to should reject the
-    /// mismatch in release builds too (as [`MemPusher`](crate::MemPusher) does)
-    /// instead of writing a truncated or over-long chunk.
+    /// before calling `push` (it trusts the range it built); the cache
+    /// decorators reject a mismatch, a reversed range, or a range whose end
+    /// overflows `u64` by panicking in every build, before touching their cache
+    /// or calling the inner pusher, so release builds cannot corrupt offsets.
+    /// A sink that can afford to should reject the mismatch with an error
+    /// instead (as [`MemPusher`](crate::MemPusher) does) rather than writing a
+    /// truncated or over-long chunk.
     ///
     /// # What a partial result promises
     ///

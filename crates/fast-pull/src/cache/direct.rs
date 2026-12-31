@@ -4,7 +4,7 @@ use crate::{ProgressEntry, ProgressListener, Pusher};
 use bytes::Bytes;
 use std::collections::BTreeMap;
 
-use super::util::{insert_chunk, rebuffer_tail, runs_longest_first};
+use super::util::{insert_chunk, rebuffer_tail, runs_longest_first, validate_push};
 
 /// Pusher wrapper that buffers chunks and flushes large contiguous runs without merging.
 ///
@@ -92,7 +92,10 @@ impl<P: Pusher> CacheDirectPusher<P> {
                 let len = chunk.len();
                 self.cache_size -= len;
                 total_len -= len;
-                let range = start..start + len as u64;
+                let next_start = start
+                    .checked_add(len as u64)
+                    .expect("a cached chunk end must fit in the offset space");
+                let range = start..next_start;
                 // Keep the chunk so a contract-violating remainder can be
                 // replaced with the original bytes instead of being trusted.
                 let original = chunk.clone();
@@ -107,7 +110,7 @@ impl<P: Pusher> CacheDirectPusher<P> {
                     );
                     return Err(e);
                 }
-                start += len as u64;
+                start = next_start;
             }
             if self.cache_size <= target_size {
                 break;
@@ -125,11 +128,7 @@ impl<P: Pusher> Pusher for CacheDirectPusher<P> {
     }
 
     fn push(&mut self, range: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
-        debug_assert_eq!(
-            Some(bytes.len() as u64),
-            range.end.checked_sub(range.start),
-            "push content length must equal the range length"
-        );
+        validate_push(range, bytes.len());
         if bytes.is_empty() {
             return Ok(());
         }
@@ -440,7 +439,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(debug_assertions)]
     #[should_panic(expected = "push content length must equal the range length")]
     fn push_rejects_a_length_mismatch() {
         let mut p = CacheDirectPusher::new(RecordingSink::new(), 100, 0);
@@ -448,12 +446,66 @@ mod tests {
     }
 
     #[test]
-    #[cfg(debug_assertions)]
     #[should_panic(expected = "push content length must equal the range length")]
     fn push_rejects_a_reversed_range_without_overflowing() {
         let mut p = CacheDirectPusher::new(RecordingSink::new(), 100, 0);
         let range = ProgressEntry { start: 5, end: 3 };
         let _ = p.push(&range, bb("ab"));
+    }
+
+    #[test]
+    #[should_panic(expected = "push content length must equal the range length")]
+    fn push_rejects_an_empty_chunk_with_a_reversed_range() {
+        let mut p = CacheDirectPusher::new(RecordingSink::new(), 100, 0);
+        let range = ProgressEntry { start: 5, end: 3 };
+        let _ = p.push(&range, Bytes::new());
+    }
+
+    #[test]
+    #[should_panic(expected = "overflows the offset space")]
+    fn push_rejects_a_range_whose_end_overflows() {
+        let mut p = CacheDirectPusher::new(RecordingSink::new(), 100, 0);
+        let range = ProgressEntry {
+            start: u64::MAX,
+            end: u64::MAX,
+        };
+        let _ = p.push(&range, bb("a"));
+    }
+
+    #[test]
+    fn push_accepts_a_range_ending_at_the_offset_space_limit() {
+        // A one-byte chunk at `u64::MAX - 1..u64::MAX` is the legal maximum
+        // boundary: its end fits in u64 and it must be cached and evicted with
+        // its exact range rather than rejected like the overflowing range above.
+        let sink = RecordingSink::new();
+        let mut p = CacheDirectPusher::new(sink.clone(), 100, 0);
+        let range = ProgressEntry {
+            start: u64::MAX - 1,
+            end: u64::MAX,
+        };
+        p.push(&range, bb("z")).unwrap();
+        assert_eq!(p.cache_size, 1);
+        p.flush().unwrap();
+        let pushes = sink.pushes.lock().unwrap();
+        assert_eq!(pushes.len(), 1);
+        assert_eq!(pushes[0].0, range);
+        assert_eq!(&pushes[0].1[..], b"z");
+        drop(pushes);
+        assert_eq!(p.cache_size, 0);
+    }
+
+    #[test]
+    fn a_rejected_push_leaves_the_cache_usable() {
+        let sink = RecordingSink::new();
+        let mut p = CacheDirectPusher::new(sink.clone(), 100, 0);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = p.push(&(0..2), bb("abc"));
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(p.cache_size, 0, "a rejected push must not buffer bytes");
+        p.push(&(0..3), bb("abc")).unwrap();
+        p.flush().unwrap();
+        assert_eq!(sink.pushes.lock().unwrap().len(), 1);
     }
 
     #[test]
