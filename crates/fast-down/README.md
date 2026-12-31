@@ -66,8 +66,13 @@ Supporting building blocks (behind feature flags) include the backend-agnostic
   set during prefetch are sent on the download.
 - `serde` — `Serialize` / `Deserialize` for `UrlInfo` and `FileId`.
 - `sanitize-filename` — `UrlInfo::filename()`.
-- `getifaddrs` — multi-interface source address rotation. It needs a non-wasm
-  target, where network interfaces exist.
+- `getifaddrs` — enables `get_available_local_ips()`, a helper that enumerates
+  the host's UP, non-loopback, non-virtual, non-link-local, non-unspecified
+  local IP addresses for multi-interface setups. It is only an enumeration
+  helper: source address rotation is driven by
+  `FastDownPullerOptions::available_ips` and does not require this feature.
+  The module is only compiled on non-wasm targets, where network interfaces
+  exist.
 - `file` — re-exports `fast-pull`'s file pushers such as `StdFilePusher`.
 
 ## Proxy, credentials and Debug output
@@ -77,6 +82,33 @@ default), or a custom proxy URL (`Proxy::Custom`). Custom URLs may embed
 `user:password@` credentials, so `Proxy`'s `Debug` never prints the custom value:
 it renders `Custom(<redacted>)` and leaves the rest (`No` / `System`) unchanged.
 SOCKS5 proxy URLs require the `socks` feature in addition to `fast-puller`.
+Proxy credentials must be carried in the `Proxy::Custom` URL (for example
+`http://user:password@host:port`); a `Proxy-Authorization` request header is
+rejected by `build_client` with an explicit error instead of being silently
+dropped.
+
+`SmartRedirectClient` binds the credentials configured for a request (and its
+initial `Referer` and custom `Host`) to the origin of the first request URL, or
+to an origin set explicitly with `with_credential_origin`. A later request to
+another origin — for example a range probe sent directly to a cross-origin
+redirect target — does not receive them, and a cross-origin redirect strips
+them for the rest of the chain. Its inner `reqwest::Client` must not carry
+credentials in its default headers, because reqwest reapplies default headers on
+every hop; use `build_client` or `with_sensitive_headers` instead. A custom
+`Host` header is extracted and managed per origin by `build_client`;
+`Content-Length` and `Transfer-Encoding` request headers are rejected because a
+download GET carries no body.
+
+When the download URL is a cross-origin redirect target such as
+`UrlInfo::final_url` resolved by prefetching a different URL, the configured
+credentials belong to the **original** URL's origin. Pass that URL to
+`FastDownPuller::new_with_credential_origin` or the chainable
+`FastDownPuller::with_credential_origin` (or call
+`SmartRedirectClient::with_credential_origin` on the client returned by
+`build_client`); otherwise the puller binds the credentials to `final_url`'s
+origin and sends them to the cross-origin target. Callers that strip credential
+headers themselves while resolving `final_url` can instead build the download
+headers without credentials.
 
 `UrlInfo`, `FastDownPuller`, and `FastDownPullerOptions` also redact credentials
 in their `Debug` output: request headers keep their names and non-sensitive
@@ -135,7 +167,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let (info, response) = client
         .prefetch(
-            url,
+            url.clone(),
             PrefetchOptions::new(
                 Duration::from_secs(10),
                 Duration::from_secs(60),
@@ -168,7 +200,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         available_ips: Arc::from(Vec::<std::net::IpAddr>::new()),
         max_redirects: 10,
         connect_timeout: Duration::from_secs(10),
-    })?;
+    })?
+    // The credentials configured for `url` belong to its origin, not to the
+    // possibly cross-origin `final_url` the download starts from.
+    .with_credential_origin(&url)?;
 
     // A known size plus range support is the multi-stream path; a server that
     // refuses ranges (or never declared a size) needs the single-stream one.

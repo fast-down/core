@@ -1,9 +1,9 @@
 //! Enumeration of usable local network interfaces.
 //!
 //! [`get_available_local_ips`] returns the non-loopback, non-virtual,
-//! non-link-local IP addresses of the host. This powers the multi-interface
-//! IP-rotation feature of `FastDownPuller`, where each clone can bind
-//! to a different local address.
+//! non-link-local IP addresses of the host. It is an enumeration helper only:
+//! production code does not call it, and IP rotation is driven by
+//! `FastDownPullerOptions::available_ips`.
 
 use std::net::IpAddr;
 
@@ -213,9 +213,8 @@ mod tests {
     }
 
     /// Windows reports `ethernet_<LUID>` as the name, so a `VMware`, Hyper-V or
-    /// Tailscale adapter is only recognizable from its description. Missing that
-    /// put a virtual adapter's address into the rotation, where binding to it
-    /// makes every outbound connection time out.
+    /// Tailscale adapter is only recognizable from its description. This test
+    /// only verifies the virtual-interface filtering logic by description.
     #[test]
     fn windows_adapters_are_filtered_by_their_description() {
         for description in [
