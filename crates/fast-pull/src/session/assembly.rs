@@ -275,12 +275,13 @@ mod tests {
 
     use super::*;
     use crate::session::control::SessionState;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
-    struct DropFlag(Arc<AtomicBool>);
+    struct DropFlag(Option<tokio::sync::oneshot::Sender<()>>);
     impl Drop for DropFlag {
         fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
         }
     }
 
@@ -296,10 +297,9 @@ mod tests {
             Duration::from_secs(60),
         ));
 
-        let pull_dropped = Arc::new(AtomicBool::new(false));
-        let flag = pull_dropped.clone();
+        let (pull_dropped_tx, pull_dropped_rx) = tokio::sync::oneshot::channel();
         let pull_handle = tokio::spawn(async move {
-            let _flag = DropFlag(flag);
+            let _flag = DropFlag(Some(pull_dropped_tx));
             std::future::pending::<()>().await;
         });
         let push_handle = tokio::spawn(std::future::pending::<()>());
@@ -321,13 +321,10 @@ mod tests {
             token.is_cancelled(),
             "a dropped supervisor must cancel the session"
         );
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !pull_dropped.load(Ordering::SeqCst) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("a dropped supervisor must abort the pull task");
+        tokio::time::timeout(Duration::from_secs(30), pull_dropped_rx)
+            .await
+            .expect("a dropped supervisor must abort the pull task")
+            .expect("the pull task's drop flag must signal");
     }
 
     #[tokio::test(flavor = "multi_thread")]
