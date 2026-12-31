@@ -60,15 +60,31 @@ pub enum Event {
     MissingSaveDir,
     /// Persisting or removing the `.fd` state file failed (see [`StateError`]).
     ///
-    /// Non-fatal for the current run, but the download can no longer be resumed
-    /// reliably if it is interrupted afterwards. On a completed download the
-    /// failure means the finished run's `.fd` could not be removed, so the next
-    /// run treats the output as a fresh download.
+    /// A failed periodic snapshot, final save, or removal of a finished run's
+    /// `.fd` does not abort the current run, but the download can no longer be
+    /// resumed reliably if it is interrupted afterwards (or the stale `.fd`
+    /// remains next to the finished output). A failure to write the starting
+    /// `.fd` while the run is being provisioned — including the fresh state
+    /// written after a start-time fallback — is fatal: the event is followed by
+    /// [`Event::Terminated`] with [`TerminationReason::Failed`].
     StateSaveError(StateError),
-    /// Building the HTTP client failed (TLS / backend initialization, etc.).
+    /// Building the HTTP client failed. This covers an underlying client error
+    /// ([`BuildClientError::Client`]), a configuration that needs a feature not
+    /// compiled in ([`BuildClientError::MissingFeature`]), a singleton header
+    /// configured more than once ([`BuildClientError::DuplicateHeader`]), a
+    /// request header the client cannot honor
+    /// ([`BuildClientError::UnsupportedHeader`]), or a combined header value
+    /// that is not a valid HTTP value ([`BuildClientError::InvalidHeader`]).
+    ///
+    /// Headers rejected while converting the configured map — including
+    /// `Proxy-Authorization`, `Content-Length` and `Transfer-Encoding`, which
+    /// would otherwise fail the client build — are reported as
+    /// [`Event::InvalidHeader`] and omitted instead of reaching this event.
     BuildClientError(BuildClientError),
-    /// A configured request header was rejected (invalid name or value) and is
-    /// not sent.
+    /// A configured request header was rejected (invalid name or value, a
+    /// duplicate name differing only in case, or a header the download client
+    /// cannot honor such as `Proxy-Authorization`, `Content-Length` or
+    /// `Transfer-Encoding`) and is not sent.
     ///
     /// Non-fatal: the request proceeds without that header.
     InvalidHeader(String),

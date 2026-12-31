@@ -541,6 +541,78 @@ async fn cancel_stops_a_running_task() {
     assert_eq!(reason, Some(TerminationReason::Cancelled));
 }
 
+/// Dropping every caller handle clears tasks still waiting for a slot: the
+/// waiting task never starts or writes files, while the already-running task
+/// finishes normally. Their `Queued` notifications stay observable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropping_every_handle_clears_pending_tasks_but_running_tasks_finish() {
+    let payload = payload();
+    let (_server, url) = start_server(payload.clone(), "v1").await;
+    let dir = temp_dir("drop_handles");
+    let url = Url::parse(&url).unwrap();
+    let (tx, rx) = create_queue_channel::<i32>();
+    let queue = Queue::<i32>::new(1, tx);
+    queue
+        .push(
+            1,
+            State::new(url.clone(), config(&dir, "a.bin")),
+            StartMode::Auto,
+        )
+        .unwrap();
+
+    // Wait until the first task holds the only slot.
+    while let Some(event) = next_event(&rx).await {
+        if matches!(event, QueueEvent::Started(1)) {
+            break;
+        }
+    }
+    queue
+        .push(2, State::new(url, config(&dir, "b.bin")), StartMode::Auto)
+        .unwrap();
+    drop(queue);
+
+    let mut started_two = false;
+    let mut terminated_one = false;
+    let mut saw_queued_two = false;
+    let mut task_two_events = false;
+    timeout(Duration::from_secs(30), async {
+        while let Some(event) = next_event(&rx).await {
+            match event {
+                QueueEvent::Queued(2) => saw_queued_two = true,
+                QueueEvent::Started(2) => started_two = true,
+                QueueEvent::Task(1, Event::Terminated(_)) => terminated_one = true,
+                QueueEvent::Task(2, _) => task_two_events = true,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the running task must finish and close the stream");
+
+    assert!(
+        saw_queued_two,
+        "the pending task keeps its Queued notification"
+    );
+    assert!(
+        !started_two,
+        "a pending task must not start after all handles drop"
+    );
+    assert!(
+        !task_two_events,
+        "a task that never started publishes no task events"
+    );
+    assert!(terminated_one, "the already-running task must finish");
+    assert_eq!(
+        std::fs::read(dir.join("a.bin")).unwrap(),
+        payload,
+        "the running task completes its file"
+    );
+    assert!(
+        !dir.join("b.bin").exists() && !dir.join("b.bin.fd").exists(),
+        "the dropped pending task must not touch the disk"
+    );
+}
+
 /// A key freed by its terminal event can be pushed again immediately.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_key_can_be_requeued_after_terminated() {

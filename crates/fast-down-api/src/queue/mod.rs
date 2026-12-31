@@ -100,17 +100,23 @@ pub enum QueueError {
 ///
 /// Construct one with [`Queue::new`], feed it [`State`]s with [`Queue::push`],
 /// and watch the matching [`QueueRx`]. [`Queue::cancel`] stops a queued or
-/// running task by key. Cloning a `Queue` shares the same tasks.
+/// running task by key. Cloning a `Queue` shares the same tasks; dropping the
+/// last caller-owned clone clears tasks still waiting for a slot (they never
+/// start or touch the disk), while already-running tasks keep running to
+/// completion.
 ///
 /// The queue never blocks on its event channel and does not report a closed one:
 /// once the receiver is dropped every event becomes a no-op, while the tasks keep
 /// running, downloading and renaming files that nobody observes. Keep the
 /// receiver alive for as long as tasks may be pushed, or cancel the tasks a
 /// closed receiver made pointless.
-#[derive(Clone)]
 pub struct Queue<K: 'static> {
     state: Arc<Mutex<QueueState<K>>>,
     tx: QueueTx<K>,
+    /// Whether this handle counts as a caller-owned handle. Internal clones held
+    /// by slot guards and spawned drives must not keep the queue alive after
+    /// every caller handle is dropped.
+    external: bool,
 }
 
 struct QueueState<K> {
@@ -124,6 +130,8 @@ struct QueueState<K> {
     /// `SlotGuard::drop` caused by a closed runtime dropping a future inside
     /// `Handle::spawn`) return immediately and let the outer loop continue.
     pumping: bool,
+    /// Number of caller-owned handles (clones of the original) still alive.
+    handles: usize,
 }
 
 /// Everything needed to run a task, kept as plain data so a waiting task holds
@@ -139,10 +147,50 @@ fn has_runtime() -> bool {
     Handle::try_current().is_ok()
 }
 
+impl<K: 'static> Clone for Queue<K> {
+    fn clone(&self) -> Self {
+        if self.external {
+            self.state.lock().handles += 1;
+        }
+        Self {
+            state: Arc::clone(&self.state),
+            tx: self.tx.clone(),
+            external: self.external,
+        }
+    }
+}
+
+impl<K: 'static> Drop for Queue<K> {
+    fn drop(&mut self) {
+        if !self.external {
+            return;
+        }
+        let mut state = self.state.lock();
+        state.handles = state.handles.saturating_sub(1);
+        if state.handles == 0 {
+            // No caller can observe or cancel these any more: tasks that were
+            // only queued must never start or touch the disk. Their `Queued`
+            // notifications are already on the stream and stay there.
+            state.pending.clear();
+        }
+    }
+}
+
 impl<K> Queue<K>
 where
     K: Clone + Eq + Hash + Send + Sync + 'static,
 {
+    /// A clone that does not count as a caller-owned handle, used for work the
+    /// queue itself spawns. Dropping every external handle therefore clears
+    /// waiting tasks even while a running task still holds internal clones.
+    fn internal_clone(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+            tx: self.tx.clone(),
+            external: false,
+        }
+    }
+
     /// Create a queue running at most `concurrency` tasks at once, reporting on
     /// `tx`.
     ///
@@ -155,8 +203,10 @@ where
                 pending: VecDeque::new(),
                 running: HashMap::new(),
                 pumping: false,
+                handles: 1,
             })),
             tx,
+            external: true,
         }
     }
 
@@ -220,6 +270,11 @@ where
         loop {
             let next = {
                 let mut state = self.state.lock();
+                if state.handles == 0 {
+                    state.pending.clear();
+                    state.pumping = false;
+                    return;
+                }
                 if state.running.len() >= state.limit {
                     state.pumping = false;
                     return;
@@ -236,14 +291,14 @@ where
                 // `Terminated` for a task that never started.
                 let _ = self.tx.send(QueueEvent::Started(id.clone()));
                 let slot = SlotGuard {
-                    queue: self.clone(),
+                    queue: self.internal_clone(),
                     id: id.clone(),
                     armed: true,
                 };
                 (slot, id, run)
             };
             let (slot, id, run) = next;
-            handle.spawn(self.clone().drive(slot, id, run));
+            handle.spawn(self.internal_clone().drive(slot, id, run));
         }
     }
 

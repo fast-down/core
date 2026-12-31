@@ -29,11 +29,16 @@ use std::{
 /// ```
 ///
 /// Its `Debug` output lists every header name and non-sensitive value, while
-/// values of credential headers (`Authorization`, `Cookie`, `X-Api-Key`,
-/// `X-Auth-Token`, names containing `token`, `secret`, `auth`, `key`,
-/// `signature`, `session` or `password`) are masked. `Authorization` keeps its
-/// scheme prefix (`Bearer <redacted>`). A `Referer` URL keeps its scheme, host,
-/// path and query parameter names but hides query values as `<redacted>`.
+/// values of credential headers (`Authorization`, `Proxy-Authorization`,
+/// `Cookie`, `Set-Cookie`, `X-Api-Key`, `X-Auth-Token`, `X-JFrog-Art-Api`, a
+/// header named exactly `api` or ending in `-api`, and names containing
+/// `cookie`, `token`, `secret`, `auth`, `key`, `signature`, `session`,
+/// `password`, `passwd`, `pwd`, `credential`, `jwt`, `api-key` or `apikey`)
+/// are masked. `Authorization` keeps its scheme prefix (`Bearer <redacted>`)
+/// when the first token is all ASCII letters.
+/// A `Referer` URL keeps its scheme, host, path and query parameter names but
+/// hides query values as `<redacted>`; a query segment without a plain
+/// parameter name is replaced as a whole.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Headers(pub HashMap<String, String>);
@@ -83,56 +88,34 @@ impl FromIterator<(String, String)> for Headers {
     }
 }
 
-/// Whether a header name carries a credential or other sensitive value.
-///
-/// Shared by the redacting `Debug` on [`Headers`] and by
-/// [`crate::utils::build_download_header`]'s cross-origin stripping, so the two
-/// cannot disagree about which custom headers are secret.
-// Crate-private: `pub` would leak through the module's `pub use config::*`.
-#[allow(clippy::redundant_pub_crate)]
-pub(super) fn is_sensitive_header_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "authorization"
-            | "proxy-authorization"
-            | "cookie"
-            | "set-cookie"
-            | "x-api-key"
-            | "x-auth-token"
-    ) || [
-        "token",
-        "secret",
-        "auth",
-        "key",
-        "signature",
-        "session",
-        "password",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
 /// Render a sensitive header value with its credential masked.
+///
+/// Mirrors `fast-down`'s rule: only `Authorization` may keep its scheme, and
+/// only when the first token is non-empty and entirely ASCII letters. Any other
+/// sensitive header — including a malformed `Authorization` whose first token
+/// is not a scheme — is rendered as `<redacted>` as a whole, so no part of a
+/// credential value can leak.
 fn redacted_header_value(name: &str, value: &str) -> String {
-    let lower = name.to_ascii_lowercase();
-    if matches!(lower.as_str(), "authorization" | "proxy-authorization") {
-        match value.split_once(|c: char| c.is_whitespace()) {
-            Some((scheme, _)) if !scheme.is_empty() => format!("{scheme} <redacted>"),
-            _ => "<redacted>".to_string(),
+    if name.eq_ignore_ascii_case("authorization")
+        && let Some(index) = value.find(char::is_whitespace)
+    {
+        let scheme = &value[..index];
+        if !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphabetic()) {
+            return format!("{scheme} <redacted>");
         }
-    } else {
-        "<redacted>".to_string()
     }
+    "<redacted>".to_string()
 }
 
 /// Render one header value for [`Headers`]'s `Debug`.
 ///
-/// Credential-shaped headers are masked; a `Referer` URL keeps scheme, host and
-/// path but hides its query values (a page URL can carry a signed query). Other
-/// values stay verbatim so a misconfigured non-sensitive header is diagnosable.
+/// Credential-shaped headers are masked using the shared predicate from
+/// `fast-down`, so the redaction and cross-origin stripping rules cannot drift.
+/// A `Referer` URL keeps scheme, host and path but hides its query values (a
+/// page URL can carry a signed query). Other values stay verbatim so a
+/// misconfigured non-sensitive header is diagnosable.
 fn debug_header_value(name: &str, value: &str) -> String {
-    if is_sensitive_header_name(name) {
+    if fast_down::reqwest::is_sensitive_header(name) {
         return redacted_header_value(name, value);
     }
     if name.eq_ignore_ascii_case("referer") {
@@ -142,6 +125,11 @@ fn debug_header_value(name: &str, value: &str) -> String {
 }
 
 /// Hide the query values of a `Referer` header while keeping parameter names.
+///
+/// Matches `fast-down`'s `redacted_url`: segments are split on `&` and `;`, a
+/// segment with a plain parameter name keeps `name=<redacted>`, and anything
+/// else (a bare token, or a name with URL/whitespace delimiters) is replaced as
+/// a whole so no part of it leaks as a name.
 fn redacted_referer_value(value: &str) -> String {
     let Ok(url) = url::Url::parse(value) else {
         return "<redacted>".to_string();
@@ -156,11 +144,11 @@ fn redacted_referer_value(value: &str) -> String {
         return base;
     };
     let redacted = query
-        .split('&')
+        .split(['&', ';'])
         .filter(|pair| !pair.is_empty())
         .map(|pair| match pair.split_once('=') {
-            Some((name, _)) => format!("{name}=<redacted>"),
-            None => format!("{pair}=<redacted>"),
+            Some((name, _)) if is_query_param_name(name) => format!("{name}=<redacted>"),
+            _ => "<redacted>".to_string(),
         })
         .collect::<Vec<_>>()
         .join("&");
@@ -169,6 +157,15 @@ fn redacted_referer_value(value: &str) -> String {
     } else {
         format!("{base}?{redacted}")
     }
+}
+
+/// Whether `name` looks like a plain query parameter name worth keeping in a
+/// redacted URL. Mirrors `fast-down`'s predicate.
+fn is_query_param_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~[]%".contains(&byte))
 }
 
 /// File write method for downloaded data.
@@ -755,26 +752,26 @@ mod range_list {
         }
         let mut ranges = Vec::new();
         for part in trimmed.split(',') {
-            let (start_repr, end_repr) = part
-                .split_once('-')
-                .ok_or_else(|| format!("invalid range `{part}` in downloaded_chunk"))?;
-            let start: u64 = start_repr
-                .trim()
-                .parse()
-                .map_err(|e| format!("invalid range start `{start_repr}`: {e}"))?;
+            let (start_repr, end_repr) = part.split_once('-').ok_or_else(|| {
+                "invalid range in downloaded_chunk: expected start-end".to_string()
+            })?;
+            let start: u64 = start_repr.trim().parse().map_err(|e| {
+                // Never interpolate the raw field text: a damaged `.fd` can hold
+                // credentials, and this message ends up in `StateError::Decode`.
+                format!("invalid range start in downloaded_chunk: {e}")
+            })?;
             let end_inclusive: u64 = end_repr
                 .trim()
                 .parse()
-                .map_err(|e| format!("invalid range end `{end_repr}`: {e}"))?;
+                .map_err(|e| format!("invalid range end in downloaded_chunk: {e}"))?;
             if end_inclusive == u64::MAX {
-                return Err(format!(
-                    "invalid range `{part}` in downloaded_chunk: end {end_inclusive} is a malformed (wrapping) value"
-                ));
+                return Err(
+                    "invalid range in downloaded_chunk: end is a malformed (wrapping) value"
+                        .to_string(),
+                );
             }
             if end_inclusive < start {
-                return Err(format!(
-                    "invalid range `{part}` in downloaded_chunk: end {end_inclusive} < start {start}"
-                ));
+                return Err("invalid range in downloaded_chunk: end is before start".to_string());
             }
             ranges.push(start..end_inclusive.saturating_add(1));
         }
@@ -932,7 +929,7 @@ mod tests {
         let err = toml::from_str::<PartialConfig>(toml).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("3-1") && msg.contains("downloaded_chunk"),
+            msg.contains("downloaded_chunk") && msg.contains("end is before start"),
             "reversed range must be rejected with a clear error, got: {msg}"
         );
     }
@@ -973,7 +970,7 @@ mod tests {
         let err = toml::from_str::<PartialConfig>(toml).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("downloaded_chunk") && msg.contains('x'),
+            msg.contains("downloaded_chunk") && msg.contains("invalid range start"),
             "invalid start must be rejected with a clear error, got: {msg}"
         );
     }
@@ -985,7 +982,7 @@ mod tests {
         let err = toml::from_str::<PartialConfig>(toml).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("downloaded_chunk") && msg.contains('y'),
+            msg.contains("downloaded_chunk") && msg.contains("invalid range end"),
             "invalid end must be rejected with a clear error, got: {msg}"
         );
     }
@@ -1164,11 +1161,22 @@ mod tests {
             ("X-Api-Key".to_string(), "key-value".to_string()),
             ("X-Custom-Token".to_string(), "tok-value".to_string()),
             ("X-Password".to_string(), "pw-value".to_string()),
+            ("X-Credential".to_string(), "credential-secret".to_string()),
+            ("X-Jwt".to_string(), "jwt-secret".to_string()),
+            ("X-Pwd".to_string(), "pwd-secret".to_string()),
+            ("X-JFrog-Art-Api".to_string(), "jfrog-secret".to_string()),
+            ("X-Foo-Api".to_string(), "foo-api-secret".to_string()),
+            ("X-Cookie".to_string(), "cookie-secret".to_string()),
             (
                 "Referer".to_string(),
                 "https://example.com/page?signature=referer-secret".to_string(),
             ),
             ("X-Plain".to_string(), "visible".to_string()),
+            ("X-Request-Id".to_string(), "request-id-visible".to_string()),
+            (
+                "X-Api-Version".to_string(),
+                "api-version-visible".to_string(),
+            ),
         ]));
         let debug = format!("{headers:?}");
         for secret in [
@@ -1178,6 +1186,12 @@ mod tests {
             "key-value",
             "tok-value",
             "pw-value",
+            "credential-secret",
+            "jwt-secret",
+            "pwd-secret",
+            "jfrog-secret",
+            "foo-api-secret",
+            "cookie-secret",
             "referer-secret",
         ] {
             assert!(!debug.contains(secret), "Debug leaked {secret}: {debug}");
@@ -1190,6 +1204,114 @@ mod tests {
         );
         assert!(debug.contains("X-Plain"));
         assert!(debug.contains("visible"));
+        assert!(
+            debug.contains("request-id-visible"),
+            "X-Request-Id is diagnostic, not a credential: {debug}"
+        );
+        assert!(
+            debug.contains("api-version-visible"),
+            "X-Api-Version is not an API credential header: {debug}"
+        );
+    }
+
+    /// The sensitive-header predicate is shared with `fast-down`, so the new
+    /// credential-shaped names are masked here too, and a malformed
+    /// `Authorization` does not leak its first token as if it were a scheme.
+    #[test]
+    fn headers_debug_matches_fast_down_redaction_rules() {
+        assert!(fast_down::reqwest::is_sensitive_header("X-Credential"));
+        assert!(fast_down::reqwest::is_sensitive_header("X-Jwt"));
+        assert!(fast_down::reqwest::is_sensitive_header("X-Pwd"));
+        assert!(fast_down::reqwest::is_sensitive_header("X-JFrog-Art-Api"));
+        assert!(fast_down::reqwest::is_sensitive_header("X-Foo-Api"));
+        assert!(fast_down::reqwest::is_sensitive_header("X-Cookie"));
+        assert!(!fast_down::reqwest::is_sensitive_header("X-Request-Id"));
+        assert!(!fast_down::reqwest::is_sensitive_header("X-Api-Version"));
+
+        let headers = Headers::from(HashMap::from([(
+            "Authorization".to_string(),
+            "topsecret123 value".to_string(),
+        )]));
+        let debug = format!("{headers:?}");
+        assert!(
+            !debug.contains("topsecret"),
+            "a token that is not an ASCII-letter scheme must not leak: {debug}"
+        );
+        assert!(
+            debug.contains("\"<redacted>\""),
+            "whole value masked: {debug}"
+        );
+
+        let headers = Headers::from(HashMap::from([(
+            "Authorization".to_string(),
+            "B3arer secret".to_string(),
+        )]));
+        let debug = format!("{headers:?}");
+        assert!(
+            !debug.contains("secret") && !debug.contains("B3arer"),
+            "a non-alphabetic scheme is not kept: {debug}"
+        );
+        assert!(debug.contains("\"<redacted>\""), "{debug}");
+
+        let headers = Headers::from(HashMap::from([(
+            "Proxy-Authorization".to_string(),
+            "Basic hidden-creds".to_string(),
+        )]));
+        let debug = format!("{headers:?}");
+        assert!(!debug.contains("hidden-creds"), "{debug}");
+        assert!(!debug.contains("Basic"), "scheme is not kept: {debug}");
+    }
+
+    /// `Referer` redaction follows `fast-down`'s `redacted_url`: a bare query
+    /// token (no `=`) or a segment whose "name" is not a plain parameter name is
+    /// replaced as a whole instead of being echoed back.
+    #[test]
+    fn referer_debug_hides_bare_tokens_and_odd_names() {
+        let cases = [
+            (
+                "https://x/y?SECRET_TOKEN",
+                "https://x/y?<redacted>",
+                "SECRET_TOKEN",
+            ),
+            (
+                "https://x/y?token=secret&BARE_TOKEN",
+                "https://x/y?token=<redacted>&<redacted>",
+                "secret",
+            ),
+            (
+                "https://x/y?SECRET_TOKEN;foo=bar",
+                "https://x/y?<redacted>&foo=<redacted>",
+                "SECRET_TOKEN",
+            ),
+            (
+                "https://x/y?SECRET_TOKEN?x=1",
+                "https://x/y?<redacted>",
+                "SECRET_TOKEN",
+            ),
+            (
+                "https://x/y?bad/name=secret&ok=value",
+                "https://x/y?<redacted>&ok=<redacted>",
+                "secret",
+            ),
+            (
+                "https://x/y?token=secret&x=1;y=2",
+                "https://x/y?token=<redacted>&x=<redacted>&y=<redacted>",
+                "secret",
+            ),
+        ];
+        for (input, expected, secret) in cases {
+            let headers =
+                Headers::from(HashMap::from([("Referer".to_string(), input.to_string())]));
+            let debug = format!("{headers:?}");
+            assert!(
+                !debug.contains(secret),
+                "Referer debug leaked {secret}: {debug}"
+            );
+            assert!(
+                debug.contains(expected),
+                "expected {expected} in {debug} for {input}"
+            );
+        }
     }
 
     #[test]
