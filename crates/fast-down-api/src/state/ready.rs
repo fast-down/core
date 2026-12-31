@@ -4,9 +4,9 @@ use crate::{
     state::Record,
 };
 use fast_down::fast_puller::CookieStore;
+use fast_down::reqwest::Response;
 use fast_down::{ProgressEntry, UrlInfo};
-use reqwest::Response;
-use std::path::PathBuf;
+use std::{fmt, path::PathBuf};
 
 use super::RecordedName;
 
@@ -42,7 +42,6 @@ pub enum ResumeOutcome {
 /// `start` can seed its first range request without another round trip; that
 /// field is never persisted. Inspect the public [`outcome`](Ready::outcome) (and
 /// [`progress`](Ready::progress)) before committing, then call `start`.
-#[derive(Debug)]
 pub struct Ready {
     /// The caller's original overrides, kept so a fresh start can rebuild a
     /// clean configuration with any recorded progress cleared.
@@ -52,6 +51,10 @@ pub struct Ready {
     /// ranges read from the `.fd` at [`build`](crate::State::build) time, so
     /// editing this field between planning and starting cannot seed the run with
     /// bytes nothing on disk holds.
+    ///
+    /// Its `url` is the requested URL when it identifies the recorded resource,
+    /// or the recorded URL when [`ResumeOutcome::Mismatch`] carries
+    /// [`StateError::UrlChanged`], so the mismatch stays visible here.
     pub record: Record,
     /// `Some` when a known pair's location should be reused (resuming, a `.fd`
     /// whose `.part` is gone, a lone `.part` left by an interrupted run, or a
@@ -98,6 +101,36 @@ pub struct Ready {
     /// The cookie store the probe used, handed on to the run so a session the
     /// prefetch established survives into the download.
     pub(crate) cookie_store: CookieStore,
+    /// Header names the prefetch already rejected and reported via
+    /// [`Event::InvalidHeader`](crate::Event::InvalidHeader), so the pipeline
+    /// skips reporting the same name again from the merged configuration.
+    pub(crate) prefetch_invalid: Vec<String>,
+}
+
+impl fmt::Debug for Ready {
+    /// Redacts the live response to its status and redacted URL (no headers
+    /// values, no query/userinfo) and relies on the safe `Debug` implementations
+    /// of [`PartialConfig`], [`Record`] and [`UrlInfo`] for the rest.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let resp = format!(
+            "{} {}",
+            self.resp.status(),
+            super::error::redacted_url(self.resp.url())
+        );
+        f.debug_struct("Ready")
+            .field("origin_config", &self.origin_config)
+            .field("record", &self.record)
+            .field("fd_path", &self.fd_path)
+            .field("final_path", &self.final_path)
+            .field("info", &self.info)
+            .field("resp", &resp)
+            .field("outcome", &self.outcome)
+            .field("name", &self.name)
+            .field("recorded_progress", &self.recorded_progress)
+            .field("cookie_store", &self.cookie_store)
+            .field("prefetch_invalid", &self.prefetch_invalid)
+            .finish()
+    }
 }
 
 impl Ready {
@@ -141,6 +174,7 @@ impl Ready {
                 outcome: self.outcome,
                 name: self.name,
                 cookie_store: self.cookie_store,
+                prefetch_invalid: self.prefetch_invalid,
             },
             policy,
             tx,

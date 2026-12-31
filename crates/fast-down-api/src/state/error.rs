@@ -4,34 +4,65 @@ use fast_down::{
     http::HttpError,
     reqwest::{BuildClientError, SmartRedirectClient},
 };
+use std::fmt;
 use std::path::PathBuf;
+use url::Url;
+
+/// A URL rendered for logs and error messages: scheme, host, port and path
+/// only. Userinfo and query are credentials in practice (a presigned download
+/// URL signs with its query; a proxy URL can embed `user:password`).
+pub(super) fn redacted_url(url: &Url) -> String {
+    let mut cleaned = url.clone();
+    let _ = cleaned.set_username("");
+    let _ = cleaned.set_password(None);
+    cleaned.set_query(None);
+    cleaned.set_fragment(None);
+    cleaned.to_string()
+}
+
+/// A one-line, input-free description of a TOML decode error.
+///
+/// `toml::de::Error`'s own `Display` prints the offending source line, which
+/// can contain credentials from a damaged `.fd` (headers, a presigned URL).
+/// Only the location header and the parser's message are safe to show.
+fn decode_summary(error: &toml::de::Error) -> String {
+    let rendered = error.to_string();
+    let message = error.message().replace(['\n', '\r'], " ");
+    let location = rendered
+        .lines()
+        .next()
+        .filter(|line| line.starts_with("TOML parse error at line "));
+    match location {
+        Some(location) if !message.is_empty() => format!("{location}: {message}"),
+        Some(location) => location.to_string(),
+        None => message,
+    }
+}
 
 /// Errors from loading, probing, or persisting a `.fd` state file.
-#[derive(Debug, thiserror::Error)]
+///
+/// `Debug` and `Display` are written by hand so that a damaged `.fd` cannot
+/// leak its source text or credentials through the error, and so that URLs in
+/// [`StateError::UrlChanged`] are shown without userinfo or query.
 #[non_exhaustive]
 pub enum StateError {
     /// No `.fd` state file exists at the given path.
-    #[error(".fd not found: {0}")]
     NotFound(PathBuf),
     /// The `.fd` exists but could not be read.
-    #[error("failed to read .fd: {0}")]
-    Open(#[from] std::io::Error),
+    Open(std::io::Error),
     /// The `.fd` could not be written.
-    #[error("failed to save .fd: {0}")]
     Save(std::io::Error),
     /// A completed run's `.fd` could not be removed.
-    #[error("failed to remove .fd: {0}")]
     Remove(std::io::Error),
     /// The `.fd` contents are not valid TOML.
-    #[error("failed to decode .fd: {0}")]
-    Decode(#[from] toml::de::Error),
+    ///
+    /// The stored [`toml::de::Error`] is kept for API compatibility, but
+    /// `Debug`/`Display` only show its location and message (never the source
+    /// line) and [`std::error::Error::source`] returns `None` for it.
+    Decode(toml::de::Error),
     /// The record could not be serialized to TOML.
-    #[error("failed to encode .fd: {0}")]
-    Encode(#[from] toml::ser::Error),
+    Encode(toml::ser::Error),
     /// The remote no longer matches the recorded identity.
-    #[error(
-        "remote file changed, cannot resume\n  local:  size={local_file_size}, id={local_file_id:?}\n  remote: size={remote_file_size}, id={remote_file_id:?}"
-    )]
     FileChanged {
         /// Identity recorded in the `.fd`.
         local_file_id: FileId,
@@ -42,8 +73,21 @@ pub enum StateError {
         /// Size of the freshly prefetched remote.
         remote_file_size: u64,
     },
+    /// The recorded URL identifies a different resource than the requested URL.
+    ///
+    /// Scheme, host, port and path must match; the fragment is always ignored
+    /// and the query is ignored too so a refreshed presigned URL can still
+    /// resume. A different path, host, port or scheme cannot be resumed even
+    /// when the remote size and identity headers happen to match.
+    ///
+    /// The URLs are redacted in `Display` and `Debug` (no userinfo or query).
+    UrlChanged {
+        /// URL recorded in the `.fd`.
+        recorded: Url,
+        /// URL the caller asked to resolve.
+        requested: Url,
+    },
     /// The `.part` file is shorter than the recorded progress.
-    #[error("the .part was truncated: holds {actual_size} bytes, state records {recorded_size}")]
     Truncated {
         /// Actual `.part` size on disk.
         actual_size: u64,
@@ -60,10 +104,6 @@ pub enum StateError {
     /// trailing garbage as part of the download. A resume probe never reports
     /// this: in a partial run a pre-sized `.part` is legitimately longer than
     /// the recorded progress.
-    #[error(
-        "the .part is longer than the recorded progress: holds {actual_size} bytes, \
-         state records {recorded_size}"
-    )]
     PartGrew {
         /// Actual `.part` size on disk.
         actual_size: u64,
@@ -78,11 +118,6 @@ pub enum StateError {
     /// (permissions, a network share that went away, a sharing violation). The
     /// run refuses and keeps the state, so a later retry can resume from it
     /// instead of downloading the file again.
-    #[error(
-        "the .part could not be read ({error}), so its recorded progress cannot be \
-         verified: {}",
-        path.display()
-    )]
     PartUnreadable {
         /// Path of the `.part` that could not be measured.
         path: PathBuf,
@@ -90,7 +125,6 @@ pub enum StateError {
         error: std::io::Error,
     },
     /// The server does not support ranged requests, so resume is impossible.
-    #[error("server does not support resumable (range) requests")]
     NotResumable,
     /// The range probe never answered, so whether the server can resume is
     /// unknown.
@@ -99,10 +133,161 @@ pub enum StateError {
     /// ranges and the probe merely failed. Starting over would replace state
     /// that is probably still resumable, so what happens is the caller's policy
     /// ([`StartPolicy::probe_unknown`](crate::StartPolicy)).
-    #[error(
-        "the server's range support could not be probed, so the recorded state may still be resumable"
-    )]
     RangeProbeUnknown,
+}
+
+impl fmt::Display for StateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(path) => write!(f, ".fd not found: {}", path.display()),
+            Self::Open(error) => write!(f, "failed to read .fd: {error}"),
+            Self::Save(error) => write!(f, "failed to save .fd: {error}"),
+            Self::Remove(error) => write!(f, "failed to remove .fd: {error}"),
+            Self::Decode(error) => write!(f, "failed to decode .fd: {}", decode_summary(error)),
+            Self::Encode(error) => write!(f, "failed to encode .fd: {error}"),
+            Self::FileChanged {
+                local_file_id,
+                local_file_size,
+                remote_file_id,
+                remote_file_size,
+            } => write!(
+                f,
+                "remote file changed, cannot resume\n  local:  size={local_file_size}, id={local_file_id:?}\n  remote: size={remote_file_size}, id={remote_file_id:?}"
+            ),
+            Self::UrlChanged {
+                recorded,
+                requested,
+            } => write!(
+                f,
+                "the download URL changed, cannot resume\n  recorded:  {}\n  requested: {}",
+                redacted_url(recorded),
+                redacted_url(requested)
+            ),
+            Self::Truncated {
+                actual_size,
+                recorded_size,
+            } => write!(
+                f,
+                "the .part was truncated: holds {actual_size} bytes, state records {recorded_size}"
+            ),
+            Self::PartGrew {
+                actual_size,
+                recorded_size,
+            } => write!(
+                f,
+                "the .part is longer than the recorded progress: holds {actual_size} bytes, state records {recorded_size}"
+            ),
+            Self::PartUnreadable { path, error } => write!(
+                f,
+                "the .part could not be read ({error}), so its recorded progress cannot be verified: {}",
+                path.display()
+            ),
+            Self::NotResumable => write!(f, "server does not support resumable (range) requests"),
+            Self::RangeProbeUnknown => write!(
+                f,
+                "the server's range support could not be probed, so the recorded state may still be resumable"
+            ),
+        }
+    }
+}
+
+impl fmt::Debug for StateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(path) => f.debug_tuple("NotFound").field(path).finish(),
+            Self::Open(error) => f.debug_tuple("Open").field(error).finish(),
+            Self::Save(error) => f.debug_tuple("Save").field(error).finish(),
+            Self::Remove(error) => f.debug_tuple("Remove").field(error).finish(),
+            Self::Decode(error) => f
+                .debug_tuple("Decode")
+                .field(&decode_summary(error))
+                .finish(),
+            Self::Encode(error) => f.debug_tuple("Encode").field(error).finish(),
+            Self::FileChanged {
+                local_file_id,
+                local_file_size,
+                remote_file_id,
+                remote_file_size,
+            } => f
+                .debug_struct("FileChanged")
+                .field("local_file_id", local_file_id)
+                .field("local_file_size", local_file_size)
+                .field("remote_file_id", remote_file_id)
+                .field("remote_file_size", remote_file_size)
+                .finish(),
+            Self::UrlChanged {
+                recorded,
+                requested,
+            } => f
+                .debug_struct("UrlChanged")
+                .field("recorded", &redacted_url(recorded))
+                .field("requested", &redacted_url(requested))
+                .finish(),
+            Self::Truncated {
+                actual_size,
+                recorded_size,
+            } => f
+                .debug_struct("Truncated")
+                .field("actual_size", actual_size)
+                .field("recorded_size", recorded_size)
+                .finish(),
+            Self::PartGrew {
+                actual_size,
+                recorded_size,
+            } => f
+                .debug_struct("PartGrew")
+                .field("actual_size", actual_size)
+                .field("recorded_size", recorded_size)
+                .finish(),
+            Self::PartUnreadable { path, error } => f
+                .debug_struct("PartUnreadable")
+                .field("path", path)
+                .field("error", error)
+                .finish(),
+            Self::NotResumable => f.write_str("NotResumable"),
+            Self::RangeProbeUnknown => f.write_str("RangeProbeUnknown"),
+        }
+    }
+}
+
+impl From<toml::de::Error> for StateError {
+    fn from(error: toml::de::Error) -> Self {
+        Self::Decode(error)
+    }
+}
+
+impl From<toml::ser::Error> for StateError {
+    fn from(error: toml::ser::Error) -> Self {
+        Self::Encode(error)
+    }
+}
+
+impl From<std::io::Error> for StateError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Open(error)
+    }
+}
+
+impl std::error::Error for StateError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Open(error)
+            | Self::Save(error)
+            | Self::Remove(error)
+            | Self::PartUnreadable { error, .. } => Some(error),
+            Self::Encode(error) => Some(error),
+            // Do not expose the toml error: its Display carries the offending
+            // `.fd` line, which may contain credentials.
+            Self::Decode(_)
+            | Self::NotFound(_)
+            | Self::FileChanged { .. }
+            | Self::UrlChanged { .. }
+            | Self::Truncated { .. }
+            | Self::PartGrew { .. }
+            | Self::NotResumable
+            | Self::RangeProbeUnknown => None,
+        }
+    }
 }
 
 impl StateError {
@@ -114,10 +299,10 @@ impl StateError {
     /// remote still has the **same size**: the byte layout is then unchanged, so
     /// the recorded ranges still describe the same bytes.
     ///
-    /// It is `false` for every other mismatch — a size change, a truncated
-    /// `.part`, a server without range support, or an unreadable `.fd` — where
-    /// continuing could splice two different files together or refetch the wrong
-    /// span.
+    /// It is `false` for every other mismatch — a URL change, a size change, a
+    /// truncated `.part`, a server without range support, or an unreadable
+    /// `.fd` — where continuing could splice two different files together or
+    /// refetch the wrong span.
     #[must_use]
     pub const fn force_safe(&self) -> bool {
         matches!(
@@ -152,7 +337,8 @@ pub enum PlanError {
          resumed .fd resolves its destination next to itself"
     )]
     MissingSaveDir,
-    /// The `.fd` names the same file as its `.part` or as the output.
+    /// The `.fd` path is invalid (empty or without a file name), or names the
+    /// same file as its `.part` or as the output.
     ///
     /// The `.part` is derived from the state path with `with_extension`, so a
     /// state path already ending in `.part` is its own partial file; and a
@@ -163,13 +349,13 @@ pub enum PlanError {
     BadStatePath(PathBuf),
 }
 
-/// The one description of a colliding `.fd`/`.part`/output triple.
+/// The one description of an invalid or colliding `.fd`/`.part`/output triple.
 ///
 /// Shared by [`PlanError`]'s `Display` and the [`Event::GenPathError`] that
 /// [`PlanError::emit`] sends, so the two can never drift apart.
 fn bad_state_path_message(path: &std::path::Path) -> String {
     format!(
-        "the .fd path collides with its .part or the output: {}",
+        "the .fd path is invalid or collides with its .part or the output: {}",
         path.display()
     )
 }
@@ -246,6 +432,75 @@ mod tests {
             "an unmeasurable .part cannot be proven to hold the recorded bytes"
         );
         assert!(!StateError::NotFound(std::path::PathBuf::from("x.fd")).force_safe());
+        assert!(
+            !StateError::UrlChanged {
+                recorded: Url::parse("https://example.com/a.bin").unwrap(),
+                requested: Url::parse("https://example.com/b.bin").unwrap(),
+            }
+            .force_safe(),
+            "a different URL is a different resource, never force-resumable"
+        );
+    }
+
+    #[test]
+    fn url_changed_redacts_credentials_in_display_and_debug() {
+        let recorded =
+            Url::parse("https://alice:recorded-pass@example.com/a.bin?signature=old-sig").unwrap();
+        let requested =
+            Url::parse("https://bob:requested-pass@example.com/b.bin?signature=new-sig").unwrap();
+        let error = StateError::UrlChanged {
+            recorded,
+            requested,
+        };
+        for rendered in [error.to_string(), format!("{error:?}")] {
+            for secret in [
+                "alice",
+                "bob",
+                "recorded-pass",
+                "requested-pass",
+                "old-sig",
+                "new-sig",
+            ] {
+                assert!(
+                    !rendered.contains(secret),
+                    "URL credentials leaked as {secret}: {rendered}"
+                );
+            }
+            assert!(rendered.contains("example.com/a.bin"), "{rendered}");
+            assert!(rendered.contains("example.com/b.bin"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn damaged_fd_with_credentials_does_not_leak_source_in_error_output() {
+        let damaged = "url = \"https://user:url-secret@example.com/f?token=query-secret\"\n\
+                       [config]\nheaders = { Authorization = \"Bearer header-secret\"\n";
+        let toml_error =
+            toml::from_str::<toml::Value>(damaged).expect_err("damaged TOML must fail to parse");
+        let error = StateError::Decode(toml_error);
+        let display = error.to_string();
+        let debug = format!("{error:?}");
+        for rendered in [&display, &debug] {
+            for secret in [
+                "url-secret",
+                "query-secret",
+                "header-secret",
+                "Authorization",
+            ] {
+                assert!(
+                    !rendered.contains(secret),
+                    "damaged .fd leaked {secret}: {rendered}"
+                );
+            }
+            assert!(
+                rendered.contains("line "),
+                "error should still carry a line/column location: {rendered}"
+            );
+        }
+        assert!(
+            std::error::Error::source(&error).is_none(),
+            "source() must not expose the toml error that carries the source text"
+        );
     }
 
     /// `Display` and the event a plan failure emits describe the collision with

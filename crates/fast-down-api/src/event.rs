@@ -133,9 +133,11 @@ pub enum Event {
     /// one extra allocation is negligible next to shrinking `Event` by ~60%.
     ///
     /// The configuration is the real one, so it can carry credential headers
-    /// (`Authorization`, `Cookie`) and a `user:password@` proxy. [`Event`]
-    /// derives `Debug` and nothing here redacts them, so do not log or persist an
-    /// event verbatim without dropping or masking that field first.
+    /// (`Authorization`, `Cookie`) and a `user:password@` proxy. [`Event`]'s
+    /// `Debug` is safe to log: [`PartialConfig`]'s `Debug` redacts sensitive
+    /// header values and custom proxy URLs, and [`UrlInfo`] / [`StateError`]
+    /// redact URLs. The fields themselves still hold the real values, so do not
+    /// serialize an event verbatim to disk.
     Start {
         /// The `.part` file being written.
         tmp_path: PathBuf,

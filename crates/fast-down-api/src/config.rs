@@ -1,7 +1,175 @@
 use fast_down::{Merge, ProgressEntry, Proxy};
 use inherit_config::InheritConfig;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, net::IpAddr, path::PathBuf, time::Duration};
+use std::{
+    collections::HashMap,
+    fmt,
+    net::IpAddr,
+    ops::{Deref, DerefMut},
+    path::PathBuf,
+    time::Duration,
+};
+
+/// Request headers with a redacting [`fmt::Debug`].
+///
+/// The type is a transparent wrapper around a [`HashMap`] (serde treats it as
+/// the same map), so it can be built with [`Headers::from`] or `.into()`:
+///
+/// ```
+/// use fast_down_api::Headers;
+/// use std::collections::HashMap;
+///
+/// let headers = Headers::from(HashMap::from([(
+///     "Authorization".to_string(),
+///     "Bearer secret".to_string(),
+/// )]));
+/// let debug = format!("{headers:?}");
+/// assert!(debug.contains("Bearer <redacted>"));
+/// assert!(!debug.contains("secret"));
+/// ```
+///
+/// Its `Debug` output lists every header name and non-sensitive value, while
+/// values of credential headers (`Authorization`, `Cookie`, `X-Api-Key`,
+/// `X-Auth-Token`, names containing `token`, `secret`, `auth`, `key`,
+/// `signature`, `session` or `password`) are masked. `Authorization` keeps its
+/// scheme prefix (`Bearer <redacted>`). A `Referer` URL keeps its scheme, host,
+/// path and query parameter names but hides query values as `<redacted>`.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Headers(pub HashMap<String, String>);
+
+impl fmt::Debug for Headers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut entries: Vec<_> = self.0.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        let mut map = f.debug_map();
+        for (name, value) in entries {
+            let shown = debug_header_value(name, value);
+            map.entry(name, &shown);
+        }
+        map.finish()
+    }
+}
+
+impl Deref for Headers {
+    type Target = HashMap<String, String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for Headers {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl From<HashMap<String, String>> for Headers {
+    fn from(value: HashMap<String, String>) -> Self {
+        Self(value)
+    }
+}
+
+impl<S: std::hash::BuildHasher + Default> From<Headers> for HashMap<String, String, S> {
+    fn from(value: Headers) -> Self {
+        value.0.into_iter().collect()
+    }
+}
+
+impl FromIterator<(String, String)> for Headers {
+    fn from_iter<T: IntoIterator<Item = (String, String)>>(iter: T) -> Self {
+        Self(iter.into_iter().collect())
+    }
+}
+
+/// Whether a header name carries a credential or other sensitive value.
+///
+/// Shared by the redacting `Debug` on [`Headers`] and by
+/// [`crate::utils::build_download_header`]'s cross-origin stripping, so the two
+/// cannot disagree about which custom headers are secret.
+// Crate-private: `pub` would leak through the module's `pub use config::*`.
+#[allow(clippy::redundant_pub_crate)]
+pub(super) fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "x-auth-token"
+    ) || [
+        "token",
+        "secret",
+        "auth",
+        "key",
+        "signature",
+        "session",
+        "password",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Render a sensitive header value with its credential masked.
+fn redacted_header_value(name: &str, value: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    if matches!(lower.as_str(), "authorization" | "proxy-authorization") {
+        match value.split_once(|c: char| c.is_whitespace()) {
+            Some((scheme, _)) if !scheme.is_empty() => format!("{scheme} <redacted>"),
+            _ => "<redacted>".to_string(),
+        }
+    } else {
+        "<redacted>".to_string()
+    }
+}
+
+/// Render one header value for [`Headers`]'s `Debug`.
+///
+/// Credential-shaped headers are masked; a `Referer` URL keeps scheme, host and
+/// path but hides its query values (a page URL can carry a signed query). Other
+/// values stay verbatim so a misconfigured non-sensitive header is diagnosable.
+fn debug_header_value(name: &str, value: &str) -> String {
+    if is_sensitive_header_name(name) {
+        return redacted_header_value(name, value);
+    }
+    if name.eq_ignore_ascii_case("referer") {
+        return redacted_referer_value(value);
+    }
+    value.to_string()
+}
+
+/// Hide the query values of a `Referer` header while keeping parameter names.
+fn redacted_referer_value(value: &str) -> String {
+    let Ok(url) = url::Url::parse(value) else {
+        return "<redacted>".to_string();
+    };
+    let mut cleaned = url.clone();
+    let _ = cleaned.set_username("");
+    let _ = cleaned.set_password(None);
+    cleaned.set_query(None);
+    cleaned.set_fragment(None);
+    let base = cleaned.to_string();
+    let Some(query) = url.query().filter(|query| !query.is_empty()) else {
+        return base;
+    };
+    let redacted = query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((name, _)) => format!("{name}=<redacted>"),
+            None => format!("{pair}=<redacted>"),
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    if redacted.is_empty() {
+        base
+    } else {
+        format!("{base}?{redacted}")
+    }
+}
 
 /// File write method for downloaded data.
 ///
@@ -91,7 +259,23 @@ pub struct Config {
     /// (see [`Record`](crate::Record)): a credential header such as
     /// `Authorization` or `Cookie` is written there in plain text, and a later
     /// run that passes no headers of its own resumes with the recorded ones.
-    pub headers: HashMap<String, String>,
+    ///
+    /// In [`PartialConfig`], pass `None` (or an empty [`Headers`] map, which is
+    /// treated as not provided) to inherit the headers recorded in a resumed
+    /// `.fd`. The map is replaced as a whole when a non-empty map is passed;
+    /// individual header names are not merged.
+    ///
+    /// The field uses [`Headers`], a transparent wrapper around
+    /// [`HashMap<String, String>`] with a redacting `Debug` implementation:
+    /// build it with `Headers::from(map)` or `map.into()`.
+    ///
+    /// When resuming a pinned `.fd` ([`State::at_path`](crate::State::at_path)),
+    /// the recorded headers are also merged into the prefetch probe. Without a
+    /// pin the `.fd` location is not known until after the probe, so the probe
+    /// uses only the caller's headers and the recorded ones apply to the
+    /// download itself; pass headers needed just to probe, or pin the state
+    /// file.
+    pub headers: Headers,
 
     /// Minimum chunk size in bytes. Recommended: `1024 * 1024`
     ///
@@ -364,9 +548,21 @@ pub struct Config {
     pub progress_emit_gap: Duration,
 
     /// Whether to accept invalid certificates (dangerous). Recommended: `false`
+    ///
+    /// Requires the `reqwest-tls` feature of `fast-down` (enabled by this
+    /// crate's dependency on it). Without that feature the HTTP client cannot
+    /// be built and the run fails with [`crate::PlanError::BuildClient`] /
+    /// [`crate::Event::BuildClientError`] instead of silently validating the
+    /// certificates this option asks to skip.
     pub accept_invalid_certs: bool,
 
     /// Whether to accept invalid hostnames (dangerous). Recommended: `false`
+    ///
+    /// Requires the `reqwest-tls` feature of `fast-down` (enabled by this
+    /// crate's dependency on it). Without that feature the HTTP client cannot
+    /// be built and the run fails with [`crate::PlanError::BuildClient`] /
+    /// [`crate::Event::BuildClientError`] instead of silently validating the
+    /// hostnames this option asks to skip.
     pub accept_invalid_hostnames: bool,
 
     /// Write method. Recommended: [`WriteMethod::Mmap`]
@@ -462,6 +658,10 @@ pub struct Config {
     /// HTTP `Range` header (`bytes=1-3` covers bytes 1,2,3); the internal half-open
     /// `start..end` is mapped to `start-(end-1)` on disk. Absent when nothing has
     /// been downloaded yet.
+    ///
+    /// Both the complete [`Config`] and the layered [`PartialConfig`] use this
+    /// same string representation on disk.
+    #[serde(with = "range_list::vec")]
     #[config(partial_attr(serde(with = "range_list")))]
     #[config(partial_attr(serde(default)))]
     pub downloaded_chunk: Vec<ProgressEntry>,
@@ -532,6 +732,74 @@ mod range_list {
     use fast_down::ProgressEntry;
     use serde::{Deserialize, Deserializer, Serializer};
 
+    fn encode(ranges: &[ProgressEntry]) -> Result<String, String> {
+        let mut parts = Vec::with_capacity(ranges.len());
+        for r in ranges {
+            let end_inclusive = r.end.checked_sub(1).ok_or_else(|| {
+                format!("downloaded_chunk range must be non-empty (end > 0), got {r:?}")
+            })?;
+            if r.start > end_inclusive {
+                return Err(format!(
+                    "downloaded_chunk range must be non-empty (start <= end), got {r:?}"
+                ));
+            }
+            parts.push(format!("{}-{}", r.start, end_inclusive));
+        }
+        Ok(parts.join(","))
+    }
+
+    fn decode(text: &str) -> Result<Vec<ProgressEntry>, String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut ranges = Vec::new();
+        for part in trimmed.split(',') {
+            let (start_repr, end_repr) = part
+                .split_once('-')
+                .ok_or_else(|| format!("invalid range `{part}` in downloaded_chunk"))?;
+            let start: u64 = start_repr
+                .trim()
+                .parse()
+                .map_err(|e| format!("invalid range start `{start_repr}`: {e}"))?;
+            let end_inclusive: u64 = end_repr
+                .trim()
+                .parse()
+                .map_err(|e| format!("invalid range end `{end_repr}`: {e}"))?;
+            if end_inclusive == u64::MAX {
+                return Err(format!(
+                    "invalid range `{part}` in downloaded_chunk: end {end_inclusive} is a malformed (wrapping) value"
+                ));
+            }
+            if end_inclusive < start {
+                return Err(format!(
+                    "invalid range `{part}` in downloaded_chunk: end {end_inclusive} < start {start}"
+                ));
+            }
+            ranges.push(start..end_inclusive.saturating_add(1));
+        }
+        // Normalize to ascending `start` order on load so downstream
+        // consumers (resume gap computation, `part_shortfall`, ...) can
+        // rely on the sorted invariant even when the `.fd` was hand-edited
+        // or written by an older build that stored chunks out of order.
+        ranges.sort_by_key(|r| r.start);
+        // Those consumers also assume the ranges are disjoint: `invert`
+        // partitions the complement and `Record::is_complete` looks for a
+        // single `0..total`. A hand-edited `.fd` can repeat or overlap
+        // entries, so fold each run into its union here rather than
+        // failing (or double-counting) further down.
+        let mut merged: Vec<ProgressEntry> = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            match merged.last_mut() {
+                Some(last) if range.start <= last.end => {
+                    last.end = last.end.max(range.end);
+                }
+                _ => merged.push(range),
+            }
+        }
+        Ok(merged)
+    }
+
     #[allow(clippy::ref_option)]
     pub fn serialize<S: Serializer>(
         value: &Option<Vec<ProgressEntry>>,
@@ -540,24 +808,7 @@ mod range_list {
         match value {
             None => serializer.serialize_none(),
             Some(ranges) => {
-                let text = ranges
-                    .iter()
-                    .map(|r| -> Result<String, S::Error> {
-                        let end_inclusive = r.end.checked_sub(1).ok_or_else(|| {
-                            serde::ser::Error::custom(format!(
-                                "downloaded_chunk range must be non-empty (end > 0), got {r:?}"
-                            ))
-                        })?;
-                        if r.start > end_inclusive {
-                            return Err(serde::ser::Error::custom(format!(
-                                "downloaded_chunk range must be non-empty (start <= end), got {r:?}"
-                            )));
-                        }
-                        Ok(format!("{}-{}", r.start, end_inclusive))
-                    })
-                    .collect::<Result<Vec<_>, S::Error>>()?
-                    .join(",");
-                serializer.serialize_str(&text)
+                serializer.serialize_str(&encode(ranges).map_err(serde::ser::Error::custom)?)
             }
         }
     }
@@ -568,57 +819,28 @@ mod range_list {
         let raw = Option::<String>::deserialize(deserializer)?;
         match raw {
             None => Ok(None),
-            Some(text) => {
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    return Ok(Some(Vec::new()));
-                }
-                let mut ranges = Vec::new();
-                for part in trimmed.split(',') {
-                    let (start_repr, end_repr) = part.split_once('-').ok_or_else(|| {
-                        serde::de::Error::custom(format!(
-                            "invalid range `{part}` in downloaded_chunk"
-                        ))
-                    })?;
-                    let start: u64 = start_repr.trim().parse().map_err(|e| {
-                        serde::de::Error::custom(format!("invalid range start `{start_repr}`: {e}"))
-                    })?;
-                    let end_inclusive: u64 = end_repr.trim().parse().map_err(|e| {
-                        serde::de::Error::custom(format!("invalid range end `{end_repr}`: {e}"))
-                    })?;
-                    if end_inclusive == u64::MAX {
-                        return Err(serde::de::Error::custom(format!(
-                            "invalid range `{part}` in downloaded_chunk: end {end_inclusive} is a malformed (wrapping) value"
-                        )));
-                    }
-                    if end_inclusive < start {
-                        return Err(serde::de::Error::custom(format!(
-                            "invalid range `{part}` in downloaded_chunk: end {end_inclusive} < start {start}"
-                        )));
-                    }
-                    ranges.push(start..end_inclusive.saturating_add(1));
-                }
-                // Normalize to ascending `start` order on load so downstream
-                // consumers (resume gap computation, `part_shortfall`, ...) can
-                // rely on the sorted invariant even when the `.fd` was hand-edited
-                // or written by an older build that stored chunks out of order.
-                ranges.sort_by_key(|r| r.start);
-                // Those consumers also assume the ranges are disjoint: `invert`
-                // partitions the complement and `Record::is_complete` looks for a
-                // single `0..total`. A hand-edited `.fd` can repeat or overlap
-                // entries, so fold each run into its union here rather than
-                // failing (or double-counting) further down.
-                let mut merged: Vec<ProgressEntry> = Vec::with_capacity(ranges.len());
-                for range in ranges {
-                    match merged.last_mut() {
-                        Some(last) if range.start <= last.end => {
-                            last.end = last.end.max(range.end);
-                        }
-                        _ => merged.push(range),
-                    }
-                }
-                Ok(Some(merged))
-            }
+            Some(text) => Ok(Some(decode(&text).map_err(serde::de::Error::custom)?)),
+        }
+    }
+
+    /// The same range-string representation for the complete [`Config`]
+    /// struct, whose field is a plain `Vec` rather than an `Option`.
+    pub mod vec {
+        use fast_down::ProgressEntry;
+        use serde::{Deserialize, Deserializer, Serializer};
+
+        pub fn serialize<S: Serializer>(
+            value: &[ProgressEntry],
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            serializer.serialize_str(&super::encode(value).map_err(serde::ser::Error::custom)?)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Vec<ProgressEntry>, D::Error> {
+            let text = String::deserialize(deserializer)?;
+            super::decode(&text).map_err(serde::de::Error::custom)
         }
     }
 }
@@ -925,5 +1147,83 @@ mod tests {
         };
         partial.simplify_from(&PartialConfig::default());
         assert_eq!(partial.max_unproductive_pushes, Some(0));
+    }
+
+    #[test]
+    fn headers_debug_redacts_credentials_but_keeps_names_and_plain_values() {
+        let headers = Headers::from(HashMap::from([
+            (
+                "Authorization".to_string(),
+                "Bearer super-secret".to_string(),
+            ),
+            (
+                "Proxy-Authorization".to_string(),
+                "Basic dXNlcjpwYXNz".to_string(),
+            ),
+            ("Cookie".to_string(), "session=abc123".to_string()),
+            ("X-Api-Key".to_string(), "key-value".to_string()),
+            ("X-Custom-Token".to_string(), "tok-value".to_string()),
+            ("X-Password".to_string(), "pw-value".to_string()),
+            (
+                "Referer".to_string(),
+                "https://example.com/page?signature=referer-secret".to_string(),
+            ),
+            ("X-Plain".to_string(), "visible".to_string()),
+        ]));
+        let debug = format!("{headers:?}");
+        for secret in [
+            "super-secret",
+            "dXNlcjpwYXNz",
+            "abc123",
+            "key-value",
+            "tok-value",
+            "pw-value",
+            "referer-secret",
+        ] {
+            assert!(!debug.contains(secret), "Debug leaked {secret}: {debug}");
+        }
+        assert!(debug.contains("Authorization"));
+        assert!(debug.contains("Bearer <redacted>"), "scheme kept: {debug}");
+        assert!(
+            debug.contains("https://example.com/page?signature=<redacted>"),
+            "a Referer keeps its path and query parameter name while hiding the value: {debug}"
+        );
+        assert!(debug.contains("X-Plain"));
+        assert!(debug.contains("visible"));
+    }
+
+    #[test]
+    fn headers_are_transparent_in_toml() {
+        let headers = Headers::from(HashMap::from([
+            ("Authorization".to_string(), "Bearer token".to_string()),
+            ("X-Plain".to_string(), "ok".to_string()),
+        ]));
+        let partial = PartialConfig {
+            headers: Some(headers.clone()),
+            ..Default::default()
+        };
+        let text = toml::to_string(&partial).unwrap();
+        assert!(text.contains("X-Plain = \"ok\""), "got:\n{text}");
+        assert!(
+            text.contains("Authorization = \"Bearer token\""),
+            "headers must stay a plain TOML table, got:\n{text}"
+        );
+        let back: PartialConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.headers, Some(headers));
+    }
+
+    #[test]
+    fn full_config_uses_the_range_string_for_downloaded_chunk() {
+        let config = Config {
+            downloaded_chunk: vec![1..4, 5..10],
+            ..Config::default()
+        };
+        let text = toml::to_string(&config).unwrap();
+        assert!(
+            text.contains("downloaded_chunk = \"1-3,5-9\""),
+            "the complete Config must use the same HTTP Range string as the partial, got:\n{text}"
+        );
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.downloaded_chunk, vec![1..4, 5..10]);
     }
 }
