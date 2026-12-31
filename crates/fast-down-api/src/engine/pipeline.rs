@@ -27,9 +27,12 @@ use tokio_util::sync::CancellationToken;
 ///   (non-ranged or unknown-size download, or a 32-bit target).
 /// * `requested_url` is the URL the caller resolved. The request itself goes to
 ///   `info.final_url` (the redirect target), so credentials in `config.headers`
-///   (`Authorization`, `Cookie`) are dropped when the two are on different
-///   origins — the prefetch already strips them across an origin boundary, and
-///   rebuilding the client on the target must not put them back.
+///   (`Authorization`, `Cookie`, `Host`, sensitive custom headers) are dropped
+///   when the two are on different origins — the prefetch already strips them
+///   across an origin boundary, and rebuilding the client on the target must not
+///   put them back. The puller is also built with `requested_url` as its
+///   credential origin, so its redirect chain applies the same rule on any
+///   further hop as a second line of defense.
 /// * `path` is the `.part` file to write; `tx` receives error events.
 /// * `pre_reported_invalid` names the headers the prefetch already reported as
 ///   [`Event::InvalidHeader`] from its probe configuration (the caller's layer,
@@ -68,18 +71,21 @@ pub async fn build_pipeline(
                     let _ = tx.send(Event::InvalidHeader(name));
                 }
             }
-            let puller = FastDownPuller::new(FastDownPullerOptions {
-                url: info.final_url.clone(),
-                headers: headers.into(),
-                proxy: config.proxy.as_deref(),
-                accept_invalid_certs: config.accept_invalid_certs,
-                accept_invalid_hostnames: config.accept_invalid_hostnames,
-                cookie_store,
-                file_id: info.file_id.clone(),
-                available_ips: config.local_address.clone().into(),
-                max_redirects: config.max_redirects,
-                connect_timeout: config.connect_timeout,
-            })
+            let puller = FastDownPuller::new_with_credential_origin(
+                FastDownPullerOptions {
+                    url: info.final_url.clone(),
+                    headers: headers.into(),
+                    proxy: config.proxy.as_deref(),
+                    accept_invalid_certs: config.accept_invalid_certs,
+                    accept_invalid_hostnames: config.accept_invalid_hostnames,
+                    cookie_store,
+                    file_id: info.file_id.clone(),
+                    available_ips: config.local_address.clone().into(),
+                    max_redirects: config.max_redirects,
+                    connect_timeout: config.connect_timeout,
+                },
+                requested_url,
+            )
             .map_err(Event::BuildClientError)?;
 
             file_alloc::init_fast_alloc();
@@ -263,6 +269,65 @@ mod tests {
             ["Another Bad Name"],
             "only the header not already reported by the prefetch is emitted"
         );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// `Proxy-Authorization` from the merged configuration is reported once as
+    /// `InvalidHeader` and omitted, so the pipeline builds instead of failing
+    /// with `BuildClientError::UnsupportedHeader`.
+    #[tokio::test]
+    async fn proxy_authorization_is_reported_and_pipeline_still_builds() {
+        let dir =
+            std::env::temp_dir().join(format!("fd_pipeline_proxy_auth_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let path = dir.join("out.part");
+        tokio::fs::write(&path, b"").await.unwrap();
+
+        let url = url::Url::parse("https://example.com/file.bin").unwrap();
+        let info = UrlInfo {
+            size: 16,
+            raw_name: "file.bin".to_string(),
+            range_probe: fast_down::RangeProbe::Unsupported,
+            fast_download: false,
+            final_url: url.clone(),
+            file_id: fast_down::FileId::default(),
+            content_type: None,
+        };
+        let headers = std::collections::HashMap::from([(
+            "Proxy-Authorization".to_string(),
+            "Basic proxy-secret".to_string(),
+        )]);
+        let config = Config {
+            headers: headers.into(),
+            ..Config::default()
+        };
+        let (tx, rx) = create_channel();
+        let token = CancellationToken::new();
+        let built = build_pipeline(
+            &config,
+            &info,
+            &url,
+            &path,
+            &tx,
+            &token,
+            CookieStore::default(),
+            &[],
+        )
+        .await;
+        assert!(
+            matches!(built, Some(Ok(_))),
+            "an unsupported header must be reported, not fail the pipeline build"
+        );
+        drop(tx);
+        let mut reported = Vec::new();
+        while let Ok(event) = rx.recv().await {
+            if let Event::InvalidHeader(name) = event {
+                reported.push(name);
+            }
+        }
+        assert_eq!(reported, ["Proxy-Authorization"]);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

@@ -381,6 +381,53 @@ mod tests {
         );
     }
 
+    /// `Proxy-Authorization` is a header the download client cannot send. It
+    /// must be reported as `InvalidHeader` and omitted consistently, including
+    /// from a recorded `.fd` merged into the download configuration, instead of
+    /// failing later with `BuildClientError::UnsupportedHeader`.
+    #[tokio::test]
+    async fn a_proxy_authorization_header_is_reported_as_invalid_and_omitted() {
+        let (addr, hits) = retry_after_server("0").await;
+        let url = Url::parse(&format!("http://{addr}/file.bin")).unwrap();
+        let mut headers = std::collections::HashMap::new();
+        headers.insert(
+            "Proxy-Authorization".to_string(),
+            "Basic proxy-secret".to_string(),
+        );
+        let config = Config {
+            proxy: Proxy::No,
+            retry_times: 1,
+            retry_gap: Duration::ZERO,
+            headers: headers.into(),
+            ..Config::default()
+        };
+        let (tx, rx) = create_channel();
+        let result = prefetch(&url, &config, &CookieStore::default(), &tx).await;
+        drop(tx);
+
+        assert!(
+            matches!(
+                result,
+                Err(PlanError::Prefetch(HttpError::Request(
+                    ReqwestResponseError::StatusCode(_)
+                )))
+            ),
+            "the probe must still reach the server instead of failing client \
+             construction, got {result:?}"
+        );
+        assert!(
+            hits.load(Ordering::SeqCst) >= 1,
+            "the request must have been attempted without the unsupported header"
+        );
+        let mut reported = Vec::new();
+        while let Ok(event) = rx.recv().await {
+            if let Event::InvalidHeader(name) = event {
+                reported.push(name);
+            }
+        }
+        assert_eq!(reported, ["Proxy-Authorization"]);
+    }
+
     #[test]
     fn local_address_rotates_across_prefetch_attempts() {
         use std::net::{IpAddr, Ipv4Addr};

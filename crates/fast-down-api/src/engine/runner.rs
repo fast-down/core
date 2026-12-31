@@ -377,6 +377,10 @@ pub fn run(prepared: PreparedRun, policy: impl Into<StartPolicy>, tx: Tx, ctx: &
 /// the output always come from the same plan.
 pub struct PreparedRun {
     pub(crate) record: Record,
+    /// The URL the caller asked to resolve, kept apart from `record.url` (which
+    /// can still hold the recorded URL on a `UrlChanged` mismatch): a fresh
+    /// fallback persists this URL and the pipeline scopes credentials to it.
+    pub(crate) requested_url: url::Url,
     pub(crate) origin_config: PartialConfig,
     pub(crate) fd_path: Option<PathBuf>,
     pub(crate) final_path: PathBuf,
@@ -402,6 +406,7 @@ async fn drive(
 ) -> TerminationReason {
     let PreparedRun {
         mut record,
+        requested_url,
         origin_config,
         fd_path,
         final_path,
@@ -465,6 +470,7 @@ async fn drive(
         mut created,
     } = match resolve_target(
         record,
+        &requested_url,
         &origin_config,
         fd_path,
         &final_path,
@@ -487,6 +493,7 @@ async fn drive(
     if let Err(reason) = revalidate_part_after_store(
         policy,
         &mut record,
+        &requested_url,
         &origin_config,
         name.as_ref(),
         &info,
@@ -508,10 +515,16 @@ async fn drive(
 
     // 3. Build the run config and the pull/push pipeline.
     let config = record.config.clone().build();
+    // A fresh fallback above can rebuild the record from `origin_config` and
+    // change `cookie_store` after the probe's store was chosen; reconcile the
+    // store with the final configuration so Event::Start and the `.fd` agree
+    // with the client that actually runs (disabled means no cookie is sent).
+    let cookie_store =
+        crate::state::reconcile_cookie_store(cookie_store, config.cookie_store, &resp);
     let (puller, pusher) = match build_pipeline(
         &config,
         &info,
-        &record.url,
+        &requested_url,
         &tmp_path,
         tx,
         token,
@@ -544,7 +557,8 @@ async fn drive(
     let (record, session_end) =
         drive_session(record, &fd_path, &info, &config, session, tx, token).await;
 
-    if let Some(reason) = session_ending(session_end, record.is_complete(info.size)) {
+    let record_complete = session_completed(session_end, &record, &info);
+    if let Some(reason) = session_ending(session_end, record_complete) {
         // A caller cancel that preempted the session, or an engine give-up,
         // leaves nothing to resume only when no byte was recorded; an empty
         // pair this run created is dropped instead of a permanent 0% task.
@@ -602,6 +616,39 @@ const fn give_up_reason(record_complete: bool, engine_aborted: bool) -> Option<T
         Some(TerminationReason::Failed)
     } else {
         None
+    }
+}
+
+/// Whether the record accounts for the whole remote resource at the end of
+/// `session_end`.
+///
+/// For a known size this is [`record_is_complete`]. For an unknown-size
+/// response (`info.size == 0`) there is no declared length to compare against:
+/// a session that ended on its own read the response body to EOF, so it
+/// completed regardless of how many ranges were recorded. Only an engine
+/// give-up can leave a partially written unknown-size stream; that stays
+/// resumable (`Incomplete`) when any progress was recorded and complete
+/// (`Failed`, nothing to resume) when no byte was.
+fn session_completed(session_end: SessionEnd, record: &Record, info: &UrlInfo) -> bool {
+    match session_end {
+        SessionEnd::EngineEnded { aborted: false } if info.size == 0 => true,
+        _ => record_is_complete(record, info),
+    }
+}
+
+/// Whether `record` accounts for the whole remote file.
+///
+/// [`UrlInfo::size`] is `0` when the remote did not declare a length *or* for a
+/// genuinely empty file. [`Record::is_complete`] treats `0` as complete, so an
+/// interrupted unknown-size download that already recorded bytes would
+/// otherwise be misclassified as `Failed` (nothing left to resume) instead of
+/// `Incomplete`. With unknown size, any recorded progress means the file is not
+/// known to be complete; a zero-byte file records no progress at all.
+fn record_is_complete(record: &Record, info: &UrlInfo) -> bool {
+    if info.size == 0 {
+        record.progress().is_empty()
+    } else {
+        record.is_complete(info.size)
     }
 }
 
@@ -713,7 +760,19 @@ async fn redecide_start(
     info: &UrlInfo,
     tx: &Tx,
 ) -> Result<Option<bool>, TerminationReason> {
-    let outcome = match adopt_recorded_progress(record, fd_path, info).await {
+    let adopted = adopt_recorded_progress(record, fd_path, info).await;
+    let outcome = match adopted {
+        // A same-size identity change can be forced through, but the `.part`
+        // still has to hold the recorded bytes: truncation is never force-safe,
+        // so re-measure the part before the policy can choose `Resume`.
+        Some(outcome)
+            if matches!(
+                outcome,
+                ResumeOutcome::Mismatch(StateError::FileChanged { .. })
+            ) =>
+        {
+            Some(reprobe_part(record, fd_path).await.unwrap_or(outcome))
+        }
         Some(outcome) => Some(outcome),
         None => reprobe_part(record, fd_path).await,
     };
@@ -777,13 +836,15 @@ async fn adopt_recorded_progress(
     }
 }
 
-/// Re-measure the `.part` after the `.fd` was persisted and before the sink
-/// opens it.
+/// Re-measure the `.part` after the `.fd` was written and before the sink opens
+/// it, and only then persist a forced identity refresh.
 ///
 /// [`redecide_start`] runs before [`resolve_target`] claims the pair and stores
-/// the `.fd`, and `record.store` is asynchronous; a `.part` truncated during
-/// that window would let the sink extend it with zeros over the missing span.
-/// Re-applying `policy` here catches that change before the sink exists.
+/// the starting `.fd`, and `record.store` is asynchronous; a `.part` truncated
+/// during that window would let the sink extend it with zeros over the missing
+/// span. Re-applying `policy` here catches that change before the sink exists.
+/// Deferring [`Record::refresh_identity`] until the part passed this check also
+/// keeps a refused run from rewriting the recorded identity on disk.
 ///
 /// This narrows the window rather than closing it: the sink still opens the
 /// `.part` after this check, and a truncation landing between the check and
@@ -796,6 +857,7 @@ async fn adopt_recorded_progress(
 async fn revalidate_part_after_store(
     policy: StartPolicy,
     record: &mut Record,
+    requested_url: &url::Url,
     origin_config: &PartialConfig,
     name: Option<&RecordedName>,
     info: &UrlInfo,
@@ -810,6 +872,16 @@ async fn revalidate_part_after_store(
         return Ok(());
     }
     let Some(outcome) = reprobe_part(record, Some(fd_path)).await else {
+        // The part is still ready. Persist the refreshed identity only now,
+        // after the check, so a run rejected below leaves the old `.fd`
+        // identity in place.
+        if record.validate(info).is_err() {
+            record.refresh_identity(info);
+            if let Err(e) = record.store(fd_path).await {
+                let _ = tx.send(Event::StateSaveError(e));
+                return Err(TerminationReason::Failed);
+            }
+        }
         return Ok(());
     };
     match decide(policy, &outcome) {
@@ -820,7 +892,7 @@ async fn revalidate_part_after_store(
         }
         Fate::Fresh => {
             *resuming = false;
-            *record = fresh_over(record, origin_config, name, info);
+            *record = fresh_over(requested_url, origin_config, name, info);
             // If the `.part` disappeared in the window, recreate it before
             // `build_pipeline` opens it, and remember that this run owns it.
             let part_exists = match fs::metadata(tmp_path).await {
@@ -875,6 +947,7 @@ struct Target {
 #[allow(clippy::too_many_arguments)]
 async fn resolve_target(
     mut record: Record,
+    requested_url: &url::Url,
     origin_config: &PartialConfig,
     fd_path: Option<PathBuf>,
     final_path: &Path,
@@ -912,12 +985,10 @@ async fn resolve_target(
         };
         let tmp = crate::utils::part_path(&fd_path);
         let claim = claim_or_report(&fd_path, tx)?;
-        // A forced resume accepts an identity change only because the size
-        // still matches. Refresh the stored identity to the current remote so
-        // a later `Auto` run does not see the old headers and re-detect the
-        // change; the bytes already recorded and the new identity are now
-        // consistent with this run's continuation.
-        record.refresh_identity(info);
+        // The identity refresh for a forced resume is deliberately *not*
+        // persisted here: `revalidate_part_after_store` re-measures the `.part`
+        // first and only then refreshes the stored identity, so a rejected run
+        // never rewrites the `.fd`.
         (claim, fd_path, tmp, CreatedFiles::default())
     } else if let Some(fd_path) = fd_path {
         // Fresh over an existing pair: reuse the location and the `.part`, but
@@ -955,7 +1026,7 @@ async fn resolve_target(
             part: part_is_new,
             fd: fd_is_new,
         };
-        record = fresh_over(&record, origin_config, name, info);
+        record = fresh_over(requested_url, origin_config, name, info);
         (claim, fd_path, tmp, created)
     } else {
         let (claim, fd_path, tmp_path) = paths::claim_pair(final_path, tx).await?;
@@ -1425,8 +1496,13 @@ where
 /// The name layer is applied on top: it is what resolved `final_path`, so the
 /// `.fd` this run persists must resolve the same output when it is read back,
 /// instead of falling back to the caller's (possibly different, or unset) name.
+///
+/// The persisted URL is `requested_url` (the URL this run resolved), never the
+/// stale `record.url`: on a `UrlChanged` mismatch `record.url` intentionally
+/// keeps the *recorded* URL for inspection, while the fresh `.fd` must name the
+/// resource that was actually requested.
 fn fresh_over(
-    record: &Record,
+    requested_url: &url::Url,
     origin_config: &PartialConfig,
     name: Option<&RecordedName>,
     info: &UrlInfo,
@@ -1435,7 +1511,7 @@ fn fresh_over(
     if let Some(name) = name {
         name.apply(&mut fresh_partial);
     }
-    let mut fresh = Record::new(record.url.clone(), fresh_partial);
+    let mut fresh = Record::new(requested_url.clone(), fresh_partial);
     fresh.refresh_identity(info);
     fresh
 }
@@ -1590,6 +1666,7 @@ mod tests {
         let (tx, _rx) = create_channel();
         let target = resolve_target(
             record,
+            &download_url(),
             &origin,
             Some(fd.clone()),
             &final_path,
@@ -1901,6 +1978,49 @@ mod tests {
         );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A remote of size 0 may be an empty file or an unknown-size response. Once
+    /// progress was recorded it cannot be complete, so an engine give-up must
+    /// stay `Incomplete` (resumable) instead of being misread as `Failed`.
+    #[test]
+    fn an_unknown_size_record_with_progress_is_not_complete() {
+        let mut record = Record::new(download_url(), PartialConfig::default());
+        record.set_progress(vec![0..64]);
+        let mut info = one_byte_info();
+        info.size = 0;
+        assert!(
+            !record_is_complete(&record, &info),
+            "recorded progress on an unknown-size remote is not a complete file"
+        );
+        let engine_give_up = SessionEnd::EngineEnded { aborted: true };
+        assert_eq!(
+            session_ending(
+                engine_give_up,
+                session_completed(engine_give_up, &record, &info),
+            ),
+            Some(TerminationReason::Incomplete),
+            "an interrupted unknown-size download with progress is resumable"
+        );
+        let natural_end = SessionEnd::EngineEnded { aborted: false };
+        assert_eq!(
+            session_ending(natural_end, session_completed(natural_end, &record, &info)),
+            None,
+            "a naturally ended unknown-size download with progress is complete and must finalize"
+        );
+        let empty = Record::new(download_url(), PartialConfig::default());
+        assert!(
+            record_is_complete(&empty, &info),
+            "a genuinely empty file records no progress and is complete"
+        );
+        assert_eq!(
+            session_ending(
+                engine_give_up,
+                session_completed(engine_give_up, &empty, &info),
+            ),
+            Some(TerminationReason::Failed),
+            "an engine give-up with no recorded progress has nothing left to resume"
+        );
     }
 
     #[test]
@@ -2289,6 +2409,7 @@ mod tests {
         let record = Record::new(download_url(), PartialConfig::default());
         let target = resolve_target(
             record.clone(),
+            &download_url(),
             &origin,
             Some(fd.clone()),
             &final_path,
@@ -2319,6 +2440,7 @@ mod tests {
         tokio::fs::write(&part, b"old part").await.unwrap();
         let target = resolve_target(
             record,
+            &download_url(),
             &origin,
             Some(fd.clone()),
             &final_path,
@@ -2371,6 +2493,7 @@ mod tests {
         let result = revalidate_part_after_store(
             StartPolicy::forced(),
             &mut record,
+            &download_url(),
             &PartialConfig::default(),
             None,
             &info,
@@ -2429,6 +2552,7 @@ mod tests {
         revalidate_part_after_store(
             StartPolicy::auto(),
             &mut record,
+            &download_url(),
             &PartialConfig::default(),
             None,
             &info,
@@ -2466,6 +2590,7 @@ mod tests {
         revalidate_part_after_store(
             StartPolicy::auto(),
             &mut record,
+            &download_url(),
             &PartialConfig::default(),
             None,
             &info,
@@ -2578,6 +2703,57 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
+    /// A forced resume must re-measure the part before the refreshed identity is
+    /// persisted: a `.part` truncated between planning and starting is refused
+    /// and the `.fd` keeps its old identity.
+    #[tokio::test]
+    async fn a_forced_resume_does_not_rewrite_identity_over_a_truncated_part() {
+        let dir =
+            std::env::temp_dir().join(format!("fd_runner_forced_truncated_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let fd = dir.join("out.fd");
+        let part = crate::utils::part_path(&fd);
+        let final_path = dir.join("out.bin");
+
+        let mut on_disk = Record::new(download_url(), PartialConfig::default());
+        on_disk.size = 100;
+        on_disk.etag = Some("old".into());
+        on_disk.last_modified = Some("old-lm".into());
+        on_disk.set_progress(vec![0..64]);
+        on_disk.store(&fd).await.unwrap();
+        tokio::fs::write(&part, vec![0u8; 16]).await.unwrap();
+
+        let mut record = on_disk.clone();
+        let mut info = one_byte_info();
+        info.size = 100;
+        info.file_id = fast_down::FileId::new(Some("new"), Some("new-lm"));
+        let (tx, rx) = create_channel();
+        let outcome = redecide_start(
+            StartPolicy::forced(),
+            &mut record,
+            Some(&fd),
+            &final_path,
+            &info,
+            &tx,
+        )
+        .await
+        .expect_err("a truncated part must be refused even after an identity change");
+        drop(tx);
+        assert_eq!(outcome, TerminationReason::Failed);
+        let mut truncated = false;
+        while let Ok(event) = rx.recv().await {
+            if matches!(event, Event::ResumeError(StateError::Truncated { .. })) {
+                truncated = true;
+            }
+        }
+        assert!(truncated, "the truncation must be reported");
+        let stored = Record::load(&fd).await.unwrap();
+        assert_eq!(stored.etag.as_deref(), Some("old"));
+        assert_eq!(stored.last_modified.as_deref(), Some("old-lm"));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
     /// A forced resume refreshes the stored identity to the current remote, so
     /// an interrupted forced run leaves a pair that a later `Auto` run treats as
     /// resumable instead of detecting the old identity again.
@@ -2606,8 +2782,9 @@ mod tests {
             ..PartialConfig::default()
         };
         let (tx, _rx) = create_channel();
-        let target = resolve_target(
+        let mut target = resolve_target(
             record,
+            &download_url(),
             &origin,
             Some(fd.clone()),
             &final_path,
@@ -2618,6 +2795,24 @@ mod tests {
         )
         .await
         .expect("resuming target resolves");
+        let mut resuming = true;
+        let mut created = CreatedFiles::default();
+        revalidate_part_after_store(
+            StartPolicy::forced(),
+            &mut target.record,
+            &download_url(),
+            &origin,
+            None,
+            &info,
+            &target.fd_path.clone(),
+            &target.tmp_path.clone(),
+            &final_path,
+            &mut resuming,
+            &mut created,
+            &tx,
+        )
+        .await
+        .expect("the ready part passes revalidation");
         assert_eq!(target.record.etag.as_deref(), Some("new"));
         assert_eq!(target.record.last_modified.as_deref(), Some("new-lm"));
         let stored = Record::load(&fd).await.unwrap();

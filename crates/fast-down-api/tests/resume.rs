@@ -22,8 +22,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use fast_down_api::{
-    Ctx, Event, PartialConfig, Record, Rx, StartMode, State, StateError, TerminationReason, Tx,
-    WriteMethod, create_channel,
+    Ctx, Event, PartialConfig, Record, ResumeOutcome, Rx, StartMode, State, StateError,
+    TerminationReason, Tx, WriteMethod, create_channel,
 };
 use futures::StreamExt;
 use futures::stream::unfold;
@@ -3212,4 +3212,262 @@ async fn test_download_from_fd_uses_fd_url_when_none_given() {
     );
     let got = tokio::fs::read(&final_path).await.expect("read final file");
     assert_eq!(got, original_bytes(), "resumed content mismatch");
+}
+
+/// A forced identity refresh must be persisted only after the `.part` passes
+/// revalidation: truncating the part between `build` and `start` makes the
+/// forced run fail and leaves the old identity in the `.fd`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::single_range_in_vec_init)]
+async fn test_forced_resume_truncated_part_after_build_keeps_old_identity() {
+    let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+    let (_server, url) = start_server(body.clone(), "new-etag", "LM-new", true).await;
+    let dir = temp_dir("forced_truncated_after_build");
+    let final_path = dir.join("out.bin");
+    let fd = final_path.with_added_extension("fd");
+    let part = final_path.with_added_extension("part");
+
+    std::fs::write(&part, vec![0u8; 1024]).unwrap();
+    let mut record = Record::new(Url::parse(&url).unwrap(), PartialConfig::default());
+    record.size = body.len() as u64;
+    record.etag = Some("old-etag".into());
+    record.last_modified = Some("LM-old".into());
+    record.set_progress(vec![0..1024]);
+    record.store(&fd).await.unwrap();
+
+    let mut cfg = make_config_with(&dir, 2, 1024);
+    cfg.proxy = Some(fast_down_api::fast_down::Proxy::No);
+    let (tx, rx) = create_channel();
+    let ready = State::new(Url::parse(&url).unwrap(), cfg)
+        .build(&tx)
+        .await
+        .expect("build");
+    assert!(
+        matches!(
+            ready.outcome,
+            ResumeOutcome::Mismatch(StateError::FileChanged { .. })
+        ),
+        "precondition: the changed identity is a same-size mismatch, got {:?}",
+        ready.outcome
+    );
+
+    // The `.part` is truncated after planning and before starting.
+    std::fs::write(&part, vec![0u8; 16]).unwrap();
+    let ctx = Ctx::new();
+    let handle = ready.start(StartMode::Forced, tx, &ctx);
+    let events = timeout(DRAIN_BUDGET, drain(rx))
+        .await
+        .expect("the refused forced run must terminate");
+    assert_eq!(handle.await, TerminationReason::Failed);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::ResumeError(StateError::Truncated {
+                actual_size: 16,
+                recorded_size: 1024
+            })
+        )),
+        "the truncation must be reported, got {events:?}"
+    );
+
+    let stored = Record::load(&fd).await.expect("the .fd must survive");
+    assert_eq!(
+        stored.etag.as_deref(),
+        Some("old-etag"),
+        "a refused forced start must not persist the new identity"
+    );
+    assert_eq!(stored.last_modified.as_deref(), Some("LM-old"));
+    assert_eq!(stored.progress().to_vec(), vec![0..1024]);
+}
+
+/// URL A recorded in the `.fd`, URL B requested: an `Auto` fallback must write
+/// URL B into the new `.fd` and scope credentials to B (not to the stale
+/// recorded URL A), even when the final redirect target has A's origin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines, clippy::single_range_in_vec_init)]
+async fn test_url_changed_fallback_writes_requested_url_and_scopes_headers_to_it() {
+    use hyper::header::AUTHORIZATION;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    let body = vec![0x5Au8; 16 * 1024];
+    let seen_auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    let hits_a = Arc::clone(&seen_auth);
+    let served_body = Arc::new(body.clone());
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener_a.accept().await.unwrap();
+            let hits = Arc::clone(&hits_a);
+            let served = Arc::clone(&served_body);
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let hits = Arc::clone(&hits);
+                    let served = Arc::clone(&served);
+                    async move {
+                        let auth = req
+                            .headers()
+                            .get(AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        hits.lock().unwrap().push(auth);
+                        let total = served.len();
+                        if let Some(header) = req
+                            .headers()
+                            .get(RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string)
+                            && let Some((start, end)) = parse_range(&header, total)
+                        {
+                            let chunk = served[start..end].to_vec();
+                            let end_inclusive = end - 1;
+                            return Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::PARTIAL_CONTENT)
+                                    .header(
+                                        CONTENT_RANGE,
+                                        format!("bytes {start}-{end_inclusive}/{total}"),
+                                    )
+                                    .header(ACCEPT_RANGES, "bytes")
+                                    .header(CONTENT_LENGTH, chunk.len().to_string())
+                                    .header(ETAG, "v1")
+                                    .header(LAST_MODIFIED, "LM-v1")
+                                    .body(body_of(chunk, None))
+                                    .unwrap(),
+                            );
+                        }
+                        Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_LENGTH, total.to_string())
+                            .header(ACCEPT_RANGES, "bytes")
+                            .header(ETAG, "v1")
+                            .header(LAST_MODIFIED, "LM-v1")
+                            .body(body_of((*served).clone(), None))
+                            .unwrap())
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    let final_url = format!("http://{addr_a}/video.bin");
+    let final_url_for_redirect = final_url.clone();
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener_b.accept().await.unwrap();
+            let location = final_url_for_redirect.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |_req: Request<Incoming>| {
+                    let location = location.clone();
+                    async move {
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::FOUND)
+                                .header(LOCATION, location)
+                                .body(BoxBody::new(Empty::<Bytes>::new()))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    let requested = Url::parse(&format!("http://{addr_b}/requested.bin")).unwrap();
+    let recorded_url = Url::parse(&final_url).unwrap();
+    let dir = temp_dir("url_changed_fallback_origin");
+    let final_path = dir.join("out.bin");
+    let fd = final_path.with_added_extension("fd");
+    let part = final_path.with_added_extension("part");
+    std::fs::write(&part, vec![0u8; 1024]).unwrap();
+
+    let mut record = Record::new(recorded_url.clone(), PartialConfig::default());
+    record.size = body.len() as u64;
+    record.etag = Some("v1".into());
+    record.last_modified = Some("LM-v1".into());
+    record.set_progress(vec![0..1024]);
+    record.store(&fd).await.unwrap();
+
+    let headers = fast_down_api::Headers::from(HashMap::from([(
+        "Authorization".to_string(),
+        "Bearer caller-secret".to_string(),
+    )]));
+    let config = PartialConfig {
+        save_dir: Some(dir.clone()),
+        filename: Some("out.bin".into()),
+        parse_filename: Some(false),
+        overwrite: Some(true),
+        proxy: Some(fast_down_api::fast_down::Proxy::No),
+        headers: Some(headers),
+        ..Default::default()
+    };
+    let (tx, rx) = create_channel();
+    let ready = State::at_path(requested.clone(), fd.clone(), config)
+        .build(&tx)
+        .await
+        .expect("build");
+    assert!(
+        matches!(
+            ready.outcome,
+            ResumeOutcome::Mismatch(StateError::UrlChanged { .. })
+        ),
+        "precondition: URL A vs requested B is UrlChanged, got {:?}",
+        ready.outcome
+    );
+    assert_eq!(ready.record.url, recorded_url);
+
+    let ctx = Ctx::new();
+    let handle = ready.start(StartMode::Auto, tx, &ctx);
+    let mut fd_url_during_run = None;
+    let events = timeout(DRAIN_BUDGET, async {
+        let mut events = Vec::new();
+        while let Ok(event) = rx.recv().await {
+            if matches!(event, Event::Start { .. }) {
+                fd_url_during_run = Record::load(&fd).await.ok().map(|record| record.url);
+            }
+            let terminal = matches!(event, Event::Terminated(_));
+            events.push(event);
+            if terminal {
+                break;
+            }
+        }
+        events
+    })
+    .await
+    .expect("the fallback run must terminate");
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Renamed(_))),
+        "the fallback must complete the download, got {events:?}"
+    );
+    assert_eq!(handle.await, TerminationReason::Completed);
+    assert_eq!(
+        fd_url_during_run.as_ref(),
+        Some(&requested),
+        "the new .fd must record requested URL B, not recorded URL A"
+    );
+    assert_eq!(tokio::fs::read(&final_path).await.unwrap(), body);
+
+    {
+        let hits = seen_auth.lock().unwrap();
+        assert!(
+            !hits.is_empty(),
+            "the target server must have served requests"
+        );
+        assert!(
+            hits.iter().all(Option::is_none),
+            "Authorization must be stripped based on requested URL B, not recorded URL A: {hits:?}"
+        );
+        drop(hits);
+    }
 }

@@ -18,11 +18,12 @@ use fast_down_api::{
     Ctx, Event, PartialConfig, PlanError, Record, ResumeOutcome, Rx, StartMode, State, StateError,
     TerminationReason, WriteMethod, create_channel,
 };
-use http_body_util::BodyExt;
 use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::header::{
-    ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, COOKIE, ETAG, LAST_MODIFIED, RANGE, SET_COOKIE,
+    ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, COOKIE, ETAG, LAST_MODIFIED, LOCATION, RANGE,
+    SET_COOKIE,
 };
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -64,12 +65,20 @@ struct TestServer {
     /// How many requests carried a `Range` header, so a test can assert it
     /// actually exercised range traffic instead of the reused probe response.
     ranged_requests: Arc<AtomicU64>,
+    /// How many ranged requests were refused with 403 because the session
+    /// cookie was missing, proving the client did not send it.
+    missing_session_requests: Arc<AtomicU64>,
 }
 
 impl TestServer {
     /// How many requests carried a `Range` header so far.
     fn ranged_requests(&self) -> u64 {
         self.ranged_requests.load(Ordering::Relaxed)
+    }
+
+    /// How many ranged requests were refused for a missing session cookie.
+    fn missing_session_requests(&self) -> u64 {
+        self.missing_session_requests.load(Ordering::Relaxed)
     }
 
     async fn serve(&self) -> String {
@@ -133,6 +142,9 @@ async fn handle(
         && parsed != Some((0, 1))
         && !has_session_cookie(&req, expected)
     {
+        server
+            .missing_session_requests
+            .fetch_add(1, Ordering::Relaxed);
         return Ok(Response::builder()
             .status(StatusCode::FORBIDDEN)
             .body(http_body_util::Full::new(Bytes::new()).boxed())
@@ -291,6 +303,7 @@ async fn start_server_with(
             fail_ranges: false,
         })),
         ranged_requests: Arc::new(AtomicU64::new(0)),
+        missing_session_requests: Arc::new(AtomicU64::new(0)),
     };
     let url = server.serve().await;
     (server, url)
@@ -311,6 +324,7 @@ async fn start_server_failing_probe(body: Vec<u8>, etag: &str) -> (TestServer, S
             fail_ranges: true,
         })),
         ranged_requests: Arc::new(AtomicU64::new(0)),
+        missing_session_requests: Arc::new(AtomicU64::new(0)),
     };
     let url = server.serve().await;
     (server, url)
@@ -2276,6 +2290,7 @@ async fn start_server_with_session(
             fail_ranges: false,
         })),
         ranged_requests: Arc::new(AtomicU64::new(0)),
+        missing_session_requests: Arc::new(AtomicU64::new(0)),
     };
     let url = server.serve().await;
     (server, url)
@@ -2329,4 +2344,695 @@ async fn a_cookie_set_by_the_probe_reaches_the_range_requests() {
     );
     assert_eq!(handle.await, TerminationReason::Completed);
     assert_eq!(std::fs::read(dir.join("out.bin")).unwrap(), payload);
+}
+
+/// A chunked response (no `Content-Length`) with a body delivered in several
+/// chunks has `info.size == 0`. When the engine ends on its own after reading the
+/// body to EOF, the run is complete and must be finalized/renamed rather than
+/// reported as `Incomplete`.
+#[tokio::test(flavor = "multi_thread")]
+async fn chunked_download_without_content_length_completes() {
+    const CHUNK: usize = 16 * 1024;
+    let payload: Arc<Vec<u8>> =
+        Arc::new((0..CHUNK * 4).map(|i| (i % 251) as u8).collect::<Vec<u8>>());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let served = Arc::clone(&payload);
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let payload = Arc::clone(&served);
+            tokio::spawn(async move {
+                let service = service_fn(move |_req: Request<Incoming>| {
+                    let payload = Arc::clone(&payload);
+                    async move {
+                        let stream = futures::stream::unfold(
+                            (0usize, payload),
+                            |(pos, payload)| async move {
+                                if pos >= payload.len() {
+                                    return None;
+                                }
+                                let end = (pos + CHUNK).min(payload.len());
+                                Some((
+                                    Ok::<_, Infallible>(hyper::body::Frame::data(
+                                        Bytes::copy_from_slice(&payload[pos..end]),
+                                    )),
+                                    (end, payload),
+                                ))
+                            },
+                        );
+                        let body = BodyExt::boxed(http_body_util::StreamBody::new(stream));
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(ETAG, "chunked-etag")
+                                .header(LAST_MODIFIED, "Wed, 21 Oct 2026 07:28:00 GMT")
+                                .body(body)
+                                .expect("chunked 200"),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    let dir = temp_dir("chunked_unknown_size");
+    let mut config = make_config(&dir);
+    // Flush every chunk so the record accumulates progress before the session
+    // ends, which is the case the old unknown-size completeness check misread.
+    config.cache_high_watermark = Some(1);
+    config.cache_low_watermark = Some(0);
+    config.write_buffer_size = Some(1);
+
+    let (tx, rx) = create_channel();
+    let ctx = Ctx::new();
+    let ready = State::new(
+        Url::parse(&format!("http://{addr}/chunked")).unwrap(),
+        config,
+    )
+    .build(&tx)
+    .await
+    .expect("build chunked download");
+    assert_eq!(ready.info.size, 0, "no Content-Length is declared");
+    assert!(
+        !ready.info.fast_download,
+        "a server without usable ranges stays on the single-stream path"
+    );
+    let final_path = ready.final_path.clone();
+
+    let drain = tokio::spawn(run_to_end(rx));
+    let handle = ready.start(StartMode::Auto, tx, &ctx);
+    assert_eq!(drain.await.unwrap(), TerminationReason::Completed);
+    assert_eq!(handle.await, TerminationReason::Completed);
+    assert_eq!(std::fs::read(&final_path).unwrap(), *payload);
+    assert!(
+        !final_path.with_added_extension("fd").exists(),
+        "a completed unknown-size download removes its .fd after the rename"
+    );
+}
+
+/// The unpinned probe runs with the caller's configuration (cookies disabled
+/// here), but the existing `.fd` it finds enables `cookie_store`. The prefetch
+/// response's `Set-Cookie` must seed the enabled download store so the resumed
+/// range requests carry the session cookie.
+#[tokio::test(flavor = "multi_thread")]
+async fn unpinned_resume_keeps_the_prefetch_session_cookie() {
+    let size = FILE_SIZE;
+    let half = size / 2;
+    let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+    let (server, url) = start_server_with_session(payload.clone(), "v1", "unpinned").await;
+    let dir = temp_dir("cookie_unpinned");
+
+    let fd = dir.join("out.bin").with_added_extension("fd");
+    let part = dir.join("out.bin").with_added_extension("part");
+    std::fs::write(&part, &payload[..half]).expect("seed .part");
+    let mut record = Record::new(
+        Url::parse(&url).unwrap(),
+        PartialConfig {
+            cookie_store: Some(true),
+            ..make_config(&dir)
+        },
+    );
+    record.size = size as u64;
+    record.etag = Some(std::sync::Arc::from("v1"));
+    record.last_modified = Some(std::sync::Arc::from("Wed, 21 Oct 2026 07:28:00 GMT"));
+    record.set_progress(vec![0..half as u64]);
+    record.store(&fd).await.expect("write the .fd");
+
+    let mut config = make_config(&dir);
+    assert_eq!(
+        config.cookie_store, None,
+        "the caller keeps cookies disabled; only the recorded .fd enables them"
+    );
+    config.min_chunk_size = Some(64 * 1024);
+    config.stall_timeout = Some(Duration::from_secs(5));
+
+    let (tx, rx) = create_channel();
+    let ctx = Ctx::new();
+    let ready = State::new(Url::parse(&url).unwrap(), config)
+        .build(&tx)
+        .await
+        .expect("build unpinned resume");
+    assert!(
+        matches!(ready.outcome, ResumeOutcome::Resumable),
+        "the seeded .fd is found and resumed, got {:?}",
+        ready.outcome
+    );
+    let handle = ready.start(StartMode::Auto, tx, &ctx);
+    while rx.recv().await.is_ok() {}
+
+    assert_eq!(
+        server.missing_session_requests(),
+        0,
+        "the resumed ranged requests must carry the cookie the prefetch response set"
+    );
+    assert!(
+        server.ranged_requests() > 1,
+        "the run issued {} ranged requests, so it never exercised the cookie",
+        server.ranged_requests()
+    );
+    assert_eq!(handle.await, TerminationReason::Completed);
+    assert_eq!(std::fs::read(dir.join("out.bin")).unwrap(), payload);
+}
+
+/// An old `.fd` with `cookie_store = true` falls back to a fresh download whose
+/// final configuration has cookies disabled. The prefetch (run with the
+/// recorded cookie setting because the `.fd` is pinned) may have earned a
+/// cookie, but the fresh run's client must not send it.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::too_many_lines)]
+async fn fresh_start_disables_the_recorded_cookie_store() {
+    use std::sync::atomic::AtomicU64 as Counter;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let size = FILE_SIZE;
+    let half = size / 2;
+    let payload: Arc<Vec<u8>> = Arc::new((0..size).map(|i| (i % 251) as u8).collect());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let missing_cookie = Arc::new(Counter::new(0));
+    let served = Arc::clone(&payload);
+    let missing_for_server = Arc::clone(&missing_cookie);
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let payload = Arc::clone(&served);
+            let missing = Arc::clone(&missing_for_server);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let read = stream.read(&mut chunk).await.unwrap_or(0);
+                    if read == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..read]);
+                    if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf).into_owned();
+                let mut lines = head.split("\r\n");
+                let request_line = lines.next().unwrap_or_default();
+                if !request_line.starts_with("GET ") {
+                    return;
+                }
+                let total = payload.len();
+                let mut range_header = None;
+                let mut has_cookie = false;
+                for line in lines {
+                    let Some((name, value)) = line.split_once(':') else {
+                        continue;
+                    };
+                    let name = name.trim().to_ascii_lowercase();
+                    let value = value.trim();
+                    if name == "range" {
+                        range_header = Some(value.to_string());
+                    } else if name == "cookie"
+                        && value
+                            .split(';')
+                            .any(|part| part.trim() == "session=fallback")
+                    {
+                        has_cookie = true;
+                    }
+                }
+                if let Some(header) = range_header {
+                    let parsed = header
+                        .trim()
+                        .strip_prefix("bytes=")
+                        .and_then(|spec| {
+                            let (start, end) = spec.split_once('-')?;
+                            let start: usize = start.trim().parse().ok()?;
+                            let end: usize = if end.trim().is_empty() {
+                                total
+                            } else {
+                                end.trim().parse::<usize>().ok()?.saturating_add(1)
+                            };
+                            let end = end.min(total);
+                            (start < end).then_some((start, end))
+                        })
+                        .unwrap_or((0, total));
+                    if parsed != (0, 1) && !has_cookie {
+                        missing.fetch_add(1, Ordering::Relaxed);
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    let (start, end) = parsed;
+                    let body = &payload[start..end];
+                    let response_head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{total}\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nETag: v1\r\nLast-Modified: Wed, 21 Oct 2026 07:28:00 GMT\r\nSet-Cookie: session=fallback\r\nConnection: close\r\n\r\n",
+                        end - 1,
+                        body.len()
+                    );
+                    let _ = stream.write_all(response_head.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                    return;
+                }
+                // Metadata: the headers are valid and declare the full size, but
+                // the body stops after a prefix. Prefetch only needs the head;
+                // the fresh download reuses this response, hits the short body,
+                // and retries with a real ranged request.
+                let response_head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nETag: v1\r\nLast-Modified: Wed, 21 Oct 2026 07:28:00 GMT\r\nSet-Cookie: session=fallback\r\nConnection: close\r\n\r\n"
+                );
+
+                let _ = stream.write_all(response_head.as_bytes()).await;
+                let _ = stream.write_all(&payload[..1024]).await;
+            });
+        }
+    });
+
+    let dir = temp_dir("cookie_fresh_fallback");
+    let url = format!("http://{addr}/out.bin");
+    let fd = dir.join("out.bin").with_added_extension("fd");
+    let part = dir.join("out.bin").with_added_extension("part");
+    let mut seeded = vec![0u8; size];
+    seeded[..half].copy_from_slice(&payload[..half]);
+    std::fs::write(&part, &seeded).expect("seed .part");
+    let mut record = Record::new(
+        Url::parse(&url).unwrap(),
+        PartialConfig {
+            cookie_store: Some(true),
+            ..make_config(&dir)
+        },
+    );
+    record.size = size as u64;
+    record.etag = Some(std::sync::Arc::from("v1"));
+    record.last_modified = Some(std::sync::Arc::from("Wed, 21 Oct 2026 07:28:00 GMT"));
+    record.set_progress(vec![0..half as u64]);
+    record.store(&fd).await.expect("write the .fd");
+
+    let mut config = make_config(&dir);
+    config.min_chunk_size = Some(64 * 1024);
+    config.retry_gap = Some(Duration::from_millis(10));
+    config.stall_timeout = Some(Duration::from_secs(2));
+
+    let (tx, rx) = create_channel();
+    let ctx = Ctx::new();
+    let ready = State::at_path(Url::parse(&url).unwrap(), fd, config)
+        .build(&tx)
+        .await
+        .expect("build pinned plan");
+    assert!(
+        matches!(ready.outcome, ResumeOutcome::Resumable),
+        "precondition: the seeded pair is resumable, got {:?}",
+        ready.outcome
+    );
+    let handle = ready.start(StartMode::Fresh, tx, &ctx);
+    let mut start_cookie_store = None;
+    while let Ok(event) = rx.recv().await {
+        if let Event::Start { parsed_config, .. } = event {
+            start_cookie_store = parsed_config.cookie_store;
+        }
+    }
+
+    assert!(
+        missing_cookie.load(Ordering::Relaxed) > 0,
+        "the fresh download client must not send the recorded session cookie"
+    );
+    assert_ne!(
+        start_cookie_store,
+        Some(true),
+        "Event::Start must agree that cookies are disabled for the fresh run"
+    );
+    assert_ne!(
+        handle.await,
+        TerminationReason::Completed,
+        "the server refuses the cookie-less ranged requests, so the fresh run cannot complete"
+    );
+}
+
+/// An unpinned resume whose caller leaves `cookie_store` disabled while the
+/// recorded `.fd` enables it: the probe temporarily uses an enabled jar so a
+/// cookie set on an intermediate 302 is saved and replayed on the final
+/// metadata request, the range probe, and the later range requests. The final
+/// merged config keeps that jar, and the download completes.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::too_many_lines)]
+async fn unpinned_resume_keeps_cookie_set_by_redirect_for_probe_and_download() {
+    let size = FILE_SIZE;
+    let half = size / 2;
+    let payload: Arc<Vec<u8>> = Arc::new((0..size).map(|i| (i % 251) as u8).collect());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let missing_cookie = Arc::new(AtomicU64::new(0));
+    let probe_with_cookie = Arc::new(AtomicU64::new(0));
+    let download_with_cookie = Arc::new(AtomicU64::new(0));
+    let served = Arc::clone(&payload);
+    let missing_for_server = Arc::clone(&missing_cookie);
+    let probe_for_server = Arc::clone(&probe_with_cookie);
+    let download_for_server = Arc::clone(&download_with_cookie);
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let payload = Arc::clone(&served);
+            let missing = Arc::clone(&missing_for_server);
+            let probe_ok = Arc::clone(&probe_for_server);
+            let download_ok = Arc::clone(&download_for_server);
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let payload = Arc::clone(&payload);
+                    let missing = Arc::clone(&missing);
+                    let probe_ok = Arc::clone(&probe_ok);
+                    let download_ok = Arc::clone(&download_ok);
+                    async move {
+                        let path = req.uri().path().to_string();
+                        if path == "/entry" {
+                            return Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::FOUND)
+                                    .header(LOCATION, "/file")
+                                    .header(SET_COOKIE, "session=redirect; Path=/")
+                                    .header(CONTENT_LENGTH, "0")
+                                    .body(Full::new(Bytes::new()))
+                                    .expect("302"),
+                            );
+                        }
+                        let total = payload.len();
+                        let has_cookie = req
+                            .headers()
+                            .get(COOKIE)
+                            .and_then(|value| value.to_str().ok())
+                            .is_some_and(|value| {
+                                value
+                                    .split(';')
+                                    .any(|part| part.trim() == "session=redirect")
+                            });
+                        if let Some(range) = req
+                            .headers()
+                            .get(RANGE)
+                            .and_then(|value| value.to_str().ok())
+                        {
+                            let parsed = parse_range(range, total).unwrap_or((0, total));
+                            if !has_cookie {
+                                missing.fetch_add(1, Ordering::Relaxed);
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::FORBIDDEN)
+                                        .header(CONTENT_LENGTH, "0")
+                                        .body(Full::new(Bytes::new()))
+                                        .expect("403"),
+                                );
+                            }
+                            if parsed == (0, 1) {
+                                probe_ok.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                download_ok.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let (start, end) = parsed;
+                            let body = &payload[start..end];
+                            return Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::PARTIAL_CONTENT)
+                                    .header(
+                                        CONTENT_RANGE,
+                                        format!("bytes {start}-{}/{total}", end - 1),
+                                    )
+                                    .header(ACCEPT_RANGES, "bytes")
+                                    .header(CONTENT_LENGTH, body.len().to_string())
+                                    .header(ETAG, "v1")
+                                    .header(LAST_MODIFIED, "Wed, 21 Oct 2026 07:28:00 GMT")
+                                    .body(Full::new(Bytes::from(body.to_vec())))
+                                    .expect("206"),
+                            );
+                        }
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_LENGTH, total.to_string())
+                                .header(ETAG, "v1")
+                                .header(LAST_MODIFIED, "Wed, 21 Oct 2026 07:28:00 GMT")
+                                .body(Full::new(Bytes::from(payload.as_ref().clone())))
+                                .expect("200"),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    let dir = temp_dir("cookie_redirect_unpinned");
+    let entry_url = format!("http://{addr}/entry");
+    let fd = dir.join("out.bin").with_added_extension("fd");
+    let part = dir.join("out.bin").with_added_extension("part");
+    std::fs::write(&part, &payload[..half]).expect("seed .part");
+    let mut record = Record::new(
+        Url::parse(&entry_url).unwrap(),
+        PartialConfig {
+            cookie_store: Some(true),
+            ..make_config(&dir)
+        },
+    );
+    record.size = size as u64;
+    record.etag = Some(std::sync::Arc::from("v1"));
+    record.last_modified = Some(std::sync::Arc::from("Wed, 21 Oct 2026 07:28:00 GMT"));
+    record.set_progress(vec![0..half as u64]);
+    record.store(&fd).await.expect("write the .fd");
+
+    let mut config = make_config(&dir);
+    assert_eq!(
+        config.cookie_store, None,
+        "the caller leaves cookies unset (disabled by default); only the recorded .fd enables them"
+    );
+    config.min_chunk_size = Some(64 * 1024);
+    config.stall_timeout = Some(Duration::from_secs(5));
+    config.retry_gap = Some(Duration::from_millis(10));
+
+    let (tx, rx) = create_channel();
+    let ctx = Ctx::new();
+    let ready = State::new(Url::parse(&entry_url).unwrap(), config)
+        .build(&tx)
+        .await
+        .expect("build unpinned resume");
+    assert!(
+        matches!(ready.outcome, ResumeOutcome::Resumable),
+        "the seeded .fd is found and resumed, got {:?}",
+        ready.outcome
+    );
+    assert!(
+        probe_with_cookie.load(Ordering::Relaxed) >= 1,
+        "the range probe must carry the cookie saved from the 302 response"
+    );
+    let handle = ready.start(StartMode::Auto, tx, &ctx);
+    while rx.recv().await.is_ok() {}
+
+    assert_eq!(
+        missing_cookie.load(Ordering::Relaxed),
+        0,
+        "every ranged request (probe and download) must carry the redirect cookie"
+    );
+    assert!(
+        download_with_cookie.load(Ordering::Relaxed) >= 1,
+        "the resumed download must issue ranged requests carrying the cookie"
+    );
+    assert_eq!(handle.await, TerminationReason::Completed);
+    assert_eq!(std::fs::read(dir.join("out.bin")).unwrap(), *payload);
+}
+
+/// Counts of requests to a test server's `/file` endpoint, split by whether
+/// they carried the configured custom `Host` header.
+struct HostCapture {
+    old_host: AtomicU64,
+    other_host: AtomicU64,
+    download_ranges: AtomicU64,
+}
+
+/// A local ranged file server. `/entry` answers with the configured redirect
+/// location; `/file` records the `Host` header of every request and serves the
+/// payload. Metadata is a plain `200`, ranged requests are `206`.
+async fn spawn_host_file_server(
+    payload: Arc<Vec<u8>>,
+    redirect_location: Option<String>,
+) -> (std::net::SocketAddr, Arc<HostCapture>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let capture = Arc::new(HostCapture {
+        old_host: AtomicU64::new(0),
+        other_host: AtomicU64::new(0),
+        download_ranges: AtomicU64::new(0),
+    });
+    let served_payload = Arc::clone(&payload);
+    let served_capture = Arc::clone(&capture);
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let payload = Arc::clone(&served_payload);
+            let capture = Arc::clone(&served_capture);
+            let redirect_location = redirect_location.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let payload = Arc::clone(&payload);
+                    let capture = Arc::clone(&capture);
+                    let redirect_location = redirect_location.clone();
+                    async move {
+                        if req.uri().path() == "/entry" {
+                            let location = redirect_location.expect("entry redirect location");
+                            return Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::FOUND)
+                                    .header(LOCATION, location)
+                                    .header(CONTENT_LENGTH, "0")
+                                    .body(Full::new(Bytes::new()))
+                                    .expect("302"),
+                            );
+                        }
+                        if req
+                            .headers()
+                            .get("host")
+                            .and_then(|value| value.to_str().ok())
+                            == Some("virtual.example.com")
+                        {
+                            capture.old_host.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            capture.other_host.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let total = payload.len();
+                        let parsed = req
+                            .headers()
+                            .get(RANGE)
+                            .and_then(|value| value.to_str().ok())
+                            .and_then(|range| parse_range(range, total));
+                        if let Some((start, end)) = parsed {
+                            if (start, end) != (0, 1) {
+                                capture.download_ranges.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let body = &payload[start..end];
+                            return Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::PARTIAL_CONTENT)
+                                    .header(
+                                        CONTENT_RANGE,
+                                        format!("bytes {start}-{}/{total}", end - 1),
+                                    )
+                                    .header(ACCEPT_RANGES, "bytes")
+                                    .header(CONTENT_LENGTH, body.len().to_string())
+                                    .header(ETAG, "v1")
+                                    .header(LAST_MODIFIED, "Wed, 21 Oct 2026 07:28:00 GMT")
+                                    .body(Full::new(Bytes::from(body.to_vec())))
+                                    .expect("206"),
+                            );
+                        }
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_LENGTH, total.to_string())
+                                .header(ETAG, "v1")
+                                .header(LAST_MODIFIED, "Wed, 21 Oct 2026 07:28:00 GMT")
+                                .body(Full::new(Bytes::from(payload.as_ref().clone())))
+                                .expect("200"),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (addr, capture)
+}
+
+/// A configured custom `Host` belongs to the origin it was configured for. On
+/// a same-origin redirect both the probe and the resumed download range
+/// requests keep it; after a cross-origin redirect neither carries the old
+/// virtual host to the target.
+#[tokio::test(flavor = "multi_thread")]
+async fn custom_host_follows_same_origin_and_is_dropped_across_origins_on_download() {
+    let size = FILE_SIZE;
+    let half = size / 2;
+    let payload: Arc<Vec<u8>> = Arc::new((0..size).map(|i| (i % 251) as u8).collect());
+
+    let (same_addr, same_stats) =
+        spawn_host_file_server(Arc::clone(&payload), Some("/file".to_string())).await;
+    let (target_addr, cross_stats) = spawn_host_file_server(Arc::clone(&payload), None).await;
+    let (entry_addr, _entry_stats) = spawn_host_file_server(
+        Arc::clone(&payload),
+        Some(format!("http://{target_addr}/file")),
+    )
+    .await;
+
+    for (name, addr, stats, expect_old_host) in [
+        ("same-origin", same_addr, Arc::clone(&same_stats), true),
+        ("cross-origin", entry_addr, Arc::clone(&cross_stats), false),
+    ] {
+        let dir = temp_dir(&format!("host_redirect_{name}"));
+        let entry_url = format!("http://{addr}/entry");
+        let fd = dir.join("out.bin").with_added_extension("fd");
+        let part = dir.join("out.bin").with_added_extension("part");
+        std::fs::write(&part, &payload[..half]).expect("seed .part");
+        let mut record = Record::new(Url::parse(&entry_url).unwrap(), make_config(&dir));
+        record.size = size as u64;
+        record.etag = Some(std::sync::Arc::from("v1"));
+        record.last_modified = Some(std::sync::Arc::from("Wed, 21 Oct 2026 07:28:00 GMT"));
+        record.set_progress(vec![0..half as u64]);
+        record.store(&fd).await.expect("write the .fd");
+
+        let mut config = make_config(&dir);
+        config.proxy = Some(fast_down_api::fast_down::Proxy::No);
+        config.headers = Some(fast_down_api::Headers::from(
+            std::collections::HashMap::from([(
+                "Host".to_string(),
+                "virtual.example.com".to_string(),
+            )]),
+        ));
+        config.min_chunk_size = Some(64 * 1024);
+        config.stall_timeout = Some(Duration::from_secs(5));
+        config.retry_gap = Some(Duration::from_millis(10));
+
+        let (tx, rx) = create_channel();
+        let ctx = Ctx::new();
+        let ready = State::new(Url::parse(&entry_url).unwrap(), config)
+            .build(&tx)
+            .await
+            .unwrap_or_else(|error| panic!("{name}: build failed: {error:?}"));
+        assert!(
+            matches!(ready.outcome, ResumeOutcome::Resumable),
+            "{name}: the seeded pair must resume, got {:?}",
+            ready.outcome
+        );
+        let handle = ready.start(StartMode::Auto, tx, &ctx);
+        while rx.recv().await.is_ok() {}
+        assert_eq!(
+            handle.await,
+            TerminationReason::Completed,
+            "{name}: download must complete"
+        );
+        assert_eq!(std::fs::read(dir.join("out.bin")).unwrap(), *payload);
+        assert!(
+            stats.download_ranges.load(Ordering::Relaxed) > 0,
+            "{name}: the run must issue non-probe range requests to the final URL"
+        );
+        if expect_old_host {
+            assert!(
+                stats.old_host.load(Ordering::Relaxed) > 0,
+                "same-origin final requests must keep the configured Host"
+            );
+            assert_eq!(
+                stats.other_host.load(Ordering::Relaxed),
+                0,
+                "same-origin final requests must all carry the configured Host"
+            );
+        } else {
+            assert_eq!(
+                stats.old_host.load(Ordering::Relaxed),
+                0,
+                "the old Host must not be sent to the cross-origin download target"
+            );
+            assert!(
+                stats.other_host.load(Ordering::Relaxed) > 0,
+                "the cross-origin target should receive requests with its own Host"
+            );
+        }
+    }
 }
