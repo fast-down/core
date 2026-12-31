@@ -17,8 +17,8 @@
 use crate::http::{
     HttpClient, HttpHeaders, HttpRequestBuilder, HttpResponse,
     manual_redirect::{ReferrerPolicy, compute_referer},
-    redacted_url,
 };
+use crate::redact::redacted_url;
 use fast_pull::{ProgressEntry, PullResult};
 use httpdate::parse_http_date;
 use reqwest::{
@@ -46,14 +46,18 @@ pub use reqwest::Response;
 ///
 /// `end == u64::MAX` is the "to the end of the resource" sentinel callers pass
 /// when the size is unknown; the byte-range syntax spells it as the open range
-/// `bytes=<start>-`. An empty range (`end <= start`) covers no byte at all, and
+/// `bytes=<start>-`. The empty-range check comes first: `end <= start` covers
+/// no byte at all (including the degenerate `u64::MAX..u64::MAX`), and
 /// `bytes=<start>-<start - 1>` would be a reversed range that servers reject
 /// with `416` or ignore, so no header is produced for it.
 fn range_header(range: &ProgressEntry) -> Option<String> {
+    if range.end <= range.start {
+        return None;
+    }
     if range.end == u64::MAX {
         return Some(format!("bytes={}-", range.start));
     }
-    (range.end > range.start).then(|| format!("bytes={}-{}", range.start, range.end - 1))
+    Some(format!("bytes={}-{}", range.start, range.end - 1))
 }
 
 impl HttpClient for Client {
@@ -67,6 +71,16 @@ impl HttpClient for Client {
     }
 }
 
+/// The only success statuses the download layer accepts.
+///
+/// `200 OK` carries the whole resource (or a ranged request the server ignored
+/// and answered with the whole file); `206 Partial Content` carries a ranged
+/// slice. Other `2xx` statuses (`202`, `204`, `205`, …) carry no resource
+/// representation and must become status errors instead of an empty response.
+fn is_download_success(status: StatusCode) -> bool {
+    matches!(status, StatusCode::OK | StatusCode::PARTIAL_CONTENT)
+}
+
 impl HttpRequestBuilder for RequestBuilder {
     type Response = Response;
     type RequestError = ReqwestResponseError;
@@ -74,12 +88,11 @@ impl HttpRequestBuilder for RequestBuilder {
         let res = self
             .send()
             .await
-            // Drop the request URL before wrapping: `reqwest::Error` renders it
-            // in `Display` (and `Debug`) with its query, which a presigned
-            // download URL signs with.
-            .map_err(|e| (ReqwestResponseError::Request(e.without_url().into()), None))?;
+            // `RequestError::from` drops the request URL before wrapping, so
+            // the error keeps no query credential in Display/Debug/source.
+            .map_err(|e| (ReqwestResponseError::Request(e.into()), None))?;
         let status = res.status();
-        if status.is_success() {
+        if is_download_success(status) {
             Ok(res)
         } else {
             let retry_after = parse_retry_after(res.headers());
@@ -97,6 +110,9 @@ impl HttpResponse for Response {
     fn url(&self) -> &Url {
         self.url()
     }
+    fn status(&self) -> Option<u16> {
+        Some(self.status().as_u16())
+    }
     async fn chunk(&mut self) -> Result<Option<bytes::Bytes>, Self::ChunkError> {
         self.chunk().await
     }
@@ -107,6 +123,12 @@ impl HttpHeaders for HeaderMap {
     fn get(&self, header: &str) -> Result<Cow<'_, str>, Self::GetHeaderError> {
         let header_value = self.get(header).ok_or(ReqwestGetHeaderError::NotFound)?;
         Ok(String::from_utf8_lossy(header_value.as_bytes()))
+    }
+    fn get_all(&self, header: &str) -> Vec<Cow<'_, str>> {
+        Self::get_all(self, header)
+            .iter()
+            .map(|value| Cow::Owned(String::from_utf8_lossy(value.as_bytes()).into_owned()))
+            .collect()
     }
 }
 
@@ -143,7 +165,37 @@ pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     Some(duration.min(MAX_RETRY_AFTER))
 }
 
-/// A configured `Referer` rendered for logs, without its query or userinfo.
+/// Whether `name` is a credential-bearing request header that must not follow a
+/// redirect across origins.
+///
+/// Covers the standard authentication/cookie headers, common custom API
+/// key/token headers, and any header whose name mentions a credential-shaped
+/// word. Header names are matched case-insensitively.
+pub(crate) fn is_sensitive_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "x-auth-token"
+    ) || [
+        "token",
+        "secret",
+        "auth",
+        "key",
+        "signature",
+        "session",
+        "password",
+    ]
+    .iter()
+    .any(|needle| name.contains(needle))
+}
+
+/// A configured `Referer` rendered for logs, without its query values or
+/// userinfo.
 fn redacted_referer(value: &str) -> String {
     Url::parse(value).map_or_else(|_| "<redacted>".to_string(), |url| redacted_url(&url))
 }
@@ -160,12 +212,18 @@ pub struct SmartRedirectClient {
     origin: Option<HeaderValue>,
     authorization: Option<HeaderValue>,
     cookie: Option<HeaderValue>,
+    /// Additional credential-bearing headers extracted from the inner client's
+    /// default headers (`X-Api-Key`, `X-Auth-Token`, …). Managed like
+    /// `authorization`/`cookie`: sent only while the chain stays on the initial
+    /// origin, dropped permanently by the first cross-origin hop.
+    sensitive_headers: Option<HeaderMap>,
     max_redirects: usize,
 }
 
 impl std::fmt::Debug for SmartRedirectClient {
-    /// Redacts the per-origin credentials: `authorization` and `cookie` are the
-    /// values a log line must never contain.
+    /// Redacts the per-origin credentials: `authorization`, `cookie`, `origin`,
+    /// and any additional sensitive headers are values a log line must never
+    /// contain.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SmartRedirectClient")
             // The inner client prints its default headers, which this type
@@ -181,12 +239,21 @@ impl std::fmt::Debug for SmartRedirectClient {
                 }),
             )
             .field("referrer_policy", &self.referrer_policy)
-            .field("origin", &self.origin)
+            .field("origin", &self.origin.as_ref().map(|_| "<redacted>"))
             .field(
                 "authorization",
                 &self.authorization.as_ref().map(|_| "<redacted>"),
             )
             .field("cookie", &self.cookie.as_ref().map(|_| "<redacted>"))
+            .field(
+                "sensitive_headers",
+                &self.sensitive_headers.as_ref().map(|headers| {
+                    headers
+                        .keys()
+                        .map(header::HeaderName::as_str)
+                        .collect::<Vec<_>>()
+                }),
+            )
             .field("max_redirects", &self.max_redirects)
             .finish()
     }
@@ -223,8 +290,31 @@ impl SmartRedirectClient {
             origin,
             authorization,
             cookie,
+            sensitive_headers: None,
             max_redirects,
         }
+    }
+
+    /// Attach additional credential-bearing request headers managed with the
+    /// redirect chain.
+    ///
+    /// These headers are sent on the first request and on same-origin redirects,
+    /// and are dropped permanently by the first cross-origin redirect.
+    /// [`build_client`](crate::fast_puller::build_client) uses this to move headers
+    /// such as `X-Api-Key` / `X-Auth-Token` out of the inner client's default
+    /// headers, where reqwest would otherwise resend them across origins.
+    /// `Proxy-Authorization` is never attached as an origin request header.
+    #[must_use]
+    pub fn with_sensitive_headers(mut self, headers: &HeaderMap) -> Self {
+        let mut managed = self.sensitive_headers.take().unwrap_or_default();
+        for (name, value) in headers {
+            if name.as_str() == "proxy-authorization" {
+                continue;
+            }
+            managed.append(name.clone(), value.clone());
+        }
+        self.sensitive_headers = (!managed.is_empty()).then_some(managed);
+        self
     }
 }
 
@@ -243,6 +333,7 @@ impl HttpClient for SmartRedirectClient {
             origin: self.origin.clone(),
             authorization: self.authorization.clone(),
             cookie: self.cookie.clone(),
+            sensitive_headers: self.sensitive_headers.clone(),
             max_redirects: self.max_redirects,
             redirect_count: 0,
             send_credentials: true,
@@ -275,6 +366,9 @@ pub struct ManualRedirectRequestBuilder {
     origin: Option<HeaderValue>,
     authorization: Option<HeaderValue>,
     cookie: Option<HeaderValue>,
+    /// Additional credential-bearing headers managed like `authorization` and
+    /// `cookie`; dropped permanently by the first cross-origin redirect.
+    sensitive_headers: Option<HeaderMap>,
     max_redirects: usize,
     redirect_count: usize,
     /// Whether `origin`/`authorization`/`cookie` may still be sent. Cleared
@@ -310,13 +404,21 @@ impl HttpRequestBuilder for ManualRedirectRequestBuilder {
                 if let Some(ref cookie) = self.cookie {
                     req = req.header(header::COOKIE, cookie);
                 }
+                if let Some(sensitive_headers) = &self.sensitive_headers {
+                    for (name, value) in sensitive_headers {
+                        if name.as_str() == "proxy-authorization" {
+                            continue;
+                        }
+                        req = req.header(name, value);
+                    }
+                }
             }
             let resp = req
                 .send()
                 .await
-                // See `impl HttpRequestBuilder for RequestBuilder`: the URL is
-                // dropped so the error keeps no query credential.
-                .map_err(|e| (ReqwestResponseError::Request(e.without_url().into()), None))?;
+                // `RequestError::from` drops the URL so the error keeps no query
+                // credential in Display/Debug/source.
+                .map_err(|e| (ReqwestResponseError::Request(e.into()), None))?;
 
             // DEBUG ASSERT: If reqwest auto-followed redirects, resp.url() will differ
             // from the URL we sent the request to. This means the inner Client was NOT
@@ -331,7 +433,7 @@ impl HttpRequestBuilder for ManualRedirectRequestBuilder {
 
             let status = resp.status();
             if !is_redirection(status) {
-                return if status.is_success() {
+                return if is_download_success(status) {
                     Ok(resp)
                 } else {
                     let retry_after = parse_retry_after(resp.headers());
@@ -1301,23 +1403,73 @@ mod tests {
         dst.assert_async().await;
     }
 
+    #[tokio::test]
+    async fn test_smart_redirect_rejects_other_2xx_success_statuses() {
+        for status in [202u16, 204, 205] {
+            let mut server = mockito::Server::new_async().await;
+            let client = Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap();
+            let _mock = server
+                .mock("GET", "/status")
+                .with_status(status as usize)
+                .create_async()
+                .await;
+            let redirect_client =
+                SmartRedirectClient::new(client, None, None, None, None, None, 10);
+            let url = Url::parse(&format!("{}/status", server.url())).unwrap();
+            let err = redirect_client
+                .get(url, None)
+                .send()
+                .await
+                .expect_err("only 200 and 206 are valid download responses");
+            assert!(
+                matches!(
+                    err.0,
+                    ReqwestResponseError::StatusCode(ref resp) if resp.status() == status
+                ),
+                "expected StatusCode({status}), got {:?}",
+                err.0
+            );
+        }
+    }
+
+    #[test]
+    fn header_map_get_all_collects_repeated_values() {
+        let mut headers = HeaderMap::new();
+        headers.append("content-encoding", HeaderValue::from_static("identity"));
+        headers.append("content-encoding", HeaderValue::from_static("gzip"));
+        let values: Vec<_> = HttpHeaders::get_all(&headers, "content-encoding")
+            .into_iter()
+            .map(Cow::into_owned)
+            .collect();
+        assert_eq!(values, vec!["identity", "gzip"]);
+    }
+
     /// The client holds the credentials it injects on the first hop, and the
     /// configured referrer is often a URL with a signature in its query; `Debug`
     /// must not turn a log line into a token leak.
     #[test]
     fn smart_redirect_client_debug_redacts_credentials() {
         let client = Client::builder().no_proxy().build().unwrap();
+        let mut sensitive = HeaderMap::new();
+        sensitive.insert("x-api-key", HeaderValue::from_static("hunter2"));
         let redirect_client = SmartRedirectClient::new(
             client,
             Some(HeaderValue::from_static(
                 "https://origin.example/path?token=hunter2",
             )),
             None,
-            Some(HeaderValue::from_static("https://origin.example")),
+            Some(HeaderValue::from_static(
+                "https://origin.example?token=hunter2",
+            )),
             Some(HeaderValue::from_static("Bearer hunter2")),
             Some(HeaderValue::from_static("session=hunter2")),
             10,
-        );
+        )
+        .with_sensitive_headers(&sensitive);
         let shown = format!("{redirect_client:?}");
         assert!(
             !shown.contains("hunter2"),
@@ -1327,6 +1479,10 @@ mod tests {
         assert!(
             shown.contains("https://origin.example/path"),
             "the referrer's endpoint must stay readable for diagnostics: {shown}"
+        );
+        assert!(
+            shown.contains("x-api-key"),
+            "sensitive header names may stay for diagnostics: {shown}"
         );
     }
 
@@ -1460,6 +1616,9 @@ mod range_underflow_tests {
         // reversed loop.
         let reversed = core::ops::Range { start: 5, end: 4 };
         assert_eq!(range_header(&reversed), None);
+        // `u64::MAX` is only a sentinel for `end`; it is not a start that can
+        // produce a non-empty range when the range is empty.
+        assert_eq!(range_header(&(u64::MAX..u64::MAX)), None);
     }
 
     /// The `Range` header value as it reaches the wire for `range`.
@@ -1525,7 +1684,7 @@ mod range_underflow_tests {
     /// a range that no server can satisfy.
     #[tokio::test]
     async fn an_empty_range_sends_no_range_header() {
-        for range in [0..0u64, 5..5] {
+        for range in [0..0u64, 5..5, u64::MAX..u64::MAX] {
             let head = request_head(Some(range.clone())).await;
             assert!(
                 !head.contains("\r\nrange:"),

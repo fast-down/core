@@ -15,8 +15,9 @@
 use crate::Proxy;
 use crate::{
     FileId, ProgressEntry, PullResult, PullStream,
-    http::{HttpError, HttpPuller, ReferrerPolicy, redacted_url},
-    reqwest::{BuildClientError, SmartRedirectClient},
+    http::{HttpError, HttpPuller, ReferrerPolicy},
+    redact::redacted_url,
+    reqwest::{BuildClientError, SmartRedirectClient, is_sensitive_header},
 };
 use fast_pull::Puller;
 use reqwest::{
@@ -135,6 +136,26 @@ pub fn build_client(
     let origin = headers.remove("origin");
     let authorization = headers.remove("authorization");
     let cookie = headers.remove("cookie");
+    // Credential-bearing headers that reqwest would otherwise keep in the inner
+    // client's default headers and resend on every redirect hop, including
+    // cross-origin ones. Extract them so `SmartRedirectClient` can send them
+    // only while the chain stays on the initial origin and drop them permanently
+    // on the first cross-origin hop. `Proxy-Authorization` is not a valid origin
+    // request header, so it is removed and dropped entirely.
+    let mut sensitive_headers = HeaderMap::new();
+    let header_names: Vec<_> = headers.keys().cloned().collect();
+    for name in header_names {
+        if name.as_str() == "proxy-authorization" {
+            headers.remove(&name);
+            continue;
+        }
+        if is_sensitive_header(name.as_str()) {
+            for value in headers.get_all(&name) {
+                sensitive_headers.append(name.clone(), value.clone());
+            }
+            headers.remove(&name);
+        }
+    }
     // A content coding makes the body bytes something other than the resource's
     // bytes at the offsets `Content-Range` names, and the engine writes those
     // offsets verbatim. This is an invariant rather than a default: a
@@ -182,7 +203,8 @@ pub fn build_client(
         authorization,
         cookie,
         max_redirects,
-    ))
+    )
+    .with_sensitive_headers(&sensitive_headers))
 }
 
 /// The default [`Puller`] implementation for the fast-down crate.
@@ -209,6 +231,55 @@ pub struct FastDownPuller {
 // Field-level docs live on [`FastDownPullerOptions`], the public construction
 // surface; the runtime struct mirrors those fields.
 
+/// A request header value rendered for logs.
+///
+/// Non-sensitive values are printed verbatim so a misconfigured non-credential
+/// header stays diagnosable. Sensitive values are masked; `Authorization` keeps
+/// its scheme (for example `Bearer <redacted>`) so the authentication type is
+/// still visible without exposing the credential. A `Referer` URL keeps its
+/// scheme, host, path and query parameter names while its query values are
+/// hidden.
+fn redacted_header_value(name: &str, value: &HeaderValue) -> String {
+    if is_sensitive_header(name) {
+        if name.eq_ignore_ascii_case("authorization")
+            && let Ok(text) = value.to_str()
+            && let Some(index) = text.find(char::is_whitespace)
+        {
+            let scheme = &text[..index];
+            if !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphabetic()) {
+                return format!("{scheme} <redacted>");
+            }
+        }
+        return "<redacted>".to_string();
+    }
+    if name.eq_ignore_ascii_case("referer") {
+        return value.to_str().map_or_else(
+            |_| "<redacted>".to_string(),
+            |text| {
+                Url::parse(text).map_or_else(|_| "<redacted>".to_string(), |url| redacted_url(&url))
+            },
+        );
+    }
+    value
+        .to_str()
+        .map_or_else(|_| "<non-utf8>".to_string(), str::to_string)
+}
+
+/// A [`HeaderMap`] rendered for logs: every header name, non-sensitive values
+/// verbatim, sensitive values masked.
+struct RedactedHeaders<'a>(&'a HeaderMap);
+
+impl std::fmt::Debug for RedactedHeaders<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut map = f.debug_map();
+        for (name, value) in self.0 {
+            let rendered = redacted_header_value(name.as_str(), value);
+            map.entry(&name.as_str(), &rendered);
+        }
+        map.finish()
+    }
+}
+
 /// A proxy selection rendered for logs, without the credentials a custom proxy
 /// URL may embed.
 fn redacted_proxy<T: std::fmt::Display>(proxy: &Proxy<T>) -> String {
@@ -221,14 +292,16 @@ fn redacted_proxy<T: std::fmt::Display>(proxy: &Proxy<T>) -> String {
 }
 
 impl std::fmt::Debug for FastDownPuller {
-    /// Redacts the request headers. `HeaderMap` commonly carries `Authorization`
-    /// / `Cookie` values, so the derive would put credentials in logs. The URL
-    /// keeps only scheme, host, port and path (a presigned URL's query is itself
-    /// a credential), and a custom proxy is printed without its userinfo.
+    /// Prints header names with non-sensitive values verbatim and sensitive
+    /// values masked (`Authorization` keeps its scheme, `Cookie` is
+    /// `<redacted>`). Use [`FastDownPuller::headers`] for the full configured
+    /// headers. The URL keeps scheme, host, port, path and query parameter
+    /// names with values hidden, and a custom proxy is printed without its
+    /// userinfo.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FastDownPuller")
             .field("inner", &self.inner)
-            .field("headers", &"<redacted>")
+            .field("headers", &RedactedHeaders(&self.headers))
             .field("proxy", &redacted_proxy(&self.proxy))
             .field("url", &redacted_url(&self.url))
             .field("accept_invalid_certs", &self.accept_invalid_certs)
@@ -281,13 +354,14 @@ pub struct FastDownPullerOptions<'a> {
 }
 
 impl std::fmt::Debug for FastDownPullerOptions<'_> {
-    /// Redacts the request headers, which carry `Authorization` / `Cookie`
-    /// values. The URL and a custom proxy are printed without their
-    /// query/userinfo for the same reason.
+    /// Prints header names with non-sensitive values verbatim and sensitive
+    /// values masked (`Authorization` keeps its scheme, `Cookie` is
+    /// `<redacted>`). The URL keeps query parameter names with values hidden,
+    /// and a custom proxy is printed without its query/userinfo.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FastDownPullerOptions")
             .field("url", &redacted_url(&self.url))
-            .field("headers", &"<redacted>")
+            .field("headers", &RedactedHeaders(&self.headers))
             .field("proxy", &redacted_proxy(&self.proxy))
             .field("accept_invalid_certs", &self.accept_invalid_certs)
             .field("accept_invalid_hostnames", &self.accept_invalid_hostnames)
@@ -301,6 +375,16 @@ impl std::fmt::Debug for FastDownPullerOptions<'_> {
 }
 
 impl FastDownPuller {
+    /// The full configured request headers, including any credentials.
+    ///
+    /// This is the opt-in escape hatch for callers that need to inspect or
+    /// reuse the exact headers; [`Debug`](std::fmt::Debug) masks sensitive
+    /// values instead.
+    #[must_use]
+    pub fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+
     /// # Errors
     /// Returns [`BuildClientError`] if the underlying HTTP client cannot be
     /// built (invalid proxy, TLS setup failure, etc.), or if certificate
@@ -564,11 +648,19 @@ mod tests {
 
     /// The headers commonly carry `Authorization` / `Cookie`, a presigned URL
     /// carries its credential in the query, and a custom proxy URL can embed
-    /// userinfo; none of them may reach a log line.
+    /// userinfo; none of the credential values may reach a log line. Header
+    /// names and non-sensitive values stay visible for diagnosis, and
+    /// `FastDownPuller::headers()` is the opt-in escape hatch for full access.
     #[test]
     fn debug_output_redacts_request_headers() {
         let mut headers = HeaderMap::new();
         headers.insert("authorization", HeaderValue::from_static("Bearer hunter2"));
+        headers.insert("cookie", HeaderValue::from_static("session=hunter2"));
+        headers.insert(
+            "referer",
+            HeaderValue::from_static("https://example.com/page?token=hunter2"),
+        );
+        headers.insert("x-request-id", HeaderValue::from_static("visible-123"));
         let mut opts = make_options(
             Url::parse("http://user:hunter2@example.com/a.bin?X-Amz-Signature=hunter2").unwrap(),
         );
@@ -580,15 +672,214 @@ mod tests {
             !options.contains("hunter2"),
             "options Debug leaked a credential: {options}"
         );
+        assert!(options.contains("authorization"), "{options}");
+        assert!(options.contains("Bearer <redacted>"), "{options}");
+        assert!(options.contains("cookie"), "{options}");
+        assert!(
+            options.contains("https://example.com/page?token=<redacted>"),
+            "a Referer keeps its path and query parameter name while hiding the value: {options}"
+        );
+        assert!(options.contains("x-request-id"), "{options}");
+        assert!(options.contains("visible-123"), "{options}");
         assert!(options.contains("<redacted>"));
 
         let puller = FastDownPuller::new(opts).expect("new must succeed");
-        let puller = format!("{puller:?}");
+        let puller_debug = format!("{puller:?}");
         assert!(
-            !puller.contains("hunter2"),
-            "puller Debug leaked a credential: {puller}"
+            !puller_debug.contains("hunter2"),
+            "puller Debug leaked a credential: {puller_debug}"
         );
-        assert!(puller.contains("<redacted>"));
+        assert!(puller_debug.contains("authorization"), "{puller_debug}");
+        assert!(puller_debug.contains("Bearer <redacted>"), "{puller_debug}");
+        assert!(puller_debug.contains("cookie"), "{puller_debug}");
+        assert!(
+            puller_debug.contains("https://example.com/page?token=<redacted>"),
+            "Referer query values must be redacted in the puller too: {puller_debug}"
+        );
+        assert!(puller_debug.contains("x-request-id"), "{puller_debug}");
+        assert!(puller_debug.contains("visible-123"), "{puller_debug}");
+        assert!(puller_debug.contains("<redacted>"));
+
+        // The explicit accessor returns the full configured headers.
+        assert_eq!(
+            puller.headers().get("authorization").unwrap(),
+            "Bearer hunter2"
+        );
+        assert_eq!(puller.headers().get("cookie").unwrap(), "session=hunter2");
+        assert_eq!(
+            puller.headers().get("referer").unwrap(),
+            "https://example.com/page?token=hunter2"
+        );
+        assert_eq!(puller.headers().get("x-request-id").unwrap(), "visible-123");
+    }
+
+    /// Sensitive headers extracted from the default headers must still be sent
+    /// while the chain stays on the initial origin; `Proxy-Authorization` is
+    /// never sent as an ordinary origin request header.
+    #[tokio::test]
+    #[allow(clippy::significant_drop_tightening)]
+    async fn build_client_sends_sensitive_headers_same_origin_without_proxy_authorization() {
+        let mut server = mockito::Server::new_async().await;
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", HeaderValue::from_static("key-secret"));
+        headers.insert("x-auth-token", HeaderValue::from_static("token-secret"));
+        headers.insert(
+            "proxy-authorization",
+            HeaderValue::from_static("Basic proxy-secret"),
+        );
+        let first = server
+            .mock("GET", "/a")
+            .match_header("x-api-key", "key-secret")
+            .match_header("x-auth-token", "token-secret")
+            .match_header("proxy-authorization", mockito::Matcher::Missing)
+            .with_status(302)
+            .with_header("location", "/b")
+            .create_async()
+            .await;
+        let dst = server
+            .mock("GET", "/b")
+            .match_header("x-api-key", "key-secret")
+            .match_header("x-auth-token", "token-secret")
+            .match_header("proxy-authorization", mockito::Matcher::Missing)
+            .with_status(200)
+            .with_header("content-length", "2")
+            .with_body("ok")
+            .create_async()
+            .await;
+        let client = build_client(
+            headers,
+            Proxy::No,
+            false,
+            false,
+            &CookieStore::new(false),
+            None,
+            10,
+            Duration::from_secs(10),
+        )
+        .expect("build_client must succeed");
+        let url = Url::parse(&format!("{}/a", server.url())).unwrap();
+        let resp = client
+            .get(url, None)
+            .send()
+            .await
+            .expect("same-origin redirect must keep X-Api-Key/X-Auth-Token");
+        assert_eq!(resp.status().as_u16(), 200);
+        first.assert_async().await;
+        dst.assert_async().await;
+    }
+
+    /// The first cross-origin hop drops `X-Api-Key`, `X-Auth-Token`, and other
+    /// sensitive default headers permanently; `Proxy-Authorization` is dropped
+    /// before the first request too.
+    #[tokio::test]
+    #[allow(clippy::significant_drop_tightening)]
+    async fn build_client_drops_sensitive_headers_cross_origin() {
+        let mut first = mockito::Server::new_async().await;
+        let mut second = mockito::Server::new_async().await;
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", HeaderValue::from_static("key-secret"));
+        headers.insert("x-auth-token", HeaderValue::from_static("token-secret"));
+        headers.insert("x-custom-secret", HeaderValue::from_static("secret-value"));
+        headers.insert(
+            "proxy-authorization",
+            HeaderValue::from_static("Basic proxy-secret"),
+        );
+        let target = format!("{}/b", second.url());
+        let first_mock = first
+            .mock("GET", "/a")
+            .match_header("x-api-key", "key-secret")
+            .match_header("proxy-authorization", mockito::Matcher::Missing)
+            .with_status(302)
+            .with_header("location", &target)
+            .create_async()
+            .await;
+        let dst = second
+            .mock("GET", "/b")
+            .match_header("x-api-key", mockito::Matcher::Missing)
+            .match_header("x-auth-token", mockito::Matcher::Missing)
+            .match_header("x-custom-secret", mockito::Matcher::Missing)
+            .match_header("proxy-authorization", mockito::Matcher::Missing)
+            .with_status(200)
+            .with_header("content-length", "2")
+            .with_body("ok")
+            .create_async()
+            .await;
+        let client = build_client(
+            headers,
+            Proxy::No,
+            false,
+            false,
+            &CookieStore::new(false),
+            None,
+            10,
+            Duration::from_secs(10),
+        )
+        .expect("build_client must succeed");
+        let url = Url::parse(&format!("{}/a", first.url())).unwrap();
+        let resp = client
+            .get(url, None)
+            .send()
+            .await
+            .expect("cross-origin redirect must not forward sensitive headers");
+        assert_eq!(resp.status().as_u16(), 200);
+        first_mock.assert_async().await;
+        dst.assert_async().await;
+    }
+
+    /// A hop back to the original origin after a cross-origin hop must not
+    /// resurrect the sensitive headers: they were dropped for the whole chain.
+    #[tokio::test]
+    #[allow(clippy::significant_drop_tightening)]
+    async fn build_client_does_not_resurrect_sensitive_headers_after_cross_origin_hop() {
+        let mut first = mockito::Server::new_async().await;
+        let mut second = mockito::Server::new_async().await;
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", HeaderValue::from_static("key-secret"));
+        let back = format!("{}/c", first.url());
+        let outbound = format!("{}/b", second.url());
+        let start = first
+            .mock("GET", "/a")
+            .match_header("x-api-key", "key-secret")
+            .with_status(302)
+            .with_header("location", &outbound)
+            .create_async()
+            .await;
+        let middle = second
+            .mock("GET", "/b")
+            .match_header("x-api-key", mockito::Matcher::Missing)
+            .with_status(302)
+            .with_header("location", &back)
+            .create_async()
+            .await;
+        let end = first
+            .mock("GET", "/c")
+            .match_header("x-api-key", mockito::Matcher::Missing)
+            .with_status(200)
+            .with_header("content-length", "2")
+            .with_body("ok")
+            .create_async()
+            .await;
+        let client = build_client(
+            headers,
+            Proxy::No,
+            false,
+            false,
+            &CookieStore::new(false),
+            None,
+            10,
+            Duration::from_secs(10),
+        )
+        .expect("build_client must succeed");
+        let url = Url::parse(&format!("{}/a", first.url())).unwrap();
+        let resp = client
+            .get(url, None)
+            .send()
+            .await
+            .expect("the chain must complete without resurrecting sensitive headers");
+        assert_eq!(resp.status().as_u16(), 200);
+        start.assert_async().await;
+        middle.assert_async().await;
+        end.assert_async().await;
     }
 
     #[test]

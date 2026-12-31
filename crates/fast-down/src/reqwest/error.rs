@@ -5,8 +5,9 @@
 //! opt in is not tied to the exact client version. [`StatusCodeError::into_response`]
 //! is the deliberate escape hatch for callers that do want the raw response.
 
-use crate::http::redacted_url;
+use crate::redact::redacted_url;
 use reqwest::Response;
+use std::time::Duration;
 use url::Url;
 
 /// Errors that can occur when getting a header value from a reqwest response.
@@ -41,14 +42,23 @@ pub enum BuildClientError {
 /// to it, and derefs to it so its classification methods (for example
 /// `is_timeout`) are callable without naming the client crate.
 ///
-/// `Debug` is the exception to that transparency. The client's own `Debug`
-/// prints the request URL query included, and a presigned download URL signs
-/// with its query, so this type's `Debug` prints the URL redacted. The request
-/// sites additionally drop the URL before wrapping, which keeps it out of
-/// `Display` too, where the client appends ` for url (…)`.
+/// The client's own error renders the request URL query included in `Display`
+/// and `Debug`, and a presigned download URL signs with its query. The
+/// [`From<reqwest::Error>`] conversion therefore calls `.without_url()` before
+/// wrapping, so the public `Display`, `Debug`, and `source` chain never carry
+/// the URL. `Debug` additionally prints any remaining URL redacted, as a
+/// defensive measure.
 #[derive(thiserror::Error)]
 #[error(transparent)]
-pub struct RequestError(#[from] reqwest::Error);
+pub struct RequestError(reqwest::Error);
+
+impl From<reqwest::Error> for RequestError {
+    /// Wrap a client error after dropping its URL, so no public rendering or
+    /// error source can leak a presigned query.
+    fn from(error: reqwest::Error) -> Self {
+        Self(error.without_url())
+    }
+}
 
 impl std::fmt::Debug for RequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -78,10 +88,11 @@ impl std::ops::Deref for RequestError {
 /// streams it on demand, so constructing the error is pure and does no I/O.
 /// Since the response is consumed to read the body, `body` takes `self`.
 ///
-/// Rendering it is safe to log: the `Display`/`Debug` output names the status,
-/// a URL without its query, and the header *names*. Header values and the URL's
-/// query routinely carry credentials (`Set-Cookie`, a presigned URL), so they
-/// are only reachable through [`header`](Self::header), [`url`](Self::url) and
+/// Rendering it is safe to log: the `Display` output names the status, a URL
+/// without query values, and each response header name with its non-sensitive
+/// values, while credentials (`Set-Cookie`, `Authorization`, token/key headers,
+/// `Location` query values, …) are masked. Header values and the URL's query
+/// remain reachable through [`header`](Self::header), [`url`](Self::url) and
 /// [`into_response`](Self::into_response) — none of these accessors redacts
 /// them, so what a caller logs is the caller's choice.
 ///
@@ -99,7 +110,7 @@ impl std::fmt::Display for StatusCodeError {
             "Url: {}, Status Code: {}, Headers: {}",
             redacted_url(self.resp.url()),
             self.resp.status().as_u16(),
-            header_names(self.resp.headers())
+            header_summary(self.resp.headers())
         )
     }
 }
@@ -115,18 +126,60 @@ impl std::fmt::Debug for StatusCodeError {
 
 impl std::error::Error for StatusCodeError {}
 
-/// The names of `headers`, in order, as the only part of a header map that is
-/// safe to put in a log line.
-fn header_names(headers: &reqwest::header::HeaderMap) -> String {
-    headers
-        .keys()
-        .map(reqwest::header::HeaderName::as_str)
+/// The response headers rendered for a log line.
+///
+/// Names and non-sensitive values stay visible for diagnosis; credential-shaped
+/// headers (`Set-Cookie`, `Authorization`, token/key headers, …) are masked, and
+/// a `Location` URL has its query values hidden. Values that are not UTF-8 are
+/// shown as `<non-utf8>` rather than raw bytes.
+fn header_summary(headers: &reqwest::header::HeaderMap) -> String {
+    let mut entries: Vec<_> = headers.iter().collect();
+    entries.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+    entries
+        .into_iter()
+        .map(|(name, value)| {
+            let name = name.as_str();
+            let shown = if super::is_sensitive_header(name) {
+                "<redacted>".to_string()
+            } else if let Ok(text) = value.to_str() {
+                if name.eq_ignore_ascii_case("location") {
+                    redact_location(text)
+                } else {
+                    text.to_string()
+                }
+            } else {
+                "<non-utf8>".to_string()
+            };
+            format!("{name}: {shown}")
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
 
+/// Hide the query (which commonly carries a signature) of a `Location` header.
+fn redact_location(location: &str) -> String {
+    Url::parse(location).map_or_else(
+        |_| {
+            location.split_once('?').map_or_else(
+                || location.to_string(),
+                |(before, _)| format!("{before}?<redacted>"),
+            )
+        },
+        |url| redacted_url(&url),
+    )
+}
+
 /// Most bytes of an error body read by [`StatusCodeError::body`].
 pub const MAX_ERROR_BODY: usize = 64 * 1024;
+
+/// Default whole-read timeout for [`StatusCodeError::body`].
+///
+/// A server can send an error status and headers and then stall the body
+/// forever. The error path is diagnostic, not the download itself, so it must
+/// not hang the caller: `body` stops once this budget is spent and returns the
+/// bytes read so far. [`StatusCodeError::body_with_timeout`] lets a caller pick
+/// its own bound.
+pub const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl StatusCodeError {
     /// Capture a failed response. No body is read here.
@@ -166,16 +219,47 @@ impl StatusCodeError {
         self.resp
     }
 
-    /// Read the body of the failed response, capped at [`MAX_ERROR_BODY`] bytes.
+    /// Read the body of the failed response, capped at [`MAX_ERROR_BODY`] bytes
+    /// and bounded by [`ERROR_BODY_TIMEOUT`].
     ///
     /// Consumes the response; a body can only be read once. Stops once the cap
-    /// is reached instead of trusting a remote `Content-Length`, so a hostile
-    /// server cannot force an unbounded allocation.
-    pub async fn body(mut self) -> Vec<u8> {
+    /// is reached, the timeout expires, or the body ends, so a hostile or
+    /// stalled server cannot force an unbounded allocation or hang the caller.
+    /// On timeout the bytes read so far are returned. An empty chunk makes no
+    /// progress and ends the read instead of spinning.
+    pub async fn body(self) -> Vec<u8> {
+        self.body_with_timeout(ERROR_BODY_TIMEOUT).await
+    }
+
+    /// Read the body of the failed response with an explicit whole-read timeout.
+    ///
+    /// [`Duration::ZERO`] disables the timeout bound; the read is still capped
+    /// at [`MAX_ERROR_BODY`] bytes. On timeout the bytes read so far are
+    /// returned. An empty chunk ends the read instead of spinning.
+    pub async fn body_with_timeout(mut self, timeout: Duration) -> Vec<u8> {
+        let deadline = (!timeout.is_zero()).then(|| tokio::time::Instant::now() + timeout);
         let mut body = Vec::new();
         while body.len() < MAX_ERROR_BODY {
-            match self.resp.chunk().await {
+            let chunk = match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout(remaining, self.resp.chunk()).await {
+                        Ok(chunk) => chunk,
+                        Err(_) => break,
+                    }
+                }
+                None => self.resp.chunk().await,
+            };
+            match chunk {
                 Ok(Some(chunk)) => {
+                    if chunk.is_empty() {
+                        // An empty chunk is no progress; stop instead of
+                        // spinning until the cap or timeout.
+                        break;
+                    }
                     let remaining = MAX_ERROR_BODY - body.len();
                     body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
                 }
@@ -328,9 +412,9 @@ mod tests {
     }
 
     /// A failed response's headers and URL routinely carry credentials: a
-    /// `Set-Cookie` value is a session, and a download URL signs with its query.
-    /// Rendering the error must keep the status and the header names, but never
-    /// a header value or the query.
+    /// `Set-Cookie` value is a session, a `Location` may sign its query, and a
+    /// download URL signs with its own query. Rendering the error must keep the
+    /// status, header names and non-sensitive values, but mask credentials.
     #[tokio::test]
     async fn status_code_error_renders_no_credentials() {
         let mut server = mockito::Server::new_async().await;
@@ -339,6 +423,8 @@ mod tests {
             .mock("GET", "/denied?token=hunter2")
             .with_status(403)
             .with_header("set-cookie", "session=hunter2")
+            .with_header("x-reason", "upstream down")
+            .with_header("location", "https://cdn.example.com/next?signature=hunter2")
             .create_async()
             .await;
 
@@ -361,11 +447,27 @@ mod tests {
             shown.contains("set-cookie"),
             "the header names must stay visible: {shown}"
         );
+        assert!(
+            shown.contains("set-cookie: <redacted>"),
+            "a credential header value must be masked: {shown}"
+        );
+        assert!(
+            shown.contains("x-reason: upstream down"),
+            "non-sensitive header values stay readable: {shown}"
+        );
+        assert!(
+            shown.contains("signature=<redacted>"),
+            "a Location query must keep its parameter name but hide its value: {shown}"
+        );
 
         let debug = format!("{err:?}");
         assert!(
-            !debug.contains("hunter2") && !debug.contains("?token"),
+            !debug.contains("hunter2"),
             "Debug leaked a credential: {debug}"
+        );
+        assert!(
+            debug.contains("token=<redacted>"),
+            "the query parameter name must stay visible while its value is hidden: {debug}"
         );
     }
 
@@ -483,6 +585,20 @@ mod tests {
             !debug.contains("hunter2"),
             "RequestError Debug leaked a credential: {debug}"
         );
+        let shown = wrapped.to_string();
+        assert!(
+            !shown.contains("hunter2"),
+            "RequestError Display leaked a credential: {shown}"
+        );
+        let mut source = std::error::Error::source(&wrapped);
+        while let Some(error) = source {
+            let rendered = error.to_string();
+            assert!(
+                !rendered.contains("hunter2"),
+                "RequestError source leaked a credential: {rendered}"
+            );
+            source = error.source();
+        }
 
         // The prefetch path goes through the request sites, which drop the URL
         // before wrapping, so neither rendering has one to leak.
@@ -500,5 +616,106 @@ mod tests {
             !debug.contains("hunter2"),
             "Debug leaked a credential: {debug}"
         );
+    }
+
+    /// Other `2xx` statuses pass `is_success()` but are not resource bodies;
+    /// only `200 OK` and `206 Partial Content` may be returned as responses.
+    #[tokio::test]
+    async fn non_200_206_success_statuses_become_status_errors() {
+        for status in [202u16, 204, 205] {
+            let mut server = mockito::Server::new_async().await;
+            let client = Client::builder().no_proxy().build().unwrap();
+            let _mock = server
+                .mock("GET", "/status")
+                .with_status(status as usize)
+                .create_async()
+                .await;
+
+            let url = Url::parse(&format!("{}/status", server.url())).unwrap();
+            let (err, _) = client
+                .prefetch(url, options())
+                .await
+                .expect_err("only 200 and 206 are valid download responses");
+            match err {
+                HttpError::Request(ReqwestResponseError::StatusCode(resp)) => {
+                    assert_eq!(resp.status(), status);
+                }
+                other => panic!("expected StatusCode({status}), got {other:?}"),
+            }
+        }
+    }
+
+    /// A `206` is a valid range answer, so the transport accepts it, but a
+    /// metadata request asks for the whole resource: a `206` without
+    /// `Content-Range` must still be refused by the prefetch.
+    #[tokio::test]
+    async fn metadata_206_without_content_range_is_refused() {
+        let mut server = mockito::Server::new_async().await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let _mock = server
+            .mock("GET", "/partial")
+            .with_status(206)
+            .with_header("content-length", "5")
+            .with_body("hello")
+            .create_async()
+            .await;
+
+        let url = Url::parse(&format!("{}/partial", server.url())).unwrap();
+        let (err, _) = client
+            .prefetch(url, options())
+            .await
+            .expect_err("a 206 metadata response is not the whole resource");
+        assert!(
+            matches!(err, HttpError::UnexpectedStatus { status: 206, .. }),
+            "expected UnexpectedStatus(206), got {err:?}"
+        );
+    }
+
+    /// A failed response whose body stalls after the headers must not hang the
+    /// error path: `body_with_timeout` returns what arrived and stops.
+    #[tokio::test]
+    async fn status_code_error_body_read_is_bounded_by_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\n\
+                          content-length: 100\r\n\
+                          connection: close\r\n\r\npartial",
+                    )
+                    .await;
+                let _ = stream.flush().await;
+                // Keep the connection open without sending the rest of the body.
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let url = Url::parse(&format!("http://{addr}/stall")).unwrap();
+        let (err, _) = client
+            .prefetch(url, options())
+            .await
+            .expect_err("500 must fail");
+        let HttpError::Request(ReqwestResponseError::StatusCode(resp)) = err else {
+            panic!("expected a status code error, got {err:?}");
+        };
+        let started = std::time::Instant::now();
+        let body = resp.body_with_timeout(Duration::from_millis(100)).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the error body read must be bounded, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            body.len() <= b"partial".len(),
+            "no more than the delivered prefix may be returned"
+        );
+        server.abort();
     }
 }
