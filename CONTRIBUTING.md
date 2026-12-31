@@ -65,9 +65,16 @@ RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps --locked
 
 # Dependencies: advisories/licenses/bans/sources, then unused deps on nightly.
 cargo deny --locked --all-features check
-cargo hack udeps --feature-powerset --exclude fast-steal --locked
-cargo hack udeps -p fast-steal --feature-powerset \
+cargo +nightly hack udeps --feature-powerset --exclude fast-steal --locked
+cargo +nightly hack udeps -p fast-steal --feature-powerset \
   --mutually-exclusive-features std,spin --at-least-one-of std,spin --locked
+
+# MSRV (1.91): only this toolchain can catch a newer API or a dependency bump
+# that silently raises the real minimum. Install it first with
+# `rustup toolchain install 1.91.0`.
+cargo +1.91.0 check --workspace --all-features --all-targets --locked
+cargo +1.91.0 test --doc --workspace --all-features --locked
+cargo +1.91.0 check -p fast-steal --no-default-features --features spin --locked
 
 # Public API, checked against the published version.
 cargo semver-checks --all-features

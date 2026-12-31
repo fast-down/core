@@ -1,2 +1,18 @@
-pre-release-hook = ["cargo", "clippy", "--all-features"]
+# Local clippy sanity check before committing a release version bump. It is a
+# single cross-platform command (no shell/env syntax): `-D warnings` is passed
+# through to rustc instead of setting RUSTFLAGS. This is not a full copy of
+# CI's clippy gate (CI runs cargo-hack clippy across the feature powerset on
+# nightly). `fast-steal` is excluded because `--all-features` enables both of
+# its mutually exclusive `std` and `spin` backends; CI checks it separately
+# with `cargo hack clippy -p fast-steal --all-targets --feature-powerset
+# --mutually-exclusive-features std,spin --at-least-one-of std,spin --locked`.
+pre-release-hook = [
+    "cargo", "clippy",
+    "--workspace",
+    "--all-targets",
+    "--all-features",
+    "--exclude", "fast-steal",
+    "--locked",
+    "--", "-D", "warnings",
+]
 allow-branch = ["main"]

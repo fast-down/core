@@ -8,11 +8,19 @@
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
-      stdenv = pkgs.stdenv;
-      lib = pkgs.lib;
       fhs = pkgs.buildFHSEnv {
         name = "fhs-shell";
-        targetPkgs = pkgs: with pkgs; [gcc glibc.dev gcc glibc clang libclang openssl openssl.dev boringssl boringssl.dev nghttp2 nghttp3 nghttp3.dev ngtcp2 curl curl.dev];
+        # TLS comes from rustls + aws-lc-rs. Locked aws-lc-sys 0.45 builds its
+        # bundled C/assembly sources with CcBuilder (prebuilt-nasm), so only a
+        # C compiler is required; cmake and pkg-config are kept in case the
+        # build path switches to CMake or probes system libraries on Unix.
+        targetPkgs = pkgs: with pkgs; [
+          gcc
+          glibc
+          glibc.dev
+          cmake
+          pkg-config
+        ];
       };
     in
       {
