@@ -159,14 +159,37 @@ let config = PartialConfig {
 ```
 
 `Headers` implements a redacting `Debug`: header names and non-sensitive values
-are shown, while credential headers (`Authorization`, `Proxy-Authorization`,
-`Cookie`, `Set-Cookie`, `X-Api-Key`, `X-Auth-Token`, and any name containing
-`token`, `secret`, `auth`, `key`, `signature`, `session` or `password`) are
-masked (`Authorization` keeps its scheme, e.g. `Bearer <redacted>`), and a
-`Referer` URL keeps its path and query parameter names while hiding query values.
+are shown, while credential headers are masked using the same
+`fast_down::reqwest::is_sensitive_header` predicate as `fast-down`'s cross-origin
+stripping: `Authorization`, `Proxy-Authorization`, `Cookie`,
+`Set-Cookie`, `X-Api-Key`, `X-Auth-Token`, `X-JFrog-Art-Api`, a header named
+exactly `api` or ending in `-api` (for example `X-Foo-Api`), and any name
+containing `cookie`, `token`,
+`secret`, `auth`, `key`, `signature`, `session`, `password`, `passwd`, `pwd`,
+`credential`, `jwt`, `api-key` or `apikey`. Diagnostic headers such as
+`X-Request-Id` and `X-Api-Version` are not treated as credentials and stay
+visible. `Authorization` keeps its scheme prefix (`Bearer <redacted>`) only when
+the first token is non-empty and all ASCII letters; any other or malformed
+sensitive value is rendered as `<redacted>`. A `Referer` URL keeps its path and
+query parameter names while hiding query values; a bare query token or a
+segment whose name is not a plain parameter name is replaced as a whole.
 The same sensitive-name rule is used to strip credentials on cross-origin
-redirects and on HTTPS → HTTP downgrades; `Origin` and `Referer` are stripped
-there too.
+redirects and on HTTPS → HTTP downgrades; `Origin`, `Referer` and a configured
+`Host` are stripped there too. A configured `Host` is kept on the requested
+origin, including same-origin redirects, and dropped once a redirect leaves it.
+The download pipeline also builds its puller with the caller's requested URL as
+the credential origin, so a later redirect hop re-applies the same stripping
+rule to `Authorization`, `Cookie`, `Host` and other sensitive headers.
+
+Headers that cannot be sent on the download request — invalid names or values,
+duplicate names differing only in case, `Proxy-Authorization` (put proxy
+credentials in the `Proxy::Custom` URL instead), `Content-Length` and
+`Transfer-Encoding` — are reported as `Event::InvalidHeader` and omitted, both
+by the prefetch and by the download pipeline. Remaining HTTP client build
+failures surface as `PlanError::BuildClient` during prefetch or
+`Event::BuildClientError` during the run, carrying `fast_down`'s
+`BuildClientError` variants (`Client`, `MissingFeature`, `DuplicateHeader`,
+`UnsupportedHeader`, `InvalidHeader`).
 
 On a resume, an empty `headers` map (`Some(Headers::default())`) is treated as
 “not provided” and inherits the headers recorded in the `.fd`. A non-empty map
@@ -192,11 +215,22 @@ configuration, so a session the probe establishes survives into the run.
 > (`parse_filename`, `Content-Disposition`, a time-bearing template). The
 > prefetch probe therefore uses only the caller's configuration; recorded
 > headers/proxy/cookie settings take effect for the download itself after the
-> `.fd` is read. If a server requires recorded credentials just to answer the
-> metadata probe, pass them in the caller's `PartialConfig` or pin the `.fd`
-> with `State::at_path`. (Fixed non-template filenames could be located early,
-> but the general probe walks multiple stems and is intentionally not
-> pre-read.)
+> `.fd` is read. Because the recorded `cookie_store` is not known yet, an
+> unpinned resume probe temporarily uses an enabled cookie jar whenever resume
+> is on, so reqwest saves and replays `Set-Cookie` across redirect hops, the
+> metadata response and the range probe. If the final merged configuration
+> enables `cookie_store`, the download keeps that jar (including cookies set on
+> intermediate 302 responses and the range probe); if the final configuration
+> disables cookies, the temporary jar is discarded and the download runs with
+> cookies disabled. When the final configuration enables `cookie_store` but
+> the probe ran with cookies disabled (for example a pinned `.fd` whose
+> recorded configuration was overridden later), the download store is seeded
+> from the final prefetch response's `Set-Cookie` headers so the resumed
+> requests still carry that session. If a server requires recorded credentials
+> just to answer the metadata probe, pass them in the caller's `PartialConfig`
+> or pin the `.fd` with `State::at_path`. (Fixed non-template filenames could
+> be located early, but the general probe walks multiple stems and is
+> intentionally not pre-read.)
 
 A pinned path that is empty or has no file name (e.g. `.`, `..` or `/`) is
 refused by `build` as `PlanError::BadStatePath` before any request.
@@ -264,13 +298,14 @@ cancelled run resolves to `TerminationReason::Cancelled`.
 | `Fresh`     | Ignore any recorded progress and download the whole file. |
 | `Forced`    | Continue a mismatch when the size still matches (identity headers changed but the byte layout did not); refuse a truncated `.part`, an unreadable `.fd`, a changed URL, or a server without ranges, and re-download whole when the range probe did not answer. |
 
-Before identity and progress are compared, the recorded URL must identify the
-same resource as the requested URL: scheme, host, effective port and path must
-match. The fragment is ignored, and the query is deliberately ignored so a
-refreshed presigned URL can still resume; a different path/host/port/scheme is
-reported as `StateError::UrlChanged` (URLs redacted in `Display`/`Debug`) and is
-never force-resumable. A URL mismatch never overwrites the recorded URL, so it
-stays visible on `Ready::record`.
+The recorded URL is checked first, ahead of any part or range-probe fallback:
+scheme, host, effective port and path must match. The fragment is ignored, and
+the query is deliberately ignored so a refreshed presigned URL can still resume;
+a different path/host/port/scheme is reported as `StateError::UrlChanged` (URLs
+redacted in `Display`/`Debug`), even when the `.part` is missing/short or the
+probe is unknown, and is never force-resumable. A URL mismatch never overwrites
+the recorded URL, so it stays visible on `Ready::record`; when a policy falls
+back to a fresh download, the new `.fd` records the requested URL instead.
 
 Pass a [`StartPolicy`] when you need per-dimension control — each field is the
 action for one independent reason a resume might not be possible:
@@ -300,8 +335,12 @@ let policy = StartPolicy {
 | `identity_changed` | identity headers changed, size unchanged | `IdentityRecovery` |
 
 `StateError::UrlChanged` (the requested URL names another resource) is always
-treated as a hard mismatch: `Forced` cannot override it and the default
-`Auto` policy re-downloads fresh while `Resume` refuses.
+treated as a hard mismatch, before any missing/short `.part` or unanswered
+range-probe fallback: `Forced` cannot override it and the default `Auto` policy
+re-downloads fresh while `Resume` refuses. A URL mismatch never overwrites the
+recorded URL, so it stays visible on `Ready::record`; when `Auto` (or another
+policy) falls back to a fresh download, the new `.fd` records the requested URL
+and request headers are scoped to it, not to the stale recorded URL.
 
 `Recovery` is `Fresh` (download the whole file) or `Fail` (emit
 `Event::ResumeError`). `IdentityRecovery` adds `Force` (continue anyway) — only
@@ -413,18 +452,26 @@ credentials, so protect the download directory accordingly.
 
 Debug/Display output is redacted: `Headers` masks sensitive values, `Record`
 and `Ready` redact URL userinfo/query and response headers, `StateError::Decode`
-never prints the `.fd` source text (only the parser message and line/column),
-and `StateError::UrlChanged` prints redacted URLs.
+never prints the `.fd` source text (only its location and a sanitized error
+category, truncated before the first quote, backtick or line break so injected
+values cannot bypass the redaction), and `StateError::UrlChanged` prints
+redacted URLs.
 
 Resolving a download against the remote:
 
 1. `State::build` prefetches the remote and computes the output path. A pinned
    `.fd` contributes its recorded configuration to this prefetch (see above).
-2. It reads the candidate `.fd` **once**: the pinned one, or the pair on the
-   stems `start` would claim (`<final>.fd`, `name (1).fd`, …), so a pair an
-   interrupted run claimed on a later stem is found again. Only regular files
-   count as an existing `.fd` or `.part`; directories and special files are
-   skipped by the probe.
+2. It reads the candidate `.fd` **once during planning**: the pinned one, or
+   the pair on the stems `start` would claim (`<final>.fd`, `name (1).fd`, …),
+   so a pair an interrupted run claimed on a later stem is found again. A pinned
+   `.fd` pre-read for the prefetch is reused for classification instead of being
+   opened again. Only regular files count as an existing `.fd` or `.part`;
+   directories and special files are skipped by the probe. Only a resume path
+   re-reads the `.fd` in `Ready::start`, so progress written on disk between
+   planning and starting is re-adopted instead of trusting the in-memory copy.
+   A `StartMode::Fresh` start (or a fresh fallback after a mismatch) does not
+   re-read it: the record is rebuilt from `origin_config` and the `.fd` is
+   overwritten.
 3. The record is validated against the freshly fetched identity **before** it is
    refreshed: the recorded URL must identify the same resource (scheme, host,
    port, path; query and fragment ignored), the size and identity headers must
@@ -439,15 +486,23 @@ Resolving a download against the remote:
 
 ### Features and TLS
 
-`fast-down-api` enables the `fast-down` features it needs (`cookie-store`,
-`fast-puller`, `file`, `http2`, `reqwest-tls`, `serde`, `socks`). In
-particular `Config::accept_invalid_certs` and `Config::accept_invalid_hostnames`
-require the `reqwest-tls` feature; if that feature is not enabled in a custom
-build, client construction fails with `BuildClientError`/`PlanError::BuildClient`
-instead of silently validating certificates. HTTP/2 and SOCKS proxies come from
-the `http2` and `socks` features; `Config::cookie_store` requires
-`cookie-store`. Prefetch retries rotate through `Config::local_address` in
-order instead of always binding the first address.
+`fast-down-api` unconditionally enables the `fast-down` features it needs:
+`cookie-store`, `file`, `http2`, `reqwest-tls`, `serde` and `socks`
+(`reqwest-tls` and `cookie-store` also enable `fast-puller`). These are not
+optional features of `fast-down-api` — there is no custom build that drops them
+— so `Config::accept_invalid_certs` / `Config::accept_invalid_hostnames` always
+have the TLS backend, HTTP/2 and SOCKS proxies work out of the box, and
+`Config::cookie_store` uses reqwest's cookie jar. An unpinned resume probe
+temporarily enables that jar to capture cookies from redirects and the range
+probe, then keeps it only if the final merged configuration enables
+`cookie_store` (a disabled final configuration discards it). Prefetch retries
+rotate through `Config::local_address` in order instead of always binding the
+first address.
+
+`getifaddrs` is `fast-down-api`'s only own feature. It is off by default and
+passes through to `fast-down/getifaddrs`, letting consumers that enumerate local
+interfaces themselves (for example a CLI's interface picker) use
+`fast_down::getifaddrs`; nothing in this crate calls it.
 
 The default `<final>.fd` is derived from the resolved output path, so a
 `filename` template containing `%`-sequences moves it with the date (see
