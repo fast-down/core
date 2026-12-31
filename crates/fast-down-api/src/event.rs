@@ -39,7 +39,9 @@ pub enum Event {
     /// [`crate::Config::retry_times`], so this event does not mean the download
     /// has failed. The attempt that exhausts the budget is returned from
     /// `build` as [`PlanError::Prefetch`](crate::PlanError::Prefetch) instead;
-    /// that one is fatal.
+    /// that one is fatal. A deterministic 4xx response (any 4xx except `408`
+    /// and `429`) fails on the first attempt: it is returned as
+    /// `PlanError::Prefetch` without emitting this event.
     ///
     /// A [`Queue`](crate::Queue) task is the exception: the queue publishes the
     /// fatal error through [`PlanError::emit`](crate::PlanError::emit), which

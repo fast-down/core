@@ -2,8 +2,8 @@ use crate::{Config, Event, PlanError, Tx, utils::build_header};
 use fast_down::{
     UrlInfo,
     fast_puller::{CookieStore, build_client},
-    http::{Prefetch, PrefetchOptions},
-    reqwest::Response,
+    http::{HttpError, Prefetch, PrefetchOptions},
+    reqwest::{ReqwestResponseError, Response, SmartRedirectClient},
 };
 use std::time::Duration;
 use url::Url;
@@ -30,6 +30,28 @@ const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 #[must_use]
 fn retry_wait(retry_after: Option<Duration>, gap: Duration) -> Duration {
     retry_after.map_or(gap, |server| server.min(MAX_RETRY_WAIT).max(gap))
+}
+
+/// Whether a metadata failure is a deterministic client error that retrying
+/// cannot fix: any 4xx status except `408 Request Timeout` and `429 Too Many
+/// Requests`, which are transient and keep the configured retry budget (and
+/// `Retry-After`, when sent).
+#[must_use]
+const fn is_permanent_status(status: u16) -> bool {
+    matches!(status, 400..=499) && !matches!(status, 408 | 429)
+}
+
+/// Whether an error from one prefetch attempt should fail the build without
+/// retrying. Transport failures, timeouts, 5xx and the retryable 4xx statuses
+/// keep the existing retry policy.
+#[must_use]
+fn is_permanent_prefetch_failure(error: &HttpError<SmartRedirectClient>) -> bool {
+    match error {
+        HttpError::Request(ReqwestResponseError::StatusCode(resp)) => {
+            is_permanent_status(resp.status())
+        }
+        _ => false,
+    }
 }
 
 /// Choose the local address for prefetch attempt `attempt` (0-based).
@@ -64,7 +86,9 @@ const fn local_address_for_attempt(
 /// Retries that still have an attempt left are reported as
 /// [`Event::PrefetchError`]; the attempt that exhausts the budget is returned
 /// as [`PlanError::Prefetch`] instead, because the error cannot be cloned into
-/// both places. A client that cannot be built at all is returned as
+/// both places. A deterministic 4xx response (any 4xx except `408` and `429`)
+/// is not retried at all and is returned as [`PlanError::Prefetch`] on the
+/// first attempt. A client that cannot be built at all is returned as
 /// [`PlanError::BuildClient`] without emitting an event.
 ///
 /// A metadata request that outlives its own timeout is reported exactly like a
@@ -120,6 +144,13 @@ pub async fn prefetch(
                 break Ok(t);
             }
             Err((e, t)) => {
+                // A permanent 4xx (403, 404, 405, 410, 451, …) says retrying
+                // the same request cannot succeed: fail fast without spending
+                // the retry budget. 408/429 remain retryable, as do transport
+                // failures, timeouts and 5xx responses.
+                if is_permanent_prefetch_failure(&e) {
+                    return Err(PlanError::Prefetch(e));
+                }
                 retry_count += 1;
                 attempt += 1;
                 if retry_count >= config.retry_times {
@@ -310,10 +341,11 @@ mod tests {
         );
     }
 
-    /// A server that rejects every request with `503` and the given
-    /// `Retry-After`, counting how many requests it served.
-    async fn retry_after_server(
-        retry_after: &'static str,
+    /// A server that rejects every request with `status` (and optionally the
+    /// given `Retry-After`), counting how many requests it served.
+    async fn status_server(
+        status: StatusCode,
+        retry_after: Option<&'static str>,
     ) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -328,13 +360,11 @@ mod tests {
                         let hits = hits.clone();
                         async move {
                             hits.fetch_add(1, Ordering::SeqCst);
-                            Ok::<_, Infallible>(
-                                Response::builder()
-                                    .status(StatusCode::SERVICE_UNAVAILABLE)
-                                    .header(RETRY_AFTER, retry_after)
-                                    .body(Full::new(Bytes::new()))
-                                    .unwrap(),
-                            )
+                            let mut builder = Response::builder().status(status);
+                            if let Some(retry_after) = retry_after {
+                                builder = builder.header(RETRY_AFTER, retry_after);
+                            }
+                            Ok::<_, Infallible>(builder.body(Full::new(Bytes::new())).unwrap())
                         }
                     });
                     let _ = http1::Builder::new()
@@ -344,6 +374,14 @@ mod tests {
             }
         });
         (addr, hits)
+    }
+
+    /// A server that rejects every request with `503` and the given
+    /// `Retry-After`, counting how many requests it served.
+    async fn retry_after_server(
+        retry_after: &'static str,
+    ) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+        status_server(StatusCode::SERVICE_UNAVAILABLE, Some(retry_after)).await
     }
 
     /// A header the run cannot send must be reported on the first request: the
@@ -426,6 +464,97 @@ mod tests {
             }
         }
         assert_eq!(reported, ["Proxy-Authorization"]);
+    }
+
+    #[test]
+    fn permanent_4xx_statuses_are_classified() {
+        for status in [400u16, 401, 403, 404, 405, 406, 409, 410, 413, 451] {
+            assert!(
+                is_permanent_status(status),
+                "HTTP {status} is a deterministic client error and must not be retried"
+            );
+        }
+        for status in [408u16, 429, 500, 502, 503, 504] {
+            assert!(
+                !is_permanent_status(status),
+                "HTTP {status} is transient and must keep the retry policy"
+            );
+        }
+    }
+
+    /// A deterministic 4xx prefetch failure must fail on the first attempt
+    /// without consuming the retry budget or emitting a retryable error event.
+    #[tokio::test]
+    async fn permanent_4xx_prefetch_failure_is_not_retried() {
+        let (addr, hits) = status_server(StatusCode::NOT_FOUND, None).await;
+        let url = Url::parse(&format!("http://{addr}/missing")).unwrap();
+        let config = Config {
+            proxy: Proxy::No,
+            retry_times: 5,
+            retry_gap: Duration::from_millis(10),
+            ..Config::default()
+        };
+        let (tx, rx) = create_channel();
+        let result = prefetch(&url, &config, &CookieStore::default(), &tx).await;
+        drop(tx);
+
+        match result {
+            Err(PlanError::Prefetch(HttpError::Request(ReqwestResponseError::StatusCode(
+                resp,
+            )))) => assert_eq!(resp.status(), 404),
+            other => panic!("expected the 404 status to be returned, got {other:?}"),
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "a 404 must not be retried");
+        let mut retry_events = 0;
+        while let Ok(event) = rx.recv().await {
+            if matches!(event, Event::PrefetchError(_)) {
+                retry_events += 1;
+            }
+        }
+        assert_eq!(
+            retry_events, 0,
+            "a permanent failure must not be reported as a retryable attempt"
+        );
+    }
+
+    /// `408` and `429` are transient and keep the configured retry budget,
+    /// honouring `Retry-After` through the same wait path as `503`.
+    #[tokio::test]
+    async fn retryable_4xx_statuses_are_retried() {
+        for status in [StatusCode::REQUEST_TIMEOUT, StatusCode::TOO_MANY_REQUESTS] {
+            let (addr, hits) = status_server(status, Some("0")).await;
+            let url = Url::parse(&format!("http://{addr}/busy")).unwrap();
+            let config = Config {
+                proxy: Proxy::No,
+                retry_times: 2,
+                retry_gap: Duration::ZERO,
+                ..Config::default()
+            };
+            let (tx, rx) = create_channel();
+            let result = prefetch(&url, &config, &CookieStore::default(), &tx).await;
+            drop(tx);
+
+            match result {
+                Err(PlanError::Prefetch(HttpError::Request(ReqwestResponseError::StatusCode(
+                    resp,
+                )))) => assert_eq!(resp.status(), status.as_u16()),
+                other => panic!("expected HTTP {status} to be returned, got {other:?}"),
+            }
+            assert!(
+                hits.load(Ordering::SeqCst) >= 2,
+                "HTTP {status} must be retried at least once"
+            );
+            let mut errors = 0;
+            while let Ok(event) = rx.recv().await {
+                if matches!(event, Event::PrefetchError(_)) {
+                    errors += 1;
+                }
+            }
+            assert_eq!(
+                errors, 1,
+                "HTTP {status}: only the retryable attempt is reported as an event"
+            );
+        }
     }
 
     #[test]

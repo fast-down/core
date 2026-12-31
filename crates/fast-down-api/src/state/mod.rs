@@ -215,7 +215,9 @@ impl State {
     /// one [`Event::PrefetchError`](crate::Event::PrefetchError) per
     /// **retryable** prefetch attempt (the attempt that exhausts the budget is
     /// returned as [`PlanError::Prefetch`] instead, since the error cannot be
-    /// cloned into both places). These are sent while `build` is still running,
+    /// cloned into both places). Deterministic 4xx responses (except `408` and
+    /// `429`) are returned as `PlanError::Prefetch` on the first attempt
+    /// without emitting an event. These are sent while `build` is still running,
     /// so a caller that wants to observe them should drain `tx` concurrently; a
     /// caller that only inspects the returned [`PlanError`] sees just the final
     /// failure. Nothing else is published until `start`.

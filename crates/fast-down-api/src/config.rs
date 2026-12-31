@@ -589,6 +589,11 @@ pub struct Config {
     ///
     /// A prefetch always asks the server at least once, so `0` behaves like `1`
     /// rather than skipping the request the download cannot start without.
+    ///
+    /// Deterministic client errors (any 4xx except `408` and `429`) fail after
+    /// the first attempt and do not consume this budget; `408`, `429`, 5xx and
+    /// transport failures are retried up to `retry_times`, honouring
+    /// `Retry-After` when present.
     #[config(default = 10)]
     pub retry_times: usize,
 
