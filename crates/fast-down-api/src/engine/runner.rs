@@ -23,11 +23,11 @@ use fast_down::{
     fast_puller::{CookieStore, FastDownPuller},
     invert,
     multi::download_multi,
+    reqwest::Response,
     single::download_single,
 };
 use inherit_config::ConfigLayer;
 use parking_lot::Mutex;
-use reqwest::Response;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -41,6 +41,7 @@ use tokio_util::sync::CancellationToken;
 const PERSIST_GAP: Duration = Duration::from_secs(1);
 
 /// The resolved decision for a single run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fate {
     /// Continue from the recorded state.
     Resume,
@@ -95,10 +96,18 @@ const fn decide(policy: StartPolicy, outcome: &ResumeOutcome) -> Fate {
                 IdentityRecovery::Fail => Fate::Fail,
                 IdentityRecovery::Force => Fate::Resume,
             },
-            StateError::FileChanged { .. } => match policy.size_changed {
-                Recovery::Fresh => Fate::Fresh,
-                Recovery::Fail => Fate::Fail,
-            },
+            // The URL changed: the recorded progress belongs to a different
+            // resource even if the size happens to match, so a forced resume
+            // (which only accepts an identity change at the same size) must not
+            // continue it. A `FileChanged` that was not force-safe (size or
+            // recorded progress mismatch) is handled the same way: only a fresh
+            // download or a refusal are sound.
+            StateError::UrlChanged { .. } | StateError::FileChanged { .. } => {
+                match policy.size_changed {
+                    Recovery::Fresh => Fate::Fresh,
+                    Recovery::Fail => Fate::Fail,
+                }
+            }
             // The `.fd` could not be read or decoded. The write-side variants
             // cannot reach a probe outcome today, but the match stays exhaustive
             // so a new `StateError` is a compile error instead of silently
@@ -379,8 +388,12 @@ pub struct PreparedRun {
     pub(crate) name: Option<RecordedName>,
     /// The store the probe used, shared with every client the run builds.
     pub(crate) cookie_store: CookieStore,
+    /// Header names the prefetch already reported as invalid, so the pipeline
+    /// does not emit a duplicate `InvalidHeader` event.
+    pub(crate) prefetch_invalid: Vec<String>,
 }
 
+#[allow(clippy::too_many_lines)]
 async fn drive(
     prepared: PreparedRun,
     policy: StartPolicy,
@@ -397,6 +410,7 @@ async fn drive(
         outcome,
         name,
         cookie_store,
+        prefetch_invalid,
     } = prepared;
     let token = ctx.token();
 
@@ -421,7 +435,16 @@ async fn drive(
     // or truncated in between is not resumed over. The caller's policy still
     // decides what a changed verdict means.
     if resuming {
-        match redecide_start(policy, &mut record, fd_path.as_deref(), &final_path, tx).await {
+        match redecide_start(
+            policy,
+            &mut record,
+            fd_path.as_deref(),
+            &final_path,
+            &info,
+            tx,
+        )
+        .await
+        {
             Ok(Some(redecided)) => resuming = redecided,
             Ok(None) => {}
             Err(reason) => return reason,
@@ -435,11 +458,11 @@ async fn drive(
         return TerminationReason::Cancelled;
     }
     let Target {
-        record,
+        mut record,
         fd_path,
         tmp_path,
         _claim,
-        fresh,
+        mut created,
     } = match resolve_target(
         record,
         &origin_config,
@@ -456,6 +479,30 @@ async fn drive(
         Err(reason) => return reason,
     };
 
+    // Re-check the `.part` after `record.store` and before the sink opens it.
+    // The sink (`MmapFilePusher` / `StdFilePusher`) extends the `.part` to the
+    // remote size when it opens it, so a truncation that landed between
+    // `redecide_start` and `record.store` would otherwise be zero-filled over
+    // the missing span and still report completion.
+    if let Err(reason) = revalidate_part_after_store(
+        policy,
+        &mut record,
+        &origin_config,
+        name.as_ref(),
+        &info,
+        &fd_path,
+        &tmp_path,
+        &final_path,
+        &mut resuming,
+        &mut created,
+        tx,
+    )
+    .await
+    {
+        discard_unused_pair(created, &record, &fd_path, &tmp_path, tx).await;
+        return reason;
+    }
+
     // 2. Announce a resumed run.
     announce_resumed(resuming, &fd_path, &record, &info, tx);
 
@@ -469,6 +516,7 @@ async fn drive(
         tx,
         token,
         cookie_store,
+        &prefetch_invalid,
     )
     .await
     {
@@ -476,14 +524,14 @@ async fn drive(
         // as such, not as a build failure. The pair this run just created holds
         // no bytes, so drop it rather than leave a 0% "resumable" task behind.
         None => {
-            discard_unused_pair(fresh, &record, &fd_path, &tmp_path, tx).await;
+            discard_unused_pair(created, &record, &fd_path, &tmp_path, tx).await;
             return TerminationReason::Cancelled;
         }
         Some(Err(event)) => {
             let _ = tx.send(event);
             // A pair this run just created and never wrote to would otherwise
             // stay on disk as a permanent 0-byte "resumable" task.
-            discard_unused_pair(fresh, &record, &fd_path, &tmp_path, tx).await;
+            discard_unused_pair(created, &record, &fd_path, &tmp_path, tx).await;
             return TerminationReason::Failed;
         }
         Some(Ok(built)) => built,
@@ -493,22 +541,49 @@ async fn drive(
     // 4. Drive the engine session to completion.
     let session = start_session(&config, &info, puller, Some(resp), pusher);
     let _attachment = ctx.attach(&session);
-    let (record, engine_aborted) =
+    let (record, session_end) =
         drive_session(record, &fd_path, &info, &config, session, tx, token).await;
 
-    if token.is_cancelled() {
-        // A cancel that arrived before any byte was recorded leaves nothing to
-        // resume, so drop the empty pair instead of a permanent 0% task.
-        discard_unused_pair(fresh, &record, &fd_path, &tmp_path, tx).await;
-        return TerminationReason::Cancelled;
-    }
-    if let Some(reason) = give_up_reason(record.is_complete(info.size), engine_aborted) {
-        discard_unused_pair(fresh, &record, &fd_path, &tmp_path, tx).await;
+    if let Some(reason) = session_ending(session_end, record.is_complete(info.size)) {
+        // A caller cancel that preempted the session, or an engine give-up,
+        // leaves nothing to resume only when no byte was recorded; an empty
+        // pair this run created is dropped instead of a permanent 0% task.
+        discard_unused_pair(created, &record, &fd_path, &tmp_path, tx).await;
         return reason;
     }
 
     // 5. Rename the finished `.part` into place and drop the `.fd`.
     finalize(&config, &record, &final_path, &tmp_path, &fd_path, tx).await
+}
+
+/// How a session ended, distinguishing a caller cancellation that actually
+/// preempted the engine from the engine ending on its own (including its own
+/// give-up abort).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionEnd {
+    /// The caller's token fired while the session was still live and the loop
+    /// aborted it.
+    CallerCancelled,
+    /// The session ended on its own; `aborted` says whether the engine aborted
+    /// itself (a permanent flush/push error, a zero-progress bound, a stall).
+    EngineEnded { aborted: bool },
+}
+
+/// Classify how a session ended into the terminal reason, or `None` when the
+/// run completed normally and may be renamed.
+///
+/// A late caller cancel after the engine already ended must not turn an engine
+/// give-up into `Cancelled`, and a cancel arriving after normal completion must
+/// not skip the rename. Only [`SessionEnd::CallerCancelled`] reports
+/// `Cancelled`; the caller's token is deliberately not consulted here.
+const fn session_ending(
+    session_end: SessionEnd,
+    record_complete: bool,
+) -> Option<TerminationReason> {
+    match session_end {
+        SessionEnd::CallerCancelled => Some(TerminationReason::Cancelled),
+        SessionEnd::EngineEnded { aborted } => give_up_reason(record_complete, aborted),
+    }
 }
 
 /// Classify a session that ended without completing the file.
@@ -635,9 +710,10 @@ async fn redecide_start(
     record: &mut Record,
     fd_path: Option<&Path>,
     final_path: &Path,
+    info: &UrlInfo,
     tx: &Tx,
 ) -> Result<Option<bool>, TerminationReason> {
-    let outcome = match adopt_recorded_progress(record, fd_path).await {
+    let outcome = match adopt_recorded_progress(record, fd_path, info).await {
         Some(outcome) => Some(outcome),
         None => reprobe_part(record, fd_path).await,
     };
@@ -655,31 +731,130 @@ async fn redecide_start(
     Ok(Some(resuming))
 }
 
-/// Replace `record`'s progress with the ranges the `.fd` on disk records.
+/// Replace `record`'s state with the complete state the `.fd` on disk records,
+/// then re-validate it against the current URL and remote info.
 ///
-/// The `.fd` is the only authority for progress: [`Ready::record`] is public and
-/// `build` hands it to the caller before `start`, so ranges written into it in
-/// between would make the engine skip bytes nothing on disk holds — the sink
-/// would leave them as zeros and [`Record::is_complete`] would still call the
-/// result done. Re-reading the file closes that gap instead of trusting the
-/// in-memory copy, which normally holds the very same ranges.
+/// The `.fd` is the only authority for progress and identity: [`Ready::record`]
+/// is public and `build` hands it to the caller before `start`, so progress,
+/// elapsed time, size or identity edited in between would mix two different
+/// states (for example fresh progress with an old elapsed clock). Re-reading
+/// the file closes that gap instead of trusting the in-memory copy, which
+/// normally holds the very same values.
 ///
-/// Returns the verdict when the `.fd` can no longer be trusted: [`ResumeOutcome::Fresh`]
-/// when it is gone (nothing is recorded any more, so the pair starts over), or a
-/// [`ResumeOutcome::Mismatch`] when it exists but cannot be decoded.
+/// Returns the verdict when the `.fd` can no longer be trusted:
+/// [`ResumeOutcome::Fresh`] when it is gone (nothing is recorded any more, so
+/// the pair starts over), or a [`ResumeOutcome::Mismatch`] when it exists but
+/// cannot be decoded or no longer describes the requested URL / remote info.
 async fn adopt_recorded_progress(
     record: &mut Record,
     fd_path: Option<&Path>,
+    info: &UrlInfo,
 ) -> Option<ResumeOutcome> {
     let fd_path = fd_path?;
     match Record::load(fd_path).await {
         Ok(on_disk) => {
-            record.config.downloaded_chunk = on_disk.config.downloaded_chunk;
+            // Synchronize the full state from disk so every field describes the
+            // same persisted run. `url` stays the requested URL (compared below)
+            // and configuration keeps the already-merged caller/record layer.
+            record
+                .config
+                .downloaded_chunk
+                .clone_from(&on_disk.config.downloaded_chunk);
+            record.elapsed = on_disk.elapsed;
+            record.size = on_disk.size;
+            record.etag.clone_from(&on_disk.etag);
+            record.last_modified.clone_from(&on_disk.last_modified);
+            if let Err(e) = on_disk.validate_url(&record.url) {
+                return Some(ResumeOutcome::Mismatch(e));
+            }
+            if let Err(e) = on_disk.validate(info) {
+                return Some(ResumeOutcome::Mismatch(e));
+            }
             None
         }
         Err(StateError::NotFound(_)) => Some(ResumeOutcome::Fresh),
         Err(e) => Some(ResumeOutcome::Mismatch(e)),
     }
+}
+
+/// Re-measure the `.part` after the `.fd` was persisted and before the sink
+/// opens it.
+///
+/// [`redecide_start`] runs before [`resolve_target`] claims the pair and stores
+/// the `.fd`, and `record.store` is asynchronous; a `.part` truncated during
+/// that window would let the sink extend it with zeros over the missing span.
+/// Re-applying `policy` here catches that change before the sink exists.
+///
+/// This narrows the window rather than closing it: the sink still opens the
+/// `.part` after this check, and a truncation landing between the check and
+/// that open is still zero-filled by the sink's extension. A later session
+/// cannot see it either because the zero-filled file has the full length.
+///
+/// Returns `Ok(())` when the run may continue with `resuming`/`record`/`created`
+/// as updated; `Err` means the run must stop (the refusal was already reported).
+#[allow(clippy::too_many_arguments)]
+async fn revalidate_part_after_store(
+    policy: StartPolicy,
+    record: &mut Record,
+    origin_config: &PartialConfig,
+    name: Option<&RecordedName>,
+    info: &UrlInfo,
+    fd_path: &Path,
+    tmp_path: &Path,
+    final_path: &Path,
+    resuming: &mut bool,
+    created: &mut CreatedFiles,
+    tx: &Tx,
+) -> Result<(), TerminationReason> {
+    if !*resuming {
+        return Ok(());
+    }
+    let Some(outcome) = reprobe_part(record, Some(fd_path)).await else {
+        return Ok(());
+    };
+    match decide(policy, &outcome) {
+        Fate::Resume => Ok(()),
+        Fate::Fail => {
+            report_refusal(outcome, Some(fd_path.to_path_buf()), final_path, tx);
+            Err(TerminationReason::Failed)
+        }
+        Fate::Fresh => {
+            *resuming = false;
+            *record = fresh_over(record, origin_config, name, info);
+            // If the `.part` disappeared in the window, recreate it before
+            // `build_pipeline` opens it, and remember that this run owns it.
+            let part_exists = match fs::metadata(tmp_path).await {
+                Ok(meta) => meta.is_file(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            };
+            if !part_exists {
+                match open_create_new().open(tmp_path).await {
+                    Ok(_) => created.part = true,
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => {
+                        let _ = tx.send(Event::BuildPusherError(e));
+                        return Err(TerminationReason::Failed);
+                    }
+                }
+            }
+            record.simplify_from(&PartialConfig::default());
+            if let Err(e) = record.store(fd_path).await {
+                let _ = tx.send(Event::StateSaveError(e));
+                return Err(TerminationReason::Failed);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The `.fd`/`.part` files this run created (as opposed to files that already
+/// existed at a pinned location). Cleanup must remove only these, never user
+/// data that was already on disk before the run.
+#[derive(Debug, Clone, Copy, Default)]
+struct CreatedFiles {
+    part: bool,
+    fd: bool,
 }
 
 /// The `.fd`/`.part` pair a run will use, plus the record to persist.
@@ -690,8 +865,8 @@ struct Target {
     /// Published for the whole run: dropping it releases the pair for the next
     /// run (or process).
     _claim: Claim,
-    /// Whether this run created the pair, so a failed start may discard it.
-    fresh: bool,
+    /// Which files this run created, so a failed start may discard only those.
+    created: CreatedFiles,
 }
 
 /// Provision the output directory and the `.fd`/`.part` pair and persist the
@@ -729,7 +904,7 @@ async fn resolve_target(
     // file is created (here, or inside `claim_pair` for a new stem): a losing
     // run must not have touched anything, let alone delete a pair the winner may
     // already be writing to.
-    let (claim, fd_path, tmp_path, fresh) = if resuming {
+    let (claim, fd_path, tmp_path, created) = if resuming {
         // A resumable/mismatched state always carries its location.
         let Some(fd_path) = fd_path else {
             let _ = tx.send(Event::ResumeError(StateError::NotResumable));
@@ -737,7 +912,13 @@ async fn resolve_target(
         };
         let tmp = crate::utils::part_path(&fd_path);
         let claim = claim_or_report(&fd_path, tx)?;
-        (claim, fd_path, tmp, false)
+        // A forced resume accepts an identity change only because the size
+        // still matches. Refresh the stored identity to the current remote so
+        // a later `Auto` run does not see the old headers and re-detect the
+        // change; the bytes already recorded and the new identity are now
+        // consistent with this run's continuation.
+        record.refresh_identity(info);
+        (claim, fd_path, tmp, CreatedFiles::default())
     } else if let Some(fd_path) = fd_path {
         // Fresh over an existing pair: reuse the location and the `.part`, but
         // start from byte zero. This is how a pinned `.fd` (from `State::at_path`)
@@ -747,9 +928,9 @@ async fn resolve_target(
         // A pinned location is only where the state would live, not necessarily
         // an existing pair. Creating the `.part` exclusively answers "is this
         // pair new?" in one call instead of stat-then-open, so nothing can add a
-        // file in between; the `.fd` half of that question is cheaper to read
-        // than to create, and the claim above already keeps another run of this
-        // library out.
+        // file in between. The `.fd` half is checked separately (only a missing
+        // `.fd` is ours to clean up; an existing one, even if overwritten with
+        // the fresh state, belongs to the user and must survive a discard).
         let part_is_new = match open_create_new().open(&tmp).await {
             Ok(_) => true,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -764,12 +945,29 @@ async fn resolve_target(
                 return Err(TerminationReason::Failed);
             }
         };
-        let fresh = part_is_new && tokio::fs::metadata(&fd_path).await.is_err();
+        // Only `NotFound` proves the `.fd` was absent; an existing file or an
+        // unreadable/unknown stat must never be marked for deletion.
+        let fd_is_new = matches!(
+            fs::metadata(&fd_path).await,
+            Err(e) if e.kind() == io::ErrorKind::NotFound
+        );
+        let created = CreatedFiles {
+            part: part_is_new,
+            fd: fd_is_new,
+        };
         record = fresh_over(&record, origin_config, name, info);
-        (claim, fd_path, tmp, fresh)
+        (claim, fd_path, tmp, created)
     } else {
         let (claim, fd_path, tmp_path) = paths::claim_pair(final_path, tx).await?;
-        (claim, fd_path, tmp_path, true)
+        (
+            claim,
+            fd_path,
+            tmp_path,
+            CreatedFiles {
+                part: true,
+                fd: true,
+            },
+        )
     };
 
     // The resolved triple is distinct by construction (`claim_pair` appends
@@ -791,7 +989,7 @@ async fn resolve_target(
     if let Err(e) = record.store(&fd_path).await {
         // The pair was just created and holds no bytes; do not leave it behind
         // as a 0% "resumable" task.
-        discard_unused_pair(fresh, &record, &fd_path, &tmp_path, tx).await;
+        discard_unused_pair(created, &record, &fd_path, &tmp_path, tx).await;
         let _ = tx.send(Event::StateSaveError(e));
         return Err(TerminationReason::Failed);
     }
@@ -801,7 +999,7 @@ async fn resolve_target(
         fd_path,
         tmp_path,
         _claim: claim,
-        fresh,
+        created,
     })
 }
 
@@ -922,8 +1120,10 @@ fn start_session(
 /// Run the session to end: forward events, persist the state periodically, emit
 /// progress, and—once the engine stops—flush the final `.fd` and one terminal
 /// [`Event::Progress`]. Returns the record with its `elapsed` clock advanced,
-/// plus whether the engine aborted itself (for example a final flush that kept
-/// failing) rather than the caller cancelling.
+/// plus how the session ended ([`SessionEnd`]): only a caller cancellation that
+/// actually preempted the session is reported as `CallerCancelled`, while an
+/// engine-side give-up or a late cancel after the engine already ended is
+/// reported as `EngineEnded`.
 ///
 /// On a cancel the loop does not break: it stops aborting and keeps draining
 /// events until `recv` sees the channel close, which happens only once every
@@ -940,7 +1140,7 @@ async fn drive_session(
     res: Session,
     tx: &Tx,
     token: &CancellationToken,
-) -> (Record, bool) {
+) -> (Record, SessionEnd) {
     let loaded_elapsed = record.elapsed;
     let start = Instant::now();
     let mut tracker = StatsTracker::new(info.size, loaded_elapsed, record.progress());
@@ -965,6 +1165,11 @@ async fn drive_session(
     // channel: without this flag the loop would keep "persisting" nothing and
     // report success at the end.
     let mut writer_failure_reported = false;
+    // Set only when the caller's token actually fires while the session is live
+    // and this loop aborts it. A cancel that arrives after the engine already
+    // aborted itself, or after the session ended naturally, must not rewrite the
+    // outcome.
+    let mut caller_cancelled = false;
 
     loop {
         tokio::select! {
@@ -973,7 +1178,10 @@ async fn drive_session(
             // `res.recv()`. The guard is what makes this terminate: once fired,
             // `token.cancelled()` is ready forever, and under `biased` an
             // unguarded arm would win every poll and never reach `recv`.
-            () = token.cancelled(), if !res.is_aborted() => res.abort(),
+            () = token.cancelled(), if !res.is_aborted() => {
+                caller_cancelled = true;
+                res.abort();
+            },
             // Both timers sit before `recv` on purpose. The engine emits an
             // event per chunk, so during a transfer `recv` is ready on nearly
             // every poll; under `biased` a later tick would then never run until
@@ -1017,6 +1225,17 @@ async fn drive_session(
         }
     }
 
+    // Capture how the session ended before the final store: a cancel arriving
+    // during the store (or later, before `finalize`) is a late cancel, not a
+    // preemption of a session that already ended.
+    let session_end = if caller_cancelled {
+        SessionEnd::CallerCancelled
+    } else {
+        SessionEnd::EngineEnded {
+            aborted: res.is_aborted(),
+        }
+    };
+
     // Stop the writer, flush the final state, emit one terminal sample.
     drop(snap_tx);
     // The final store below still runs, so a failed snapshot task does not lose
@@ -1032,8 +1251,7 @@ async fn drive_session(
     let sample = tracker.snapshot_terminal(elapsed, record.progress());
     let _ = tx.send(Event::Progress(sample));
 
-    let engine_aborted = res.is_aborted() && !token.is_cancelled();
-    (record, engine_aborted)
+    (record, session_end)
 }
 
 /// Rename the finished `.part` into place and drop the `.fd`, honouring
@@ -1113,29 +1331,33 @@ async fn finalize(
     TerminationReason::Completed
 }
 
-/// Drop a pair this run created when it holds no recorded progress.
+/// Drop the files this run created when the record holds no progress.
 ///
-/// Both conditions matter: `fresh` keeps a pair this run did not create (a
-/// resumed pair, or a pinned location whose files were already on disk), while
-/// the progress check keeps a cancelled mid-download pair, whose recorded bytes
-/// are still worth resuming. The removal lives here rather than in a standalone
-/// helper so there is no unchecked way to delete a pair.
+/// Both conditions matter: `created` names only the `.part`/`.fd` this run
+/// actually created (so a resumed pair, or a pinned location whose files were
+/// already on disk, is left untouched), while the progress check keeps a
+/// cancelled mid-download pair, whose recorded bytes are still worth resuming.
+/// The removal lives here rather than in a standalone helper so there is no
+/// unchecked way to delete a pair.
 ///
 /// A removal that fails leaves exactly the 0% "resumable" pair this cleanup
 /// exists to prevent, so it is reported as
 /// [`StateSaveError`](Event::StateSaveError) instead of being swallowed. A file
 /// that is already gone is not a failure.
 async fn discard_unused_pair(
-    fresh: bool,
+    created: CreatedFiles,
     record: &Record,
     fd_path: &Path,
     tmp_path: &Path,
     tx: &Tx,
 ) {
-    if !fresh || !record.progress().is_empty() {
+    if !record.progress().is_empty() {
         return;
     }
-    for path in [tmp_path, fd_path] {
+    for (was_created, path) in [(created.part, tmp_path), (created.fd, fd_path)] {
+        if !was_created {
+            continue;
+        }
         match fs::remove_file(path).await {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -1224,7 +1446,7 @@ mod tests {
     #![allow(clippy::single_range_in_vec_init)]
 
     use super::*;
-    use crate::create_channel;
+    use crate::{StartMode, create_channel};
 
     /// The two timers must be polled before `recv`. With `recv` first, a single
     /// flood of engine events keeps `biased` on the first ready arm and starves
@@ -1289,7 +1511,7 @@ mod tests {
         };
         let record = Record::new(info.final_url.clone(), PartialConfig::default());
 
-        let (record, aborted) = drive_session(
+        let (record, session_end) = drive_session(
             record,
             &fd_path,
             &info,
@@ -1302,7 +1524,11 @@ mod tests {
         drop(tx);
         let frames = collector.await.unwrap();
 
-        assert!(!aborted, "the session was not aborted");
+        assert_eq!(
+            session_end,
+            SessionEnd::EngineEnded { aborted: false },
+            "the session was not aborted"
+        );
         assert_eq!(
             record.downloaded(),
             1,
@@ -1407,9 +1633,13 @@ mod tests {
         let record = Record::new(download_url(), PartialConfig::default());
 
         let (tx, rx) = create_channel();
-        discard_unused_pair(true, &record, &fd, &tmp, &tx).await;
+        let both = CreatedFiles {
+            part: true,
+            fd: true,
+        };
+        discard_unused_pair(both, &record, &fd, &tmp, &tx).await;
         discard_unused_pair(
-            true,
+            both,
             &record,
             &dir.join("gone.fd"),
             &dir.join("gone.part"),
@@ -1628,9 +1858,11 @@ mod tests {
         let mut record = on_disk.clone();
         // The caller rewrites the plan between `build` and `start`.
         record.set_progress(vec![0..100]);
+        let mut info = one_byte_info();
+        info.size = 100;
 
         assert!(
-            adopt_recorded_progress(&mut record, Some(&fd))
+            adopt_recorded_progress(&mut record, Some(&fd), &info)
                 .await
                 .is_none(),
             "an intact `.fd` keeps the resume decision"
@@ -1645,7 +1877,7 @@ mod tests {
         tokio::fs::remove_file(&fd).await.unwrap();
         assert!(
             matches!(
-                adopt_recorded_progress(&mut record, Some(&fd)).await,
+                adopt_recorded_progress(&mut record, Some(&fd), &info).await,
                 Some(ResumeOutcome::Fresh)
             ),
             "a removed `.fd` has nothing left to continue"
@@ -1655,14 +1887,16 @@ mod tests {
         tokio::fs::write(&fd, b"not toml").await.unwrap();
         assert!(
             matches!(
-                adopt_recorded_progress(&mut record, Some(&fd)).await,
+                adopt_recorded_progress(&mut record, Some(&fd), &info).await,
                 Some(ResumeOutcome::Mismatch(StateError::Decode(_)))
             ),
             "an undecodable `.fd` must be reported, not resumed over"
         );
 
         assert!(
-            adopt_recorded_progress(&mut record, None).await.is_none(),
+            adopt_recorded_progress(&mut record, None, &info)
+                .await
+                .is_none(),
             "a run with no `.fd` to read has nothing to re-adopt"
         );
 
@@ -1715,7 +1949,7 @@ mod tests {
         record.etag = Some("e".into());
         record.set_progress(vec![0..info.size]);
 
-        let (record, engine_aborted) = drive_session(
+        let (record, session_end) = drive_session(
             record,
             &fd_path,
             &info,
@@ -1726,13 +1960,14 @@ mod tests {
         )
         .await;
 
-        assert!(
-            engine_aborted,
+        assert_eq!(
+            session_end,
+            SessionEnd::EngineEnded { aborted: true },
             "an engine-side give-up is not the caller's cancel"
         );
         assert!(record.is_complete(info.size));
         assert_eq!(
-            give_up_reason(record.is_complete(info.size), engine_aborted),
+            session_ending(session_end, record.is_complete(info.size)),
             Some(TerminationReason::Failed),
             "a complete record whose engine gave up is Failed, not Incomplete"
         );
@@ -1773,7 +2008,7 @@ mod tests {
         record.etag = Some("e".into());
         record.set_progress(vec![0..info.size]);
 
-        let (record, engine_aborted) = drive_session(
+        let (record, session_end) = drive_session(
             record,
             &fd_path,
             &info,
@@ -1785,13 +2020,14 @@ mod tests {
         .await;
         drop(tx);
 
-        assert!(
-            engine_aborted,
+        assert_eq!(
+            session_end,
+            SessionEnd::EngineEnded { aborted: true },
             "a push-path give-up is engine-side, not the caller's cancel"
         );
         assert!(record.is_complete(info.size));
         assert_eq!(
-            give_up_reason(record.is_complete(info.size), engine_aborted),
+            session_ending(session_end, record.is_complete(info.size)),
             Some(TerminationReason::Failed),
             "a complete record whose engine gave up on the push path is Failed"
         );
@@ -1806,6 +2042,793 @@ mod tests {
             "the engine's PushError must be forwarded to the public channel"
         );
 
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A caller cancel that fires while the session is still live preempts it
+    /// and reports `Cancelled`.
+    #[tokio::test]
+    async fn a_caller_cancel_that_preempts_the_session_is_reported() {
+        let dir = std::env::temp_dir().join(format!("fd_runner_cancel_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let fd_path = dir.join("out.bin.fd");
+
+        let (event_tx, event_rx) = crossfire::mpmc::unbounded_async();
+        drop(event_tx);
+        let res: Session = fast_down::DownloadResult::new_for_tests(
+            event_rx,
+            None,
+            CancellationToken::new(),
+            None,
+        );
+        let (tx, _rx) = create_channel();
+        let config = PartialConfig::default().build();
+        let info = one_byte_info();
+        let record = Record::new(download_url(), PartialConfig::default());
+        let caller_token = CancellationToken::new();
+        caller_token.cancel();
+
+        let (record, session_end) =
+            drive_session(record, &fd_path, &info, &config, res, &tx, &caller_token).await;
+
+        assert_eq!(session_end, SessionEnd::CallerCancelled);
+        assert_eq!(
+            session_ending(session_end, record.is_complete(info.size)),
+            Some(TerminationReason::Cancelled)
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A caller cancel arriving after the engine already aborted itself must
+    /// not overwrite the engine's `Failed`/`Incomplete` classification.
+    #[tokio::test]
+    async fn a_late_cancel_does_not_override_an_engine_give_up() {
+        let dir =
+            std::env::temp_dir().join(format!("fd_runner_late_giveup_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let fd_path = dir.join("out.bin.fd");
+
+        let (event_tx, event_rx) = crossfire::mpmc::unbounded_async();
+        drop(event_tx);
+        let session_token = CancellationToken::new();
+        session_token.cancel();
+        let res: Session =
+            fast_down::DownloadResult::new_for_tests(event_rx, None, session_token, None);
+        let (tx, _rx) = create_channel();
+        let config = PartialConfig::default().build();
+        let info = one_byte_info();
+        let mut record = Record::new(download_url(), PartialConfig::default());
+        record.size = info.size;
+        record.etag = Some("e".into());
+        record.set_progress(vec![0..info.size]);
+        let caller_token = CancellationToken::new();
+        caller_token.cancel();
+
+        let (record, session_end) =
+            drive_session(record, &fd_path, &info, &config, res, &tx, &caller_token).await;
+
+        assert_eq!(
+            session_end,
+            SessionEnd::EngineEnded { aborted: true },
+            "the engine's own abort wins over the late caller cancel"
+        );
+        assert!(record.is_complete(info.size));
+        assert_eq!(
+            session_ending(session_end, true),
+            Some(TerminationReason::Failed)
+        );
+        assert_eq!(
+            session_ending(session_end, false),
+            Some(TerminationReason::Incomplete)
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A cancel arriving after the session ended naturally must not skip the
+    /// final rename or rewrite the result to `Cancelled`.
+    #[tokio::test]
+    async fn a_late_cancel_after_a_normal_session_still_finalizes() {
+        let dir =
+            std::env::temp_dir().join(format!("fd_runner_late_complete_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let fd_path = dir.join("out.bin.fd");
+        let tmp_path = crate::utils::part_path(&fd_path);
+        let final_path = dir.join("out.bin");
+        tokio::fs::write(&tmp_path, [7u8]).await.unwrap();
+
+        let (event_tx, event_rx) = crossfire::mpmc::unbounded_async();
+        drop(event_tx);
+        let res: Session = fast_down::DownloadResult::new_for_tests(
+            event_rx,
+            None,
+            CancellationToken::new(),
+            None,
+        );
+        let (tx, rx) = create_channel();
+        let config = Config {
+            overwrite: true,
+            ..PartialConfig::default().build()
+        };
+        let info = one_byte_info();
+        let mut record = Record::new(download_url(), PartialConfig::default());
+        record.size = info.size;
+        record.etag = Some("e".into());
+        record.set_progress(vec![0..info.size]);
+        let caller_token = CancellationToken::new();
+
+        let (record, session_end) =
+            drive_session(record, &fd_path, &info, &config, res, &tx, &caller_token).await;
+        assert_eq!(session_end, SessionEnd::EngineEnded { aborted: false });
+        // The caller cancels between the session ending and `finalize`.
+        caller_token.cancel();
+        assert_eq!(
+            session_ending(session_end, record.is_complete(info.size)),
+            None,
+            "a late cancel must leave the normal completion path intact"
+        );
+        let reason = finalize(&config, &record, &final_path, &tmp_path, &fd_path, &tx).await;
+        drop(tx);
+
+        assert_eq!(reason, TerminationReason::Completed);
+        assert_eq!(tokio::fs::read(&final_path).await.unwrap(), [7u8]);
+        let mut renamed = false;
+        while let Ok(event) = rx.recv().await {
+            if matches!(event, Event::Renamed(_)) {
+                renamed = true;
+            }
+        }
+        assert!(renamed, "the completed file must still be renamed");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// Cleanup removes only the halves this run created, never a file that was
+    /// already on disk before it started.
+    #[tokio::test]
+    async fn discarding_only_removes_the_files_this_run_created() {
+        let dir = std::env::temp_dir().join(format!("fd_runner_created_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let (tx, _rx) = create_channel();
+        let record = Record::new(download_url(), PartialConfig::default());
+
+        // New part, existing fd: keep the fd.
+        let part = dir.join("a.part");
+        let fd = dir.join("a.fd");
+        tokio::fs::write(&part, b"new").await.unwrap();
+        tokio::fs::write(&fd, b"old").await.unwrap();
+        discard_unused_pair(
+            CreatedFiles {
+                part: true,
+                fd: false,
+            },
+            &record,
+            &fd,
+            &part,
+            &tx,
+        )
+        .await;
+        assert!(!part.exists(), "the newly created part is removed");
+        assert!(fd.exists(), "the pre-existing fd must survive");
+
+        // Existing part, new fd: keep the part.
+        let part = dir.join("b.part");
+        let fd = dir.join("b.fd");
+        tokio::fs::write(&part, b"old").await.unwrap();
+        tokio::fs::write(&fd, b"new").await.unwrap();
+        discard_unused_pair(
+            CreatedFiles {
+                part: false,
+                fd: true,
+            },
+            &record,
+            &fd,
+            &part,
+            &tx,
+        )
+        .await;
+        assert!(part.exists(), "the pre-existing part must survive");
+        assert!(!fd.exists(), "the newly created fd is removed");
+
+        // Neither created: nothing is removed.
+        let part = dir.join("c.part");
+        let fd = dir.join("c.fd");
+        tokio::fs::write(&part, b"old").await.unwrap();
+        tokio::fs::write(&fd, b"old").await.unwrap();
+        discard_unused_pair(CreatedFiles::default(), &record, &fd, &part, &tx).await;
+        assert!(
+            part.exists() && fd.exists(),
+            "no file was created by the run"
+        );
+
+        // Progress recorded: neither file is removed even if created.
+        let part = dir.join("d.part");
+        let fd = dir.join("d.fd");
+        tokio::fs::write(&part, b"new").await.unwrap();
+        tokio::fs::write(&fd, b"new").await.unwrap();
+        let mut progress = record.clone();
+        progress.set_progress(vec![0..1]);
+        discard_unused_pair(
+            CreatedFiles {
+                part: true,
+                fd: true,
+            },
+            &progress,
+            &fd,
+            &part,
+            &tx,
+        )
+        .await;
+        assert!(part.exists() && fd.exists(), "recorded progress is kept");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// `resolve_target` tracks the created halves separately for a pinned fresh
+    /// start, so a cancellation before the first byte cleans up only what this
+    /// run added.
+    #[tokio::test]
+    async fn a_pinned_fresh_start_tracks_each_created_half() {
+        let dir =
+            std::env::temp_dir().join(format!("fd_runner_pinned_halves_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let (tx, _rx) = create_channel();
+        let origin = PartialConfig {
+            save_dir: Some(dir.clone()),
+            ..PartialConfig::default()
+        };
+        let final_path = dir.join("out.bin");
+        let info = one_byte_info();
+
+        // Existing fd, missing part: only the part is created.
+        let fd = dir.join("one.fd");
+        tokio::fs::write(&fd, b"old state").await.unwrap();
+        let part = crate::utils::part_path(&fd);
+        let record = Record::new(download_url(), PartialConfig::default());
+        let target = resolve_target(
+            record.clone(),
+            &origin,
+            Some(fd.clone()),
+            &final_path,
+            &info,
+            None,
+            false,
+            &tx,
+        )
+        .await
+        .expect("fresh start over existing fd");
+        assert_eq!(
+            (target.created.part, target.created.fd),
+            (true, false),
+            "only the missing part is new"
+        );
+        let created = target.created;
+        let stored = target.record.clone();
+        let fd_path = target.fd_path.clone();
+        let tmp_path = target.tmp_path.clone();
+        drop(target);
+        discard_unused_pair(created, &stored, &fd_path, &tmp_path, &tx).await;
+        assert!(!part.exists(), "the created part is removed");
+        assert!(fd.exists(), "the pre-existing fd is kept");
+
+        // Missing fd, existing part: only the fd is created.
+        let fd = dir.join("two.fd");
+        let part = crate::utils::part_path(&fd);
+        tokio::fs::write(&part, b"old part").await.unwrap();
+        let target = resolve_target(
+            record,
+            &origin,
+            Some(fd.clone()),
+            &final_path,
+            &info,
+            None,
+            false,
+            &tx,
+        )
+        .await
+        .expect("fresh start over existing part");
+        assert_eq!(
+            (target.created.part, target.created.fd),
+            (false, true),
+            "only the missing fd is new"
+        );
+        let created = target.created;
+        let stored = target.record.clone();
+        let fd_path = target.fd_path.clone();
+        let tmp_path = target.tmp_path.clone();
+        drop(target);
+        discard_unused_pair(created, &stored, &fd_path, &tmp_path, &tx).await;
+        assert!(part.exists(), "the pre-existing part is kept");
+        assert!(!fd.exists(), "the created fd is removed");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// The second `.part` measurement after `record.store` catches a
+    /// truncation that landed in the window before the sink opens it.
+    #[tokio::test]
+    async fn revalidation_after_store_refuses_a_truncated_part() {
+        let dir = std::env::temp_dir().join(format!("fd_runner_revalidate_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let fd_path = dir.join("out.bin.fd");
+        let tmp_path = crate::utils::part_path(&fd_path);
+        let final_path = dir.join("out.bin");
+        tokio::fs::write(&tmp_path, vec![0u8; 16]).await.unwrap();
+
+        let mut record = Record::new(download_url(), PartialConfig::default());
+        record.size = 100;
+        record.etag = Some("e".into());
+        record.set_progress(vec![0..64]);
+        record.store(&fd_path).await.unwrap();
+
+        let mut info = one_byte_info();
+        info.size = 100;
+        let (tx, rx) = create_channel();
+        let mut resuming = true;
+        let mut created = CreatedFiles::default();
+        let result = revalidate_part_after_store(
+            StartPolicy::forced(),
+            &mut record,
+            &PartialConfig::default(),
+            None,
+            &info,
+            &fd_path,
+            &tmp_path,
+            &final_path,
+            &mut resuming,
+            &mut created,
+            &tx,
+        )
+        .await;
+        drop(tx);
+        assert_eq!(result, Err(TerminationReason::Failed));
+        assert!(resuming, "a refused run does not switch to fresh");
+        let mut truncated = false;
+        while let Ok(event) = rx.recv().await {
+            if matches!(event, Event::ResumeError(StateError::Truncated { .. })) {
+                truncated = true;
+            }
+        }
+        assert!(truncated, "the truncation must be reported");
+        assert_eq!(
+            tokio::fs::metadata(&tmp_path).await.unwrap().len(),
+            16,
+            "the truncated part is left untouched for the refusal"
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// Under `Auto`, a `.part` truncated in the window falls back to fresh and
+    /// the fresh state is stored; a `.part` removed in the window is recreated
+    /// and marked as created by this run.
+    #[tokio::test]
+    #[allow(clippy::assert_is_empty)]
+    async fn revalidation_after_store_falls_back_to_fresh() {
+        let dir =
+            std::env::temp_dir().join(format!("fd_runner_revalidate_fresh_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let fd_path = dir.join("out.bin.fd");
+        let tmp_path = crate::utils::part_path(&fd_path);
+        let final_path = dir.join("out.bin");
+        tokio::fs::write(&tmp_path, vec![0u8; 16]).await.unwrap();
+
+        let mut record = Record::new(download_url(), PartialConfig::default());
+        record.size = 100;
+        record.etag = Some("e".into());
+        record.set_progress(vec![0..64]);
+        record.store(&fd_path).await.unwrap();
+
+        let mut info = one_byte_info();
+        info.size = 100;
+        let (tx, _rx) = create_channel();
+        let mut resuming = true;
+        let mut created = CreatedFiles::default();
+        revalidate_part_after_store(
+            StartPolicy::auto(),
+            &mut record,
+            &PartialConfig::default(),
+            None,
+            &info,
+            &fd_path,
+            &tmp_path,
+            &final_path,
+            &mut resuming,
+            &mut created,
+            &tx,
+        )
+        .await
+        .expect("Auto falls back to fresh");
+        assert!(!resuming);
+        assert!(record.progress().is_empty());
+        assert!(
+            Record::load(&fd_path).await.unwrap().progress().is_empty(),
+            "the fresh state replaces the recorded progress on disk"
+        );
+        assert_eq!(
+            tokio::fs::metadata(&tmp_path).await.unwrap().len(),
+            16,
+            "the existing truncated part is reused, not deleted"
+        );
+
+        // Now remove the part and re-run the check: the fresh fallback must
+        // recreate it and record that this run created it.
+        tokio::fs::remove_file(&tmp_path).await.unwrap();
+        let mut record = Record::new(download_url(), PartialConfig::default());
+        record.size = 100;
+        record.etag = Some("e".into());
+        record.set_progress(vec![0..64]);
+        record.store(&fd_path).await.unwrap();
+        let mut resuming = true;
+        let mut created = CreatedFiles::default();
+        revalidate_part_after_store(
+            StartPolicy::auto(),
+            &mut record,
+            &PartialConfig::default(),
+            None,
+            &info,
+            &fd_path,
+            &tmp_path,
+            &final_path,
+            &mut resuming,
+            &mut created,
+            &tx,
+        )
+        .await
+        .expect("Auto falls back to fresh over a missing part");
+        assert!(!resuming);
+        assert!(created.part, "the recreated part belongs to this run");
+        assert!(!created.fd, "the .fd existed before this run");
+        assert!(tmp_path.exists(), "the missing part is recreated");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// Adopting the `.fd` syncs the full persisted state, not just progress,
+    /// and re-validates the current URL and remote identity.
+    #[tokio::test]
+    async fn adopting_syncs_full_state_and_detects_url_and_identity_changes() {
+        let dir = std::env::temp_dir().join(format!("fd_runner_adopt_full_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let fd = dir.join("out.fd");
+
+        let mut on_disk = Record::new(download_url(), PartialConfig::default());
+        on_disk.size = 100;
+        on_disk.etag = Some("old".into());
+        on_disk.last_modified = Some("lm".into());
+        on_disk.elapsed = Duration::from_secs(7);
+        on_disk.set_progress(vec![0..64]);
+        on_disk.store(&fd).await.unwrap();
+
+        let mut record = Record::new(download_url(), PartialConfig::default());
+        record.size = 999;
+        record.etag = Some("stale".into());
+        record.last_modified = Some("stale".into());
+        record.elapsed = Duration::from_secs(99);
+        record.set_progress(vec![0..100]);
+        let mut info = one_byte_info();
+        info.size = 100;
+        info.file_id = fast_down::FileId::new(Some("old"), Some("lm"));
+
+        assert!(
+            adopt_recorded_progress(&mut record, Some(&fd), &info)
+                .await
+                .is_none()
+        );
+        assert_eq!(record.progress().to_vec(), vec![0..64]);
+        assert_eq!(record.elapsed, Duration::from_secs(7));
+        assert_eq!(record.size, 100);
+        assert_eq!(record.etag.as_deref(), Some("old"));
+        assert_eq!(record.last_modified.as_deref(), Some("lm"));
+
+        // A different requested URL is a mismatch, not a resume.
+        let other = url::Url::parse("https://example.com/other.mp4").unwrap();
+        record.set_url(&other);
+        let outcome = adopt_recorded_progress(&mut record, Some(&fd), &info).await;
+        match outcome {
+            Some(ResumeOutcome::Mismatch(StateError::UrlChanged {
+                recorded,
+                requested,
+            })) => {
+                assert_eq!(recorded, download_url());
+                assert_eq!(requested, other);
+            }
+            other => panic!("expected UrlChanged, got {other:?}"),
+        }
+        assert_eq!(
+            record.progress().to_vec(),
+            vec![0..64],
+            "the disk state was synced before the URL mismatch was reported"
+        );
+
+        // Matching URL but changed remote identity is a FileChanged mismatch.
+        record.set_url(&download_url());
+        let mut changed = info.clone();
+        changed.file_id = fast_down::FileId::new(Some("new"), None);
+        let outcome = adopt_recorded_progress(&mut record, Some(&fd), &changed).await;
+        assert!(
+            matches!(
+                outcome,
+                Some(ResumeOutcome::Mismatch(StateError::FileChanged { .. }))
+            ),
+            "expected FileChanged, got {outcome:?}"
+        );
+        assert_eq!(
+            record.etag.as_deref(),
+            Some("old"),
+            "the synced record keeps the disk identity, not the stale in-memory one"
+        );
+
+        // Policy mapping: a URL change follows `size_changed`, so a `Forced`
+        // policy refuses it rather than resuming across two resources.
+        let url_changed = ResumeOutcome::Mismatch(StateError::UrlChanged {
+            recorded: download_url(),
+            requested: other,
+        });
+        assert_eq!(
+            decide(StartPolicy::forced(), &url_changed),
+            Fate::Fail,
+            "Forced must not resume across a URL change"
+        );
+        assert_eq!(decide(StartPolicy::auto(), &url_changed), Fate::Fresh);
+        assert_eq!(decide(StartPolicy::resume(), &url_changed), Fate::Fail);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A forced resume refreshes the stored identity to the current remote, so
+    /// an interrupted forced run leaves a pair that a later `Auto` run treats as
+    /// resumable instead of detecting the old identity again.
+    #[tokio::test]
+    async fn a_forced_resume_refreshes_the_stored_identity() {
+        let dir =
+            std::env::temp_dir().join(format!("fd_runner_forced_identity_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let fd = dir.join("out.fd");
+        let part = crate::utils::part_path(&fd);
+        let final_path = dir.join("out.bin");
+        tokio::fs::write(&part, vec![0u8; 64]).await.unwrap();
+
+        let mut record = Record::new(download_url(), PartialConfig::default());
+        record.size = 100;
+        record.etag = Some("old".into());
+        record.last_modified = Some("old-lm".into());
+        record.set_progress(vec![0..64]);
+
+        let mut info = one_byte_info();
+        info.size = 100;
+        info.file_id = fast_down::FileId::new(Some("new"), Some("new-lm"));
+        let origin = PartialConfig {
+            save_dir: Some(dir.clone()),
+            ..PartialConfig::default()
+        };
+        let (tx, _rx) = create_channel();
+        let target = resolve_target(
+            record,
+            &origin,
+            Some(fd.clone()),
+            &final_path,
+            &info,
+            None,
+            true,
+            &tx,
+        )
+        .await
+        .expect("resuming target resolves");
+        assert_eq!(target.record.etag.as_deref(), Some("new"));
+        assert_eq!(target.record.last_modified.as_deref(), Some("new-lm"));
+        let stored = Record::load(&fd).await.unwrap();
+        assert_eq!(stored.etag.as_deref(), Some("new"));
+        assert_eq!(stored.last_modified.as_deref(), Some("new-lm"));
+        assert_eq!(stored.size, 100);
+        drop(target);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A forced resume interrupted before it finishes refreshes the `.fd`
+    /// identity, so the next `Auto` run sees the pair as resumable and
+    /// continues from the recorded progress instead of re-downloading.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)]
+    async fn an_interrupted_forced_resume_is_continued_by_auto() {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, combinators::BoxBody};
+        use hyper::{
+            Request, Response, StatusCode,
+            body::Incoming,
+            header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE},
+            server::conn::http1,
+            service::service_fn,
+        };
+        use hyper_util::rt::TokioIo;
+        use std::convert::Infallible;
+        use std::sync::Arc;
+
+        type RespBody = BoxBody<Bytes, Infallible>;
+        const TOTAL: usize = 128 * 1024;
+        const PARTIAL: usize = 32 * 1024;
+        const ETAG_V2: &str = "v2";
+        const LM_V2: &str = "Wed, 21 Oct 2026 07:28:00 GMT";
+
+        fn body_of(data: Vec<u8>) -> RespBody {
+            const CHUNK: usize = 8 * 1024;
+            let stream = futures::stream::unfold((0usize, data), |(pos, data)| async move {
+                if pos >= data.len() {
+                    return None;
+                }
+                // Slow enough that the cancel on `Start` lands before the
+                // forced run can finish, while a full Auto run still completes
+                // in a bounded time.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let end = (pos + CHUNK).min(data.len());
+                Some((
+                    Ok::<_, Infallible>(hyper::body::Frame::data(Bytes::copy_from_slice(
+                        &data[pos..end],
+                    ))),
+                    (end, data),
+                ))
+            });
+            BodyExt::boxed(http_body_util::StreamBody::new(stream))
+        }
+
+        let payload: Arc<Vec<u8>> = Arc::new(
+            (0..TOTAL)
+                .map(|i| u8::try_from(i % 251).expect("modulo fits in u8"))
+                .collect(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = payload.clone();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let payload = served.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |req: Request<Incoming>| {
+                        let payload = payload.clone();
+                        async move {
+                            let total = payload.len();
+                            let range = req
+                                .headers()
+                                .get(RANGE)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|v| v.strip_prefix("bytes="))
+                                .and_then(|v| v.split_once('-'));
+                            if let Some((start_s, end_s)) = range {
+                                let start = start_s.parse::<usize>().unwrap_or(0);
+                                let end = if end_s.is_empty() {
+                                    total
+                                } else {
+                                    end_s.parse::<usize>().map_or(total, |e| (e + 1).min(total))
+                                };
+                                if start < end && start < total {
+                                    let chunk = payload[start..end].to_vec();
+                                    return Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::PARTIAL_CONTENT)
+                                            .header(
+                                                CONTENT_RANGE,
+                                                format!("bytes {start}-{}/{total}", end - 1),
+                                            )
+                                            .header(ACCEPT_RANGES, "bytes")
+                                            .header(CONTENT_LENGTH, chunk.len().to_string())
+                                            .header(ETAG, ETAG_V2)
+                                            .header(LAST_MODIFIED, LM_V2)
+                                            .body(body_of(chunk))
+                                            .unwrap(),
+                                    );
+                                }
+                            }
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header(ACCEPT_RANGES, "bytes")
+                                .header(CONTENT_LENGTH, total.to_string())
+                                .header(ETAG, ETAG_V2)
+                                .header(LAST_MODIFIED, LM_V2)
+                                .body(body_of((*payload).clone()))
+                                .unwrap())
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+
+        let dir =
+            std::env::temp_dir().join(format!("fd_runner_forced_auto_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let url = url::Url::parse(&format!("http://{addr}/out.bin")).unwrap();
+        let config = PartialConfig {
+            save_dir: Some(dir.clone()),
+            filename: Some("out.bin".into()),
+            parse_filename: Some(false),
+            overwrite: Some(true),
+            threads: Some(2),
+            proxy: Some(crate::fast_down::Proxy::No),
+            retry_times: Some(1),
+            retry_gap: Some(Duration::ZERO),
+            ..PartialConfig::default()
+        };
+        let fd = dir.join("out.bin.fd");
+        let part = crate::utils::part_path(&fd);
+        tokio::fs::write(&part, &payload[..PARTIAL]).await.unwrap();
+        let mut record = Record::new(url.clone(), PartialConfig::default());
+        record.size = TOTAL as u64;
+        record.etag = Some("v1".into());
+        record.last_modified = Some("Tue, 01 Jan 2019 00:00:00 GMT".into());
+        record.set_progress(vec![0..PARTIAL as u64]);
+        record.store(&fd).await.unwrap();
+
+        // First run: forced resume over the changed identity, interrupted right
+        // after it starts.
+        let (tx, rx) = create_channel();
+        let ctx = Ctx::new();
+        let ready = crate::State::new(url.clone(), config.clone())
+            .build(&tx)
+            .await
+            .expect("build forced run");
+        assert!(
+            matches!(
+                ready.outcome,
+                ResumeOutcome::Mismatch(StateError::FileChanged { .. })
+            ),
+            "precondition: changed identity must be a mismatch, got {:?}",
+            ready.outcome
+        );
+        let handle = ready.start(StartMode::Forced, tx, &ctx);
+        loop {
+            match rx.recv().await {
+                Ok(Event::Start { .. }) => {
+                    ctx.cancel();
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => panic!("the forced run ended before it started: {e:?}"),
+            }
+        }
+        while rx.recv().await.is_ok() {}
+        assert_eq!(handle.await, TerminationReason::Cancelled);
+        let stored = Record::load(&fd).await.expect("the .fd survives");
+        assert_eq!(
+            stored.etag.as_deref(),
+            Some(ETAG_V2),
+            "the forced resume must refresh the stored ETag"
+        );
+        assert_eq!(stored.last_modified.as_deref(), Some(LM_V2));
+        assert_eq!(stored.progress().to_vec(), vec![0..PARTIAL as u64]);
+
+        // Second run: Auto sees a matching identity and continues from the
+        // recorded progress to completion.
+        let (tx, rx) = create_channel();
+        let ctx = Ctx::new();
+        let ready = crate::State::new(url, config)
+            .build(&tx)
+            .await
+            .expect("build auto run");
+        assert!(
+            matches!(ready.outcome, ResumeOutcome::Resumable),
+            "Auto must resume after the refreshed identity, got {:?}",
+            ready.outcome
+        );
+        let final_path = ready.final_path.clone();
+        let handle = ready.start(StartMode::Auto, tx, &ctx);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while rx.recv().await.is_ok() {}
+        })
+        .await
+        .expect("the Auto run must finish");
+        assert_eq!(handle.await, TerminationReason::Completed);
+        assert_eq!(
+            tokio::fs::read(&final_path).await.unwrap(),
+            payload.as_slice(),
+            "Auto must continue from the recorded prefix and produce the full file"
+        );
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

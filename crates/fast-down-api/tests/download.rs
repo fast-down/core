@@ -865,12 +865,10 @@ async fn truncated_part_is_mismatch() {
 
 /// A forced resume accepts the remote's identity change only because the size
 /// still matches, so the recorded ranges still describe the bytes it continues.
-/// The `.fd` it leaves behind keeps the identity it was seeded with: adopting the
-/// remote's would launder a spliced pair into something a later `Auto` run
-/// resumes, hiding the fact that the first half came from another version. Such a
-/// run must see the change and download the whole file instead.
+/// Once accepted, the `.fd` records the remote identity so a later `Auto` run
+/// continues the same accepted file instead of re-downloading it from zero.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_forced_resume_keeps_the_recorded_identity() {
+async fn a_forced_resume_adopts_the_remote_identity() {
     let payload: Vec<u8> = (0..FILE_SIZE).map(|i| (i % 241) as u8).collect();
     // Slow enough that the cancel below lands before the transfer completes.
     let (_server, url) =
@@ -920,18 +918,17 @@ async fn a_forced_resume_keeps_the_recorded_identity() {
         .expect("an interrupted forced run keeps its .fd");
     assert_eq!(
         record.etag.as_deref(),
-        Some("v1"),
-        "the forced resume must not adopt the remote ETag: the early bytes belong to the old one"
+        Some("v2"),
+        "the forced resume must adopt the remote ETag it accepted"
     );
     assert_eq!(
         record.last_modified.as_deref(),
-        Some(stale_last_modified),
-        "the forced resume must not adopt the remote Last-Modified either"
+        info.file_id.last_modified.as_deref(),
+        "the forced resume must adopt the remote Last-Modified too"
     );
 
-    // The identity is still the old one, so the next run cannot mistake the pair
-    // for the current file: `Auto` re-downloads from zero instead of continuing
-    // the splice.
+    // The accepted identity is now on disk, so a later `Auto` run resumes the
+    // same file instead of throwing the accepted prefix away.
     let (tx, rx) = create_channel();
     let ctx = Ctx::new();
     let ready = State::new(Url::parse(&url).unwrap(), make_config(&dir))
@@ -939,8 +936,8 @@ async fn a_forced_resume_keeps_the_recorded_identity() {
         .await
         .expect("build");
     assert!(
-        !matches!(&ready.outcome, ResumeOutcome::Resumable),
-        "a pair left by a forced resume must not validate as resumable, got {:?}",
+        matches!(&ready.outcome, ResumeOutcome::Resumable),
+        "a pair left by an accepted forced resume must stay resumable, got {:?}",
         ready.outcome
     );
     let final_path = ready.final_path.clone();
@@ -950,7 +947,7 @@ async fn a_forced_resume_keeps_the_recorded_identity() {
     assert_eq!(
         tokio::fs::read(&final_path).await.expect("read final file"),
         payload,
-        "the whole file must come from the remote, not from the stale prefix"
+        "the resumed file must match the accepted remote content"
     );
 }
 
