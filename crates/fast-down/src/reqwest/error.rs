@@ -55,37 +55,61 @@ pub enum BuildClientError {
 
 /// A transport-level failure from the underlying HTTP client.
 ///
-/// Transparent over the underlying client error: it renders and sources through
-/// to it, and derefs to it so its classification methods (for example
-/// `is_timeout`) are callable without naming the client crate.
+/// Wraps the underlying client error: it forwards rendering and sources to it,
+/// and derefs to it so its classification methods (for example `is_timeout`)
+/// are callable without naming the client crate.
 ///
 /// The client's own error renders the request URL query included in `Display`
 /// and `Debug`, and a presigned download URL signs with its query. The
 /// [`From<reqwest::Error>`] conversion therefore calls `.without_url()` before
-/// wrapping, so the public `Display`, `Debug`, and `source` chain never carry
-/// the URL. `Debug` additionally prints any remaining URL redacted, as a
-/// defensive measure.
-#[derive(thiserror::Error)]
-#[error(transparent)]
-pub struct RequestError(reqwest::Error);
+/// wrapping and keeps only [`crate::redact::redacted_url`] of the request URL,
+/// so the public `Display`, `Debug`, and `source` chain never carry the query
+/// values. The redacted URL (parameter names kept, values replaced by
+/// `<redacted>`) stays visible for diagnosis. Request headers are not captured
+/// here; only the response side (`StatusCodeError`) carries a header snapshot.
+pub struct RequestError {
+    error: reqwest::Error,
+    /// The request URL rendered by [`crate::redact::redacted_url`] when the
+    /// error was wrapped; `None` when the client error carried no URL.
+    url: Option<String>,
+}
 
 impl From<reqwest::Error> for RequestError {
-    /// Wrap a client error after dropping its URL, so no public rendering or
-    /// error source can leak a presigned query.
+    /// Wrap a client error after dropping its URL, retaining only the redacted
+    /// rendering so no public output or error source can leak a presigned query.
     fn from(error: reqwest::Error) -> Self {
-        Self(error.without_url())
+        let url = error.url().map(redacted_url);
+        Self {
+            error: error.without_url(),
+            url,
+        }
+    }
+}
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.url {
+            Some(url) => write!(f, "{} (url: {url})", self.error),
+            None => self.error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for RequestError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
     }
 }
 
 impl std::fmt::Debug for RequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut rendered = f.debug_struct("RequestError");
-        if let Some(url) = self.0.url() {
-            rendered.field("url", &redacted_url(url));
+        if let Some(url) = &self.url {
+            rendered.field("url", url);
         }
         rendered
-            .field("timeout", &self.0.is_timeout())
-            .field("connect", &self.0.is_connect())
+            .field("timeout", &self.error.is_timeout())
+            .field("connect", &self.error.is_connect())
             .finish_non_exhaustive()
     }
 }
@@ -93,7 +117,7 @@ impl std::fmt::Debug for RequestError {
 impl std::ops::Deref for RequestError {
     type Target = reqwest::Error;
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.error
     }
 }
 
@@ -650,9 +674,10 @@ mod tests {
 
     /// A transport failure renders the request URL (query included) in both the
     /// client's own `Display` and `Debug`. A presigned download signs with that
-    /// query, so the wrapper must drop the URL and redact what it cannot drop.
+    /// query, so the wrapper must drop the raw URL from the underlying error
+    /// while keeping only its redacted rendering for diagnosis.
     #[tokio::test]
-    async fn transport_errors_render_without_the_url() {
+    async fn transport_errors_render_the_redacted_url() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
