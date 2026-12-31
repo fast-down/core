@@ -195,6 +195,16 @@ impl ContentRange {
         if first > last {
             return None;
         }
+        // The complete length is the resource size and `last` is inclusive, so
+        // an enclosed range must end before it. `bytes 0-149/120` describes a
+        // body that cannot fit in the resource it claims to belong to; rejecting
+        // it here keeps `accept_span` from ever delivering bytes past the
+        // declared length.
+        if let Some(complete) = complete
+            && complete <= last
+        {
+            return None;
+        }
         Some(Self {
             first: Some(first),
             last: Some(last),
@@ -231,6 +241,62 @@ impl ContentRange {
     pub(crate) const fn is_zero_probe(self) -> bool {
         matches!((self.first, self.last), (Some(0), Some(0)))
     }
+}
+
+/// The result of reading every `Content-Range` header value from a response.
+///
+/// Repeated fields are a protocol error rather than "take the first value":
+/// `HeaderMap::get` only sees the first field, so a leading blank value would
+/// hide a second real one. Non-empty values that do not parse are likewise
+/// invalid rather than absent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ContentRangeHeader {
+    /// No header field, or a single blank value.
+    Absent,
+    /// A repeated field or a non-empty value that is not a byte range. Carries
+    /// the offending value(s) for diagnostics.
+    Invalid(String),
+    /// Exactly one valid byte-range value.
+    Range(ContentRange),
+}
+
+impl ContentRangeHeader {
+    /// The parsed value, when there was exactly one valid header.
+    pub(crate) const fn content_range(&self) -> Option<ContentRange> {
+        match self {
+            Self::Range(range) => Some(*range),
+            Self::Absent | Self::Invalid(_) => None,
+        }
+    }
+
+    /// Whether a non-blank header was present, parsed or not.
+    pub(crate) const fn is_present(&self) -> bool {
+        !matches!(self, Self::Absent)
+    }
+}
+
+/// Read all `Content-Range` header values and classify the response.
+pub(crate) fn parse_content_range_header(headers: &impl HttpHeaders) -> ContentRangeHeader {
+    let values: Vec<_> = headers.get_all("content-range");
+    let Some(first) = values.first() else {
+        return ContentRangeHeader::Absent;
+    };
+    if values.len() > 1 {
+        let joined = values
+            .iter()
+            .map(|value| value.trim())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return ContentRangeHeader::Invalid(joined);
+    }
+    let raw = first.trim();
+    if raw.is_empty() {
+        return ContentRangeHeader::Absent;
+    }
+    ContentRange::parse(raw).map_or_else(
+        || ContentRangeHeader::Invalid(raw.to_string()),
+        ContentRangeHeader::Range,
+    )
 }
 
 /// The content coding a response declares, when it changes the body's bytes.
@@ -330,34 +396,36 @@ pub enum HttpError<Client: HttpClient> {
         redacted_response(_1)
     )]
     MismatchedBody(FileId, GetResponse<Client>),
-    /// The metadata response carried a `Content-Range`, so it described a slice
-    /// of the resource rather than the whole one.
+    /// A response carried an unexpected or malformed `Content-Range`.
     ///
-    /// A metadata request asks for the whole resource. A response that names a
-    /// range anyway makes its `Content-Length` the length of that slice, which
-    /// would become the download's size and truncate it.
+    /// A metadata request asks for the whole resource, so any `Content-Range`
+    /// makes its `Content-Length` the length of that slice, which would become
+    /// the download's size and truncate it. A range probe also reports a
+    /// repeated or unparseable `Content-Range` through this variant.
     #[error(
-        "the metadata response carried a Content-Range ({range}) instead of the whole resource\n  response: {}",
+        "the response carried an unexpected or malformed Content-Range ({range})\n  response: {}",
         redacted_response(resp)
     )]
     UnexpectedContentRange {
-        /// The `Content-Range` value the metadata response declared.
+        /// The `Content-Range` value(s) the response declared.
         range: String,
         /// The response that carried it.
         resp: GetResponse<Client>,
     },
-    /// The metadata response carried a status other than `200 OK`.
+    /// A response carried a status this layer cannot use.
     ///
-    /// A metadata request asks for the whole resource. A `206 Partial Content`
-    /// answer is a slice even when it omits `Content-Range`, and other `2xx`
-    /// statuses carry no resource representation; only `200 OK` can define the
-    /// download's size and bytes.
+    /// A metadata request asks for the whole resource, so only `200 OK` can
+    /// define the download's size and bytes; `206 Partial Content` is a slice
+    /// even when it omits `Content-Range`, and other `2xx` statuses carry no
+    /// resource representation. The downloader similarly refuses unexpected
+    /// statuses when the backend exposes them (a whole-file request requires
+    /// `200`, a ranged request `200` or `206`).
     #[error(
-        "the metadata response had HTTP status {status}, expected 200 OK\n  response: {}",
+        "the response had HTTP status {status}\n  response: {}",
         redacted_response(resp)
     )]
     UnexpectedStatus {
-        /// The status code the metadata response carried.
+        /// The status code the response carried.
         status: u16,
         /// The response that carried it.
         resp: GetResponse<Client>,
@@ -503,8 +571,8 @@ impl<C: HttpClient> PullerError for HttpError<C> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::{
-        ContentRange, HttpClient, HttpError, HttpHeaders, HttpRequestBuilder, HttpResponse,
-        content_encoding, prefetch::zero_range_answer,
+        ContentRange, ContentRangeHeader, HttpClient, HttpError, HttpHeaders, HttpRequestBuilder,
+        HttpResponse, content_encoding, parse_content_range_header, prefetch::zero_range_answer,
     };
     use crate::url_info::FileId;
     use bytes::Bytes;
@@ -584,6 +652,19 @@ mod tests {
         // `first > last` encloses no byte.
         assert_eq!(ContentRange::parse("bytes 5-4/10"), None);
         assert_eq!(ContentRange::parse("bytes 5-4/*"), None);
+        // The complete length must exceed the inclusive `last`; otherwise the
+        // range describes bytes outside the resource it belongs to.
+        assert_eq!(ContentRange::parse("bytes 0-149/120"), None);
+        assert_eq!(ContentRange::parse("bytes 0-99/99"), None);
+        assert_eq!(
+            ContentRange::parse("bytes 0-99/100").unwrap().span_len(),
+            Some(100)
+        );
+        // `bytes */size` names no enclosed span, so the check does not apply.
+        assert_eq!(
+            ContentRange::parse("bytes */0").unwrap().complete_length(),
+            Some(0)
+        );
         // A slash must be followed by `*` or a number; a malformed suffix is
         // not a valid range even when the offsets parse.
         assert_eq!(ContentRange::parse("bytes 0-0/abc"), None);
@@ -600,6 +681,57 @@ mod tests {
         let unsatisfied = ContentRange::parse("bytes */1024").unwrap();
         assert_eq!(unsatisfied.first_byte(), None);
         assert_eq!(unsatisfied.complete_length(), Some(1024));
+    }
+
+    /// A header map with repeated `content-range` values.
+    struct MultiRangeHeaders(Vec<&'static str>);
+    impl HttpHeaders for MultiRangeHeaders {
+        type GetHeaderError = std::convert::Infallible;
+        fn get(&self, header: &str) -> Result<Cow<'_, str>, Self::GetHeaderError> {
+            Ok(Cow::Borrowed(if header == "content-range" {
+                self.0.first().copied().unwrap_or("")
+            } else {
+                ""
+            }))
+        }
+        fn get_all(&self, header: &str) -> Vec<Cow<'_, str>> {
+            if header == "content-range" {
+                self.0.iter().map(|value| Cow::Borrowed(*value)).collect()
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_or_malformed_content_range_is_a_protocol_error() {
+        assert_eq!(
+            parse_content_range_header(&MultiRangeHeaders(vec![])),
+            ContentRangeHeader::Absent
+        );
+        assert_eq!(
+            parse_content_range_header(&MultiRangeHeaders(vec!["   "])),
+            ContentRangeHeader::Absent
+        );
+        assert!(matches!(
+            parse_content_range_header(&MultiRangeHeaders(vec!["", "bytes 0-99/100"])),
+            ContentRangeHeader::Invalid(_)
+        ));
+        assert!(matches!(
+            parse_content_range_header(&MultiRangeHeaders(vec![
+                "bytes 0-99/100",
+                "bytes 0-49/100"
+            ])),
+            ContentRangeHeader::Invalid(_)
+        ));
+        assert!(matches!(
+            parse_content_range_header(&MultiRangeHeaders(vec!["bytes 0-149/120"])),
+            ContentRangeHeader::Invalid(_)
+        ));
+        assert!(matches!(
+            parse_content_range_header(&MultiRangeHeaders(vec!["bytes 0-99/100"])),
+            ContentRangeHeader::Range(_)
+        ));
     }
 
     /// A header repeated across several fields, as `HeaderMap::get_all` reports.

@@ -12,13 +12,14 @@
 //! whole-file body written at the requested offset.
 
 use crate::http::{
-    ContentRange, FileId, GetResponse, HttpClient, HttpError, HttpHeaders, HttpRequestBuilder,
-    HttpResponse, content_encoding, declared_body_length,
+    ContentRange, ContentRangeHeader, FileId, GetResponse, HttpClient, HttpError, HttpHeaders,
+    HttpRequestBuilder, HttpResponse, content_encoding, declared_body_length,
+    parse_content_range_header,
 };
 use crate::redact::redacted_url;
 use async_stream::stream;
 use fast_pull::{ProgressEntry, PullResult, PullStream, Puller};
-use std::{fmt::Debug, sync::Arc, time::Duration};
+use std::{fmt::Debug, future::poll_fn, sync::Arc, task::Poll, time::Duration};
 use url::Url;
 
 /// A [`Puller`] implementation that fetches data over HTTP.
@@ -162,42 +163,6 @@ fn verify_identity<Client: HttpClient>(
     Ok((current, reported))
 }
 
-/// What a response's `Content-Range` header proves about its body.
-///
-/// The three cases stay distinct because they lead to different decisions: a
-/// missing header is acceptable for a request rooted at 0, while a present one
-/// that proves no offset must be refused — reading it as "absent" would let a
-/// body of unknown origin be written at offset 0.
-#[derive(Clone, Copy)]
-enum ParsedRange {
-    /// No header at all, or a blank value. A blank value is not a header
-    /// either: the prefetch normalizes the same header that way, and
-    /// disagreeing here would refuse, on every attempt, a response the prefetch
-    /// already accepted.
-    Absent,
-    /// A present, non-blank header that is not a byte range.
-    Unparsable,
-    /// A parsed header. It may still name no body offset: the unsatisfied form
-    /// `bytes */<size>` is valid but describes no body, and only a `416` may
-    /// answer with it.
-    Range(ContentRange),
-}
-
-impl ParsedRange {
-    /// The parsed value, when the header parsed at all.
-    const fn content_range(self) -> Option<ContentRange> {
-        match self {
-            Self::Range(range) => Some(range),
-            Self::Absent | Self::Unparsable => None,
-        }
-    }
-
-    /// Whether the response carried a non-blank header, parsed or not.
-    const fn is_present(self) -> bool {
-        !matches!(self, Self::Absent)
-    }
-}
-
 /// Read the response's `Content-Range` once and say what it proves.
 ///
 /// A `Content-Range` is the only proof of where a body starts that reaches this
@@ -206,18 +171,12 @@ impl ParsedRange {
 /// cost a second parse and let a hypothetical disagreement between calls pick
 /// different answers for one response.
 ///
-/// A present but unparseable value is not the same as a missing one: it cannot
-/// prove where the body starts, so it is refused rather than read as "no
-/// header", which would let a request rooted at 0 accept a body of unknown
+/// Every header field is read: a repeated `Content-Range` (or a non-empty value
+/// that does not parse) is a protocol error and is refused rather than read as
+/// "no header", which would let a request rooted at 0 accept a body of unknown
 /// origin and write it at offset 0.
-fn parse_content_range(headers: &impl HttpHeaders) -> ParsedRange {
-    let raw = headers
-        .get("content-range")
-        .ok()
-        .filter(|raw| !raw.trim().is_empty());
-    raw.map_or(ParsedRange::Absent, |raw| {
-        ContentRange::parse(&raw).map_or(ParsedRange::Unparsable, ParsedRange::Range)
-    })
+fn parse_content_range(headers: &impl HttpHeaders) -> ContentRangeHeader {
+    parse_content_range_header(headers)
 }
 
 /// Refuse a response whose body does not start where the request asked.
@@ -283,12 +242,52 @@ const fn reject_wrong_start<Client: HttpClient>(
 fn accept_span<Client: HttpClient>(
     current: GetResponse<Client>,
     range: Option<&ProgressEntry>,
-    parsed: ParsedRange,
+    parsed: &ContentRangeHeader,
     reported: FileId,
 ) -> PullResult<(GetResponse<Client>, Span), HttpError<Client>> {
     let content_range = parsed.content_range();
     let requested_start = range.map_or(0, |r| r.start);
     let answered_start = content_range.and_then(ContentRange::first_byte);
+    // When the backend exposes a status, enforce the download contract before
+    // trusting any header: a whole-file request requires `200`; a ranged
+    // request accepts `200` (server ignored Range, checked below) or `206`
+    // with a valid enclosed `Content-Range`; every other status is an error
+    // instead of a body that might be an error page. `None` keeps custom
+    // backends that do not track a status working.
+    if let Some(status) = current.status() {
+        match status {
+            200 => {}
+            206 => {
+                if range.is_none() {
+                    return Err((
+                        HttpError::UnexpectedStatus {
+                            status,
+                            resp: current,
+                        },
+                        None,
+                    ));
+                }
+                if content_range.and_then(ContentRange::first_byte).is_none() {
+                    return Err((
+                        HttpError::RangeIgnored {
+                            start: requested_start,
+                            resp: current,
+                        },
+                        None,
+                    ));
+                }
+            }
+            other => {
+                return Err((
+                    HttpError::UnexpectedStatus {
+                        status: other,
+                        resp: current,
+                    },
+                    None,
+                ));
+            }
+        }
+    }
     if parsed.is_present() && answered_start.is_none() {
         return Err((
             HttpError::RangeIgnored {
@@ -327,6 +326,21 @@ fn accept_span<Client: HttpClient>(
         .and_then(ContentRange::span_len)
         .or_else(|| declared_body_length(current.headers()));
     let declared_end = declared_len.map(|len| start.saturating_add(len));
+    // The response must not announce a body past the resource length it names.
+    // `ContentRange::parse` already rejects an enclosed range ending at or past
+    // the complete length; this keeps the invariant explicit at the point the
+    // delivery bounds are assembled.
+    if let (Some(declared_end), Some(resource_len)) = (declared_end, resource_len)
+        && declared_end > resource_len
+    {
+        return Err((
+            HttpError::RangeIgnored {
+                start: requested_start,
+                resp: current,
+            },
+            None,
+        ));
+    }
 
     // Delivery cap. A finite range ends at its own end and must never hand a
     // caller bytes past the range it asked for, nor read them. The response's
@@ -373,7 +387,7 @@ impl<Client: HttpClient> Puller for HttpPuller<Client> {
         let current = reject_encoding(current)?;
         let (current, reported) = verify_identity(current, &self.file_id)?;
         let parsed = parse_content_range(current.headers());
-        let (current, span) = accept_span(current, range, parsed, reported)?;
+        let (current, span) = accept_span(current, range, &parsed, reported)?;
         Ok(complete_stream(current, span))
     }
 }
@@ -425,6 +439,25 @@ struct Span {
 /// and calls `pull` again with its own advanced cursor. Re-requesting here would
 /// pin the retry to the same client and could never rotate away from a path the
 /// server keeps cutting.
+/// Yield once to the executor without depending on tokio's `rt` feature.
+///
+/// `complete_stream` may face a custom backend that keeps returning empty
+/// chunks without ever being pending; yielding between them keeps timers and
+/// cancellation alive instead of spinning inside a single poll.
+async fn yield_once() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
 fn complete_stream<Client: HttpClient>(
     mut current: GetResponse<Client>,
     span: Span,
@@ -433,6 +466,12 @@ fn complete_stream<Client: HttpClient>(
         let mut yielded: u64 = 0;
         loop {
             match current.chunk().await {
+                Ok(Some(chunk)) if chunk.is_empty() => {
+                    // An empty chunk makes no progress; skip it but yield so a
+                    // backend that returns empty chunks forever cannot starve
+                    // timers or cancellation.
+                    yield_once().await;
+                }
                 Ok(Some(chunk)) => {
                     let len = chunk.len() as u64;
                     // The three bounds, as room left in this attempt:
@@ -1204,7 +1243,11 @@ mod tests {
     struct EndingClient {
         body_len: usize,
         content_range: Option<&'static str>,
+        content_range_values: Option<Vec<&'static str>>,
         content_length: Option<&'static str>,
+        status: Option<u16>,
+        /// Number of empty chunks handed out before the body starts.
+        empty_chunks: u64,
         /// Optional counter for the body reads, so a test can tell a pull that
         /// stopped at its end from one that kept reading.
         reads: Option<Arc<AtomicUsize>>,
@@ -1214,7 +1257,10 @@ mod tests {
             Self {
                 body_len,
                 content_range,
+                content_range_values: None,
                 content_length: None,
+                status: None,
+                empty_chunks: 0,
                 reads: None,
             }
         }
@@ -1223,6 +1269,24 @@ mod tests {
         /// whole body is framed rather than chunked.
         fn with_content_length(mut self, length: &'static str) -> Self {
             self.content_length = Some(length);
+            self
+        }
+
+        /// Make the response expose an HTTP status.
+        fn with_status(mut self, status: u16) -> Self {
+            self.status = Some(status);
+            self
+        }
+
+        /// Make `content-range` report these repeated field values.
+        fn with_content_range_values(mut self, values: Vec<&'static str>) -> Self {
+            self.content_range_values = Some(values);
+            self
+        }
+
+        /// Hand out `count` empty chunks before the body bytes.
+        fn with_empty_chunks(mut self, count: u64) -> Self {
+            self.empty_chunks = count;
             self
         }
 
@@ -1245,10 +1309,11 @@ mod tests {
         fn send(
             self,
         ) -> impl Future<Output = PullResult<Self::Response, Self::RequestError>> + Send {
-            let body_len = self.0.body_len;
-            let content_range = self.0.content_range;
-            let content_length = self.0.content_length;
-            let mut resp = EndingResponse::new(body_len, content_range, content_length);
+            let mut resp =
+                EndingResponse::new(self.0.body_len, self.0.content_range, self.0.content_length);
+            resp.headers.range_values = self.0.content_range_values;
+            resp.status = self.0.status;
+            resp.empty_chunks = self.0.empty_chunks;
             if let Some(reads) = self.0.reads {
                 resp = resp.counting_reads(reads);
             }
@@ -1260,6 +1325,8 @@ mod tests {
         url: Url,
         remaining: usize,
         headers: EndingHeaders,
+        status: Option<u16>,
+        empty_chunks: u64,
         /// Counts the body reads, so a test can tell a pull that stopped at its
         /// end from one that kept reading the rest of the body.
         reads: Option<Arc<AtomicUsize>>,
@@ -1274,9 +1341,12 @@ mod tests {
                 url: Url::parse("http://mock-url").unwrap(),
                 remaining: body_len,
                 headers: EndingHeaders {
-                    content_range,
-                    content_length,
+                    range: content_range,
+                    range_values: None,
+                    length: content_length,
                 },
+                status: None,
+                empty_chunks: 0,
                 reads: None,
             }
         }
@@ -1291,18 +1361,27 @@ mod tests {
     /// are the fixture's verbatim.
     #[derive(Debug)]
     struct EndingHeaders {
-        content_range: Option<&'static str>,
-        content_length: Option<&'static str>,
+        range: Option<&'static str>,
+        range_values: Option<Vec<&'static str>>,
+        length: Option<&'static str>,
     }
     impl HttpHeaders for EndingHeaders {
         type GetHeaderError = MockError;
         fn get(&self, header: &str) -> Result<Cow<'_, str>, Self::GetHeaderError> {
-            match (header, self.content_range, self.content_length) {
+            match (header, self.range, self.length) {
                 ("content-range", Some(value), _) | ("content-length", _, Some(value)) => {
                     Ok(Cow::Borrowed(value))
                 }
                 _ => Err(MockError),
             }
+        }
+        fn get_all(&self, header: &str) -> Vec<Cow<'_, str>> {
+            if header == "content-range"
+                && let Some(values) = &self.range_values
+            {
+                return values.iter().map(|value| Cow::Borrowed(*value)).collect();
+            }
+            self.get(header).ok().into_iter().collect()
         }
     }
     impl HttpResponse for EndingResponse {
@@ -1314,11 +1393,18 @@ mod tests {
         fn url(&self) -> &Url {
             &self.url
         }
+        fn status(&self) -> Option<u16> {
+            self.status
+        }
         fn chunk(
             &mut self,
         ) -> impl Future<Output = Result<Option<Bytes>, Self::ChunkError>> + Send {
             if let Some(reads) = &self.reads {
                 reads.fetch_add(1, Ordering::SeqCst);
+            }
+            if self.empty_chunks > 0 {
+                self.empty_chunks -= 1;
+                return std::future::ready(Ok(Some(Bytes::new())));
             }
             let next = match self.remaining {
                 0 => None,
@@ -2166,6 +2252,161 @@ mod tests {
         assert_eq!(
             content_encoding(&EncodingHeader("gzip")).as_deref(),
             Some("gzip")
+        );
+    }
+
+    /// When the backend exposes a status, a whole-file request requires `200`,
+    /// a ranged request accepts `200` or a `206` with a valid `Content-Range`,
+    /// and every other status is refused instead of streamed as an error page.
+    #[tokio::test]
+    async fn unexpected_statuses_are_refused_when_status_is_known() {
+        let url = Arc::new(Url::parse("http://localhost").unwrap());
+        let range = 0..10u64;
+
+        for status in [404u16, 500] {
+            let mut puller = HttpPuller::new(
+                url.clone(),
+                EndingClient::new(10, None).with_status(status),
+                FileId::new(None, None),
+            );
+            let err = Puller::pull(&mut puller, None, None)
+                .await
+                .err()
+                .expect("an error status must not be accepted as a whole file")
+                .0;
+            assert!(
+                matches!(err, HttpError::UnexpectedStatus { status: got, .. } if got == status),
+                "expected UnexpectedStatus({status}), got {err:?}"
+            );
+        }
+
+        // A whole-file request must not accept an unsolicited 206.
+        let mut puller = HttpPuller::new(
+            url.clone(),
+            EndingClient::new(10, Some("bytes 0-9/10")).with_status(206),
+            FileId::new(None, None),
+        );
+        let err = Puller::pull(&mut puller, None, None)
+            .await
+            .err()
+            .expect("a whole-file request requires 200")
+            .0;
+        assert!(
+            matches!(err, HttpError::UnexpectedStatus { status: 206, .. }),
+            "expected UnexpectedStatus(206), got {err:?}"
+        );
+
+        // A 206 must carry a valid Content-Range even at offset 0.
+        let mut puller = HttpPuller::new(
+            url.clone(),
+            EndingClient::new(10, None).with_status(206),
+            FileId::new(None, None),
+        );
+        let err = Puller::pull(&mut puller, Some(&range), None)
+            .await
+            .err()
+            .expect("a 206 without Content-Range cannot prove where the body starts")
+            .0;
+        assert!(
+            matches!(err, HttpError::RangeIgnored { start: 0, .. }),
+            "expected RangeIgnored, got {err:?}"
+        );
+
+        // Control: a valid 206 and an ignored-Range 200 remain accepted.
+        let mut puller = HttpPuller::new(
+            url.clone(),
+            EndingClient::new(10, Some("bytes 0-9/10")).with_status(206),
+            FileId::new(None, None),
+        );
+        assert!(
+            Puller::pull(&mut puller, Some(&range), None).await.is_ok(),
+            "a valid 206 remains a valid ranged response"
+        );
+        let mut puller = HttpPuller::new(
+            url,
+            EndingClient::new(10, None).with_status(200),
+            FileId::new(None, None),
+        );
+        assert!(
+            Puller::pull(&mut puller, Some(&range), None).await.is_ok(),
+            "a 200 answer to a range rooted at 0 keeps the existing semantics"
+        );
+    }
+
+    /// A blank first `Content-Range` field must not hide a second real one; a
+    /// repeated header is a protocol error.
+    #[tokio::test]
+    async fn duplicate_content_range_fields_are_refused() {
+        let mut puller = HttpPuller::new(
+            Arc::new(Url::parse("http://localhost").unwrap()),
+            EndingClient::new(100, Some("bytes 0-99/100"))
+                .with_content_range_values(vec!["", "bytes 0-99/100"]),
+            FileId::new(None, None),
+        );
+        let range = 0..100;
+        let err = Puller::pull(&mut puller, Some(&range), None)
+            .await
+            .err()
+            .expect("a repeated Content-Range must not be accepted")
+            .0;
+        assert!(
+            matches!(err, HttpError::RangeIgnored { start: 0, .. }),
+            "expected RangeIgnored, got {err:?}"
+        );
+    }
+
+    /// `bytes 0-149/120` encloses bytes past the complete length and is
+    /// malformed; the puller must refuse it instead of delivering 120 bytes
+    /// into a resource declared 120 bytes long.
+    #[tokio::test]
+    async fn content_range_past_the_complete_length_is_refused() {
+        let mut puller = HttpPuller::new(
+            Arc::new(Url::parse("http://localhost").unwrap()),
+            EndingClient::new(100, Some("bytes 0-149/120")),
+            FileId::new(None, None),
+        );
+        let err = Puller::pull(&mut puller, None, None)
+            .await
+            .err()
+            .expect("a range past the declared resource length must be refused")
+            .0;
+        assert!(
+            matches!(err, HttpError::RangeIgnored { .. }),
+            "expected RangeIgnored, got {err:?}"
+        );
+    }
+
+    /// Empty chunks are skipped, and a backend that returns them forever cannot
+    /// busy-spin the executor and starve timers.
+    #[tokio::test]
+    async fn empty_chunks_are_skipped_without_busy_spinning() {
+        let url = Arc::new(Url::parse("http://localhost").unwrap());
+        let mut puller = HttpPuller::new(
+            url.clone(),
+            EndingClient::new(5, None).with_empty_chunks(3),
+            FileId::new(None, None),
+        );
+        let mut stream = Puller::pull(&mut puller, None, None).await.unwrap();
+        let mut total = 0;
+        loop {
+            match stream.try_next().await {
+                Ok(Some(chunk)) => total += chunk.len(),
+                Ok(None) => break,
+                Err(e) => panic!("empty chunks must be skipped cleanly, got {e:?}"),
+            }
+        }
+        assert_eq!(total, 5);
+
+        let mut puller = HttpPuller::new(
+            url,
+            EndingClient::new(5, None).with_empty_chunks(u64::MAX),
+            FileId::new(None, None),
+        );
+        let mut stream = Puller::pull(&mut puller, None, None).await.unwrap();
+        let polled = tokio::time::timeout(Duration::from_millis(50), stream.try_next()).await;
+        assert!(
+            polled.is_err(),
+            "an endless empty-chunk stream must yield to the executor so timers can fire"
         );
     }
 }

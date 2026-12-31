@@ -8,8 +8,9 @@
 use crate::{
     RangeProbe, UrlInfo,
     http::{
-        ContentDisposition, ContentRange, GetResponse, HttpClient, HttpError, HttpHeaders,
-        HttpRequestBuilder, HttpResponse, content_encoding, declared_body_length,
+        ContentDisposition, ContentRange, ContentRangeHeader, GetResponse, HttpClient, HttpError,
+        HttpHeaders, HttpRequestBuilder, HttpResponse, content_encoding, declared_body_length,
+        parse_content_range_header,
     },
     url_info::FileId,
 };
@@ -173,6 +174,10 @@ async fn prefetch_within<Client: HttpClient>(
         // No attempt produced an answer: range support is unknown, and callers
         // must not treat that as the server refusing ranges.
         ProbeAnswer::Unknown => info.range_probe = RangeProbe::Unknown,
+        // A protocol-level answer (unexpected status, repeated or malformed
+        // `Content-Range`) is not an advisory "no ranges": report it instead of
+        // hiding it behind a single-stream fallback.
+        ProbeAnswer::Error(error) => return Err((error, None)),
     }
     Ok((info, resp))
 }
@@ -219,12 +224,28 @@ async fn prefetch_no_range<Client: HttpClient>(
     // The metadata request asks for the whole resource, so a response naming a
     // range answered with a slice anyway. Its `Content-Length` is then the
     // slice's length, not the resource's size: adopting it would truncate the
-    // download at the slice boundary.
-    let unexpected_range = headers
-        .get("content-range")
-        .ok()
+    // download at the slice boundary. Every `Content-Range` field is inspected:
+    // a blank first field must not hide a second real one, and a repeated field
+    // is itself a protocol error.
+    let range_values: Vec<String> = headers
+        .get_all("content-range")
+        .into_iter()
         .map(|raw| raw.trim().to_string())
-        .filter(|raw| !raw.is_empty());
+        .collect();
+    let non_empty: Vec<&str> = range_values
+        .iter()
+        .filter(|raw| !raw.is_empty())
+        .map(String::as_str)
+        .collect();
+    let unexpected_range = if range_values.len() > 1 {
+        Some(if non_empty.is_empty() {
+            range_values.join(", ")
+        } else {
+            non_empty.join(", ")
+        })
+    } else {
+        non_empty.first().map(|raw| (*raw).to_string())
+    };
     // Refuse before assembling the `UrlInfo`: the filename parse and the header
     // copies would only be thrown away.
     if let Some(range) = unexpected_range {
@@ -248,15 +269,20 @@ async fn prefetch_no_range<Client: HttpClient>(
 }
 
 /// What the ranged probe found out.
-enum ProbeAnswer {
+enum ProbeAnswer<Client: HttpClient> {
     /// The server answered with a usable `Content-Range`.
     Supported(ContentRange),
     /// The server answered, but the answer is not a ranged body this layer can
-    /// use: it carried no `Content-Range`, or the body was content-coded. Such
-    /// a server cannot serve the chunk offsets the fast path would ask for.
+    /// use: it carried no `Content-Range`, the body was content-coded, or the
+    /// status was not `206 Partial Content`. Such a server cannot serve the
+    /// chunk offsets the fast path would ask for.
     Unsupported,
     /// Every attempt failed without an answer, so range support is unknown.
     Unknown,
+    /// The response itself violates the protocol (an unexpected status, or a
+    /// repeated/malformed `Content-Range`). This is not a valid "no ranges"
+    /// answer and is reported to the caller.
+    Error(HttpError<Client>),
 }
 
 /// Whether the server honours a `bytes=0-0` range request, returning the
@@ -284,7 +310,7 @@ async fn is_support_range<Client: HttpClient>(
     client: &Client,
     url: Url,
     options: PrefetchOptions,
-) -> ProbeAnswer {
+) -> ProbeAnswer<Client> {
     // `probe_attempts == 0`: the caller opted out of the probe entirely. That is
     // a configuration choice, not an unanswered probe, so it must not become
     // `Unknown` (which would stop every plan that has state to protect).
@@ -294,9 +320,13 @@ async fn is_support_range<Client: HttpClient>(
     // One budget for every attempt, not one per attempt: retries exist to
     // recover from a fast failure (a reset, a momentary 5xx), while a probe that
     // hangs has already spent the time a retry could have saved. `ZERO` disables
-    // the bound entirely.
-    let deadline = (!options.probe_timeout.is_zero())
-        .then(|| tokio::time::Instant::now() + options.probe_timeout);
+    // the bound entirely; an overflowing deadline is treated the same way
+    // instead of panicking in `Instant::now() + timeout`.
+    let deadline = if options.probe_timeout.is_zero() {
+        None
+    } else {
+        tokio::time::Instant::now().checked_add(options.probe_timeout)
+    };
     let mut attempt = 0;
     loop {
         attempt += 1;
@@ -313,6 +343,17 @@ async fn is_support_range<Client: HttpClient>(
         };
         match answer {
             Ok(Ok(mut resp)) => {
+                // A status is only trusted when the backend exposes one. Any
+                // status other than `200`/`206` is a protocol error, not a
+                // "no ranges" answer: a custom backend that turns a 404/500
+                // into `Ok` must not open or silently close the fast path.
+                let status = resp.status();
+                if let Some(status) = status
+                    && status != 200
+                    && status != 206
+                {
+                    return ProbeAnswer::Error(HttpError::UnexpectedStatus { status, resp });
+                }
                 // A coded body is not the resource's bytes at the offsets the
                 // probe asked for, and the downloader refuses one for the same
                 // reason. Reporting range support here would open the fast path
@@ -328,9 +369,27 @@ async fn is_support_range<Client: HttpClient>(
                     discard_body(&mut resp, Some(1), deadline).await;
                     return ProbeAnswer::Unsupported;
                 }
-                let range = zero_range_answer(resp.headers());
-                return match range {
-                    Some(range) => {
+                // Only a `206 Partial Content` carrying a valid `Content-Range`
+                // can prove range support. A `200` answer (even with a stray
+                // header) means the server ignored `Range` and sent the whole
+                // resource; a legacy backend with `status() == None` keeps the
+                // old header-only path.
+                if status == Some(200) {
+                    return ProbeAnswer::Unsupported;
+                }
+                let parsed = parse_content_range_header(resp.headers());
+                match parsed {
+                    ContentRangeHeader::Invalid(range) => {
+                        return ProbeAnswer::Error(HttpError::UnexpectedContentRange {
+                            range,
+                            resp,
+                        });
+                    }
+                    ContentRangeHeader::Absent => return ProbeAnswer::Unsupported,
+                    ContentRangeHeader::Range(range) if !range.is_zero_probe() => {
+                        return ProbeAnswer::Unsupported;
+                    }
+                    ContentRangeHeader::Range(range) => {
                         // Read the one-byte body before dropping the response: an
                         // unread body keeps its connection out of the client's pool,
                         // so the probe would cost the download a fresh connection for
@@ -338,10 +397,9 @@ async fn is_support_range<Client: HttpClient>(
                         // is the whole resource, and reading it just to discard it
                         // would download the file twice.
                         discard_body(&mut resp, range.span_len(), deadline).await;
-                        ProbeAnswer::Supported(range)
+                        return ProbeAnswer::Supported(range);
                     }
-                    None => ProbeAnswer::Unsupported,
-                };
+                }
             }
             // Retries exhausted: the caller keeps the download alive as a
             // single stream instead of failing on an advisory probe, but the plan
@@ -428,11 +486,10 @@ async fn discard_body<R: HttpResponse>(
 /// the server did not honour the requested end, so it must not open the fast
 /// path even though the downloader reads offset 0 from it. That difference is
 /// deliberate; `both_content_range_call_sites_read_the_same_offset` pins it.
+#[cfg(test)]
 pub(super) fn zero_range_answer(headers: &impl HttpHeaders) -> Option<ContentRange> {
-    headers
-        .get("content-range")
-        .ok()
-        .and_then(|raw| ContentRange::parse(&raw))
+    parse_content_range_header(headers)
+        .content_range()
         .filter(|range| range.is_zero_probe())
 }
 
@@ -584,6 +641,11 @@ mod tests {
         metadata_status: Option<u16>,
         /// The complete length the probe's `Content-Range` names.
         probe_complete: u64,
+        /// The status the probe response carries, when known.
+        probe_status: Option<u16>,
+        /// Explicit probe `Content-Range` values, overriding the automatic
+        /// `bytes 0-0/<complete>` when `serves_ranges` is set.
+        probe_range: Option<&'static str>,
         /// Chunks the probe response's body hands out before ending.
         probe_body_chunks: usize,
         /// Body chunks read off the responses handed to the caller.
@@ -607,6 +669,8 @@ mod tests {
                 metadata_range: None,
                 metadata_status: Some(200),
                 probe_complete: 1024,
+                probe_status: Some(206),
+                probe_range: None,
                 probe_body_chunks: 1,
                 body_reads: Arc::new(AtomicUsize::new(0)),
                 requested_urls: Arc::new(Mutex::new(Vec::new())),
@@ -652,6 +716,19 @@ mod tests {
         /// than the metadata response does.
         fn probe_complete(mut self, complete: u64) -> Self {
             self.probe_complete = complete;
+            self
+        }
+
+        /// Set the status the probe response carries (`None` for a backend that
+        /// does not expose one).
+        fn with_probe_status(mut self, status: Option<u16>) -> Self {
+            self.probe_status = status;
+            self
+        }
+
+        /// Give the probe response this explicit `Content-Range` value.
+        fn with_probe_range(mut self, range: &'static str) -> Self {
+            self.probe_range = Some(range);
             self
         }
 
@@ -711,7 +788,9 @@ mod tests {
                 if attempt < self.fixture.failing_probes {
                     return Err((FixtureError, None));
                 }
-                if self.fixture.serves_ranges {
+                if let Some(range) = self.fixture.probe_range {
+                    headers.insert("content-range".to_string(), range.to_string());
+                } else if self.fixture.serves_ranges {
                     headers.insert(
                         "content-range".to_string(),
                         format!("bytes 0-0/{}", self.fixture.probe_complete),
@@ -732,7 +811,7 @@ mod tests {
                 }
             }
             let status = if self.ranged {
-                Some(206)
+                self.fixture.probe_status
             } else {
                 self.fixture.metadata_status
             };
@@ -1437,7 +1516,8 @@ mod tests {
                 self.url,
                 MapHeaders(headers),
                 self.client.body_reads.clone(),
-            ))
+            )
+            .with_status(Some(if self.ranged { 206 } else { 200 })))
         }
     }
 
@@ -1711,5 +1791,261 @@ mod tests {
             "the metadata budget must end the request, took {elapsed:?}"
         );
         server.abort();
+    }
+
+    /// Only a `206` with a valid `Content-Range` proves range support. A `200`
+    /// with a stray header (or a `206` without one) must not open the fast path.
+    #[tokio::test]
+    async fn probe_requires_206_with_valid_content_range() {
+        let url = Url::parse("http://example.com/file.bin").unwrap();
+
+        let client = ProbeFixture::new(0, true)
+            .with_probe_status(Some(200))
+            .with_probe_range("bytes 0-0/1024");
+        let (info, _) = prefetch_within(&client, url.clone(), options())
+            .await
+            .unwrap();
+        assert_eq!(
+            info.range_probe,
+            RangeProbe::Unsupported,
+            "a 200 answer is not a ranged answer even with a Content-Range header"
+        );
+        assert!(!info.fast_download);
+
+        let client = ProbeFixture::new(0, false);
+        let (info, _) = prefetch_within(&client, url.clone(), options())
+            .await
+            .unwrap();
+        assert_eq!(
+            info.range_probe,
+            RangeProbe::Unsupported,
+            "a 206 without Content-Range cannot prove range support"
+        );
+
+        let client = ProbeFixture::new(0, true).with_probe_status(None);
+        let (info, _) = prefetch_within(&client, url, options()).await.unwrap();
+        assert_eq!(
+            info.range_probe,
+            RangeProbe::Supported,
+            "a custom backend with status() == None keeps the legacy header-only path"
+        );
+    }
+
+    /// A custom backend that turns a 404/500 into `Ok` must not be read as a
+    /// server that refuses ranges; the unexpected status is reported.
+    #[tokio::test]
+    async fn probe_unexpected_status_is_an_error() {
+        for status in [404u16, 500] {
+            let client = ProbeFixture::new(0, true).with_probe_status(Some(status));
+            let url = Url::parse("http://example.com/file.bin").unwrap();
+            let err = match prefetch_within(&client, url, options()).await {
+                Ok((info, _)) => panic!(
+                    "HTTP {status} must not be accepted as a probe answer, got {:?}",
+                    info.range_probe
+                ),
+                Err((err, _)) => err,
+            };
+            assert!(
+                matches!(err, HttpError::UnexpectedStatus { status: got, .. } if got == status),
+                "expected UnexpectedStatus({status}), got {err:?}"
+            );
+        }
+    }
+
+    /// A probe `Content-Range` that is malformed or names bytes past the
+    /// resource is a protocol error, not "no ranges".
+    #[tokio::test]
+    async fn probe_malformed_content_range_is_an_error() {
+        let client = ProbeFixture::new(0, true).with_probe_range("bytes 0-149/120");
+        let url = Url::parse("http://example.com/file.bin").unwrap();
+        let err = match prefetch_within(&client, url, options()).await {
+            Ok(_) => panic!("a malformed probe Content-Range must be refused"),
+            Err((err, _)) => err,
+        };
+        assert!(
+            matches!(err, HttpError::UnexpectedContentRange { .. }),
+            "expected UnexpectedContentRange, got {err:?}"
+        );
+    }
+
+    /// `Duration::MAX` overflows `Instant + Duration`; it must mean "no bound"
+    /// rather than panicking.
+    #[tokio::test]
+    async fn probe_timeout_overflow_is_unbounded() {
+        let client = ProbeFixture::new(0, true);
+        let url = Url::parse("http://example.com/file.bin").unwrap();
+        let (info, _) = prefetch_within(
+            &client,
+            url,
+            PrefetchOptions::new(Duration::MAX, METADATA_TIMEOUT, PROBE_ATTEMPTS, PROBE_GAP),
+        )
+        .await
+        .expect("an overflowing probe timeout must not panic");
+        assert_eq!(info.range_probe, RangeProbe::Supported);
+    }
+
+    /// Headers exposing repeated `content-range` fields.
+    #[derive(Debug)]
+    struct DuplicateRangeHeaders(Vec<(&'static str, Vec<&'static str>)>);
+
+    impl HttpHeaders for DuplicateRangeHeaders {
+        type GetHeaderError = FixtureError;
+
+        fn get(&self, header: &str) -> Result<Cow<'_, str>, Self::GetHeaderError> {
+            self.0
+                .iter()
+                .find(|(name, _)| *name == header)
+                .and_then(|(_, values)| values.first().copied())
+                .map(Cow::Borrowed)
+                .ok_or(FixtureError)
+        }
+
+        fn get_all(&self, header: &str) -> Vec<Cow<'_, str>> {
+            self.0
+                .iter()
+                .find(|(name, _)| *name == header)
+                .map(|(_, values)| values.iter().map(|value| Cow::Borrowed(*value)).collect())
+                .unwrap_or_default()
+        }
+    }
+
+    #[derive(Debug)]
+    struct DuplicateRangeResponse {
+        url: Url,
+        headers: DuplicateRangeHeaders,
+        status: Option<u16>,
+    }
+
+    impl HttpResponse for DuplicateRangeResponse {
+        type Headers = DuplicateRangeHeaders;
+        type ChunkError = FixtureError;
+
+        fn headers(&self) -> &Self::Headers {
+            &self.headers
+        }
+
+        fn url(&self) -> &Url {
+            &self.url
+        }
+
+        fn status(&self) -> Option<u16> {
+            self.status
+        }
+
+        fn chunk(
+            &mut self,
+        ) -> impl Future<Output = Result<Option<bytes::Bytes>, Self::ChunkError>> + Send {
+            std::future::ready(Ok(None))
+        }
+    }
+
+    #[derive(Clone)]
+    struct DuplicateRangeClient;
+
+    struct DuplicateRangeRequestBuilder {
+        url: Url,
+        ranged: bool,
+    }
+
+    impl HttpClient for DuplicateRangeClient {
+        type RequestBuilder = DuplicateRangeRequestBuilder;
+
+        fn get(&self, url: Url, range: Option<fast_pull::ProgressEntry>) -> Self::RequestBuilder {
+            DuplicateRangeRequestBuilder {
+                url,
+                ranged: range.is_some(),
+            }
+        }
+    }
+
+    impl HttpRequestBuilder for DuplicateRangeRequestBuilder {
+        type Response = DuplicateRangeResponse;
+        type RequestError = FixtureError;
+
+        fn send(
+            self,
+        ) -> impl Future<Output = PullResult<Self::Response, Self::RequestError>> + Send {
+            let headers = if self.ranged {
+                DuplicateRangeHeaders(vec![("content-range", vec!["", "bytes 0-0/1024"])])
+            } else {
+                DuplicateRangeHeaders(vec![
+                    ("content-length", vec!["1024"]),
+                    ("content-range", vec!["", "bytes 0-99/1024"]),
+                ])
+            };
+            std::future::ready(Ok(DuplicateRangeResponse {
+                url: self.url,
+                headers,
+                status: Some(if self.ranged { 206 } else { 200 }),
+            }))
+        }
+    }
+
+    /// A blank first `Content-Range` field must not hide a second real one; a
+    /// repeated field is rejected as a protocol error in both the metadata
+    /// response and the probe.
+    #[tokio::test]
+    async fn duplicate_content_range_fields_are_rejected() {
+        let url = Url::parse("http://example.com/file.bin").unwrap();
+        let err = match prefetch_within(&DuplicateRangeClient, url.clone(), options()).await {
+            Ok(_) => panic!("a duplicated metadata Content-Range must be refused"),
+            Err((err, _)) => err,
+        };
+        assert!(
+            matches!(err, HttpError::UnexpectedContentRange { ref range, .. } if range.contains("bytes 0-99/1024")),
+            "expected UnexpectedContentRange from the metadata response, got {err:?}"
+        );
+
+        // Metadata succeeds; the probe response repeats the header.
+        let client = DuplicateProbeClient;
+        let err = match prefetch_within(&client, url, options()).await {
+            Ok(_) => panic!("a duplicated probe Content-Range must be refused"),
+            Err((err, _)) => err,
+        };
+        assert!(
+            matches!(err, HttpError::UnexpectedContentRange { ref range, .. } if range.contains("bytes 0-0/1024")),
+            "expected UnexpectedContentRange from the probe, got {err:?}"
+        );
+    }
+
+    /// Serves a clean metadata `200` and a probe `206` with a repeated
+    /// `Content-Range` field (the first one blank).
+    #[derive(Clone)]
+    struct DuplicateProbeClient;
+
+    impl HttpClient for DuplicateProbeClient {
+        type RequestBuilder = DuplicateProbeRequestBuilder;
+
+        fn get(&self, url: Url, range: Option<fast_pull::ProgressEntry>) -> Self::RequestBuilder {
+            DuplicateProbeRequestBuilder {
+                url,
+                ranged: range.is_some(),
+            }
+        }
+    }
+
+    struct DuplicateProbeRequestBuilder {
+        url: Url,
+        ranged: bool,
+    }
+
+    impl HttpRequestBuilder for DuplicateProbeRequestBuilder {
+        type Response = DuplicateRangeResponse;
+        type RequestError = FixtureError;
+
+        fn send(
+            self,
+        ) -> impl Future<Output = PullResult<Self::Response, Self::RequestError>> + Send {
+            let headers = if self.ranged {
+                DuplicateRangeHeaders(vec![("content-range", vec!["", "bytes 0-0/1024"])])
+            } else {
+                DuplicateRangeHeaders(vec![("content-length", vec!["1024"])])
+            };
+            std::future::ready(Ok(DuplicateRangeResponse {
+                url: self.url,
+                headers,
+                status: Some(if self.ranged { 206 } else { 200 }),
+            }))
+        }
     }
 }
