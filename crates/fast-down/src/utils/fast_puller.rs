@@ -22,7 +22,7 @@ use crate::{
 use fast_pull::Puller;
 use reqwest::{
     ClientBuilder,
-    header::{ACCEPT_ENCODING, HeaderMap, HeaderValue},
+    header::{self, ACCEPT_ENCODING, HeaderMap, HeaderValue},
     redirect::Policy,
 };
 use std::sync::Arc;
@@ -96,6 +96,30 @@ impl CookieStore {
             false
         }
     }
+
+    /// Copy `Set-Cookie` response headers into this store's jar.
+    ///
+    /// `url` is the URL the response came from, so the cookies are stored with
+    /// the domain and path the response attributes name. This lets a caller
+    /// seed a fresh store from a prefetch response (for example when prefetch
+    /// ran with cookies disabled but the final configuration enables them).
+    ///
+    /// A store created with [`new(false)`](Self::new) ignores the headers, and
+    /// without the `cookie-store` feature this is always a no-op.
+    pub fn store_response_cookies(&self, url: &Url, headers: &HeaderMap) {
+        #[cfg(feature = "cookie-store")]
+        if let Some(jar) = &self.jar {
+            for value in headers.get_all(header::SET_COOKIE) {
+                if let Ok(cookie) = value.to_str() {
+                    jar.add_cookie_str(cookie, url);
+                }
+            }
+        }
+        #[cfg(not(feature = "cookie-store"))]
+        {
+            let _ = (url, headers);
+        }
+    }
 }
 
 /// `connect_timeout` bounds one TCP connect; [`Duration::ZERO`] leaves it
@@ -103,11 +127,48 @@ impl CookieStore {
 ///
 /// # Errors
 /// Returns [`BuildClientError`] if the HTTP client cannot be built (invalid
-/// proxy URL, TLS backend failure, or other `reqwest::ClientBuilder` errors), or
-/// if `accept_invalid_certs` / `accept_invalid_hostnames` was requested without
-/// the `reqwest-tls` feature.
+/// proxy URL, TLS backend failure, or other `reqwest::ClientBuilder` errors), if
+/// `accept_invalid_certs` / `accept_invalid_hostnames` was requested without
+/// the `reqwest-tls` feature, if a singleton header (`Referer`, `Host`) was
+/// supplied more than once, or if a request header the download GET cannot
+/// carry (`Proxy-Authorization`, `Content-Length`, `Transfer-Encoding`) was
+/// supplied. Proxy credentials must be embedded in the `Proxy::Custom` URL (for
+/// example `http://user:password@host:port`) rather than passed as a request
+/// header; `Proxy-Authorization` is rejected instead of being silently dropped.
+/// `Content-Length` and `Transfer-Encoding` are rejected because the download
+/// request has no body and replaying them across hops would corrupt framing.
+///
+/// Multi-valued `Cookie` headers are combined with `; ` as RFC 6265 allows;
+/// other managed multi-value headers (`Origin`, `Authorization`, sensitive
+/// headers) keep every field. A custom `Host` header is managed like the other
+/// origin-bound headers: kept on the configured origin and same-origin hops,
+/// dropped on cross-origin redirects instead of being replayed to every hop.
 #[allow(clippy::too_many_arguments)]
 pub fn build_client(
+    headers: HeaderMap,
+    proxy: Proxy<&str>,
+    accept_invalid_certs: bool,
+    accept_invalid_hostnames: bool,
+    cookie_store: &CookieStore,
+    local_addr: Option<std::net::IpAddr>,
+    max_redirects: usize,
+    connect_timeout: Duration,
+) -> Result<SmartRedirectClient, BuildClientError> {
+    build_client_inner(
+        headers,
+        proxy,
+        accept_invalid_certs,
+        accept_invalid_hostnames,
+        cookie_store,
+        local_addr,
+        max_redirects,
+        connect_timeout,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_client_inner(
     mut headers: HeaderMap,
     proxy: Proxy<&str>,
     accept_invalid_certs: bool,
@@ -116,6 +177,7 @@ pub fn build_client(
     local_addr: Option<std::net::IpAddr>,
     max_redirects: usize,
     connect_timeout: Duration,
+    credential_origin: Option<&Url>,
 ) -> Result<SmartRedirectClient, BuildClientError> {
     // Without the TLS backend `reqwest` has no `danger_accept_invalid_certs` /
     // `danger_accept_invalid_hostnames` at all, so the request cannot be honoured.
@@ -127,35 +189,7 @@ pub fn build_client(
             "accept_invalid_certs/accept_invalid_hostnames require the `reqwest-tls` feature",
         ));
     }
-    let referer = headers.remove("referer");
-    let referrer_policy = headers
-        .remove("referrer-policy")
-        .and_then(|v| v.to_str().ok().and_then(ReferrerPolicy::parse));
-    // Per RFC 9110 §15.4 item 2.5, resource-specific headers MUST be stripped
-    // on redirect. Extract them so they can be injected only on the first hop.
-    let origin = headers.remove("origin");
-    let authorization = headers.remove("authorization");
-    let cookie = headers.remove("cookie");
-    // Credential-bearing headers that reqwest would otherwise keep in the inner
-    // client's default headers and resend on every redirect hop, including
-    // cross-origin ones. Extract them so `SmartRedirectClient` can send them
-    // only while the chain stays on the initial origin and drop them permanently
-    // on the first cross-origin hop. `Proxy-Authorization` is not a valid origin
-    // request header, so it is removed and dropped entirely.
-    let mut sensitive_headers = HeaderMap::new();
-    let header_names: Vec<_> = headers.keys().cloned().collect();
-    for name in header_names {
-        if name.as_str() == "proxy-authorization" {
-            headers.remove(&name);
-            continue;
-        }
-        if is_sensitive_header(name.as_str()) {
-            for value in headers.get_all(&name) {
-                sensitive_headers.append(name.clone(), value.clone());
-            }
-            headers.remove(&name);
-        }
-    }
+    let managed = extract_managed_headers(&mut headers)?;
     // A content coding makes the body bytes something other than the resource's
     // bytes at the offsets `Content-Range` names, and the engine writes those
     // offsets verbatim. This is an invariant rather than a default: a
@@ -195,16 +229,137 @@ pub fn build_client(
         // collected.
         client = client.cookie_provider(jar.clone());
     }
-    Ok(SmartRedirectClient::new(
+    let client = SmartRedirectClient::new(
         client.build()?,
+        managed.referer,
+        managed.referrer_policy,
+        None,
+        None,
+        None,
+        max_redirects,
+    )
+    .with_credential_headers(managed.origin, managed.authorization, managed.cookie)
+    .with_host_header(managed.host)
+    .with_sensitive_headers(&managed.sensitive_headers);
+    Ok(match credential_origin {
+        Some(origin) => client.with_credential_origin(origin),
+        None => client,
+    })
+}
+
+/// Headers extracted from the configured defaults so `SmartRedirectClient` can
+/// manage them per redirect hop instead of reqwest replaying them on every one.
+struct ManagedHeaders {
+    referer: Option<HeaderValue>,
+    referrer_policy: Option<ReferrerPolicy>,
+    origin: HeaderMap,
+    authorization: HeaderMap,
+    cookie: HeaderMap,
+    host: HeaderMap,
+    sensitive_headers: HeaderMap,
+}
+
+/// Validate and remove the headers that must not stay in reqwest's default
+/// headers, returning them for per-hop management.
+fn extract_managed_headers(headers: &mut HeaderMap) -> Result<ManagedHeaders, BuildClientError> {
+    if headers.contains_key("proxy-authorization") {
+        return Err(BuildClientError::UnsupportedHeader(
+            "Proxy-Authorization request header is not supported; put proxy credentials in the Proxy::Custom URL (for example http://user:password@host:port)",
+        ));
+    }
+    // A download is a GET with no body. Replaying a caller-supplied framing
+    // header across redirects would tell the server to wait for a body that
+    // never arrives; refuse it instead of silently forwarding it.
+    if headers.contains_key(header::CONTENT_LENGTH) {
+        return Err(BuildClientError::UnsupportedHeader(
+            "Content-Length request header is not supported; download requests carry no body",
+        ));
+    }
+    if headers.contains_key(header::TRANSFER_ENCODING) {
+        return Err(BuildClientError::UnsupportedHeader(
+            "Transfer-Encoding request header is not supported; download requests carry no body",
+        ));
+    }
+    let host_values: Vec<HeaderValue> = headers.get_all(header::HOST).iter().cloned().collect();
+    headers.remove(header::HOST);
+    if host_values.len() > 1 {
+        return Err(BuildClientError::DuplicateHeader("host"));
+    }
+    let mut host = HeaderMap::new();
+    if let Some(value) = host_values.into_iter().next() {
+        host.insert(header::HOST, value);
+    }
+    let referer_values: Vec<HeaderValue> = headers.get_all("referer").iter().cloned().collect();
+    headers.remove("referer");
+    if referer_values.len() > 1 {
+        return Err(BuildClientError::DuplicateHeader("referer"));
+    }
+    let referer = referer_values.into_iter().next();
+    let policy_values: Vec<String> = headers
+        .get_all("referrer-policy")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(str::to_string)
+        .collect();
+    headers.remove("referrer-policy");
+    let referrer_policy = if policy_values.is_empty() {
+        None
+    } else {
+        ReferrerPolicy::parse(&policy_values.join(", "))
+    };
+    // Per RFC 9110 §15.4 item 2.5, resource-specific headers MUST be stripped
+    // on redirect. Extract them (preserving every field value) so they can be
+    // injected only on same-origin hops.
+    let mut origin = HeaderMap::new();
+    for value in headers.get_all("origin") {
+        origin.append(header::ORIGIN, value.clone());
+    }
+    headers.remove("origin");
+    let mut authorization = HeaderMap::new();
+    for value in headers.get_all("authorization") {
+        authorization.append(header::AUTHORIZATION, value.clone());
+    }
+    headers.remove("authorization");
+    let mut cookie = HeaderMap::new();
+    let cookie_values: Vec<HeaderValue> = headers.get_all("cookie").iter().cloned().collect();
+    headers.remove("cookie");
+    if !cookie_values.is_empty() {
+        // RFC 6265 / HTTP/2: multiple Cookie fields are combined with `; `.
+        let mut combined = Vec::new();
+        for (index, value) in cookie_values.iter().enumerate() {
+            if index > 0 {
+                combined.extend_from_slice(b"; ");
+            }
+            combined.extend_from_slice(value.as_bytes());
+        }
+        let value = HeaderValue::from_bytes(&combined)
+            .map_err(|_| BuildClientError::InvalidHeader("cookie"))?;
+        cookie.insert(header::COOKIE, value);
+    }
+    // Credential-bearing headers that reqwest would otherwise keep in the inner
+    // client's default headers and resend on every redirect hop, including
+    // cross-origin ones. Extract them so `SmartRedirectClient` can send them
+    // only while the chain stays on the initial origin and drop them permanently
+    // on the first cross-origin hop.
+    let mut sensitive_headers = HeaderMap::new();
+    let header_names: Vec<_> = headers.keys().cloned().collect();
+    for name in header_names {
+        if is_sensitive_header(name.as_str()) {
+            for value in headers.get_all(&name) {
+                sensitive_headers.append(name.clone(), value.clone());
+            }
+            headers.remove(&name);
+        }
+    }
+    Ok(ManagedHeaders {
         referer,
         referrer_policy,
         origin,
         authorization,
         cookie,
-        max_redirects,
-    )
-    .with_sensitive_headers(&sensitive_headers))
+        host,
+        sensitive_headers,
+    })
 }
 
 /// The default [`Puller`] implementation for the fast-down crate.
@@ -227,6 +382,10 @@ pub struct FastDownPuller {
     turn: Arc<std::sync::atomic::AtomicUsize>,
     max_redirects: usize,
     connect_timeout: Duration,
+    /// Origin the configured credentials and initial `Referer` belong to.
+    /// `None` binds them to the download URL's own origin on first use, the
+    /// historical behaviour; set via [`FastDownPuller::with_credential_origin`].
+    credential_origin: Option<Url>,
 }
 // Field-level docs live on [`FastDownPullerOptions`], the public construction
 // surface; the runtime struct mirrors those fields.
@@ -312,6 +471,10 @@ impl std::fmt::Debug for FastDownPuller {
             .field("turn", &self.turn)
             .field("max_redirects", &self.max_redirects)
             .field("connect_timeout", &self.connect_timeout)
+            .field(
+                "credential_origin",
+                &self.credential_origin.as_ref().map(redacted_url),
+            )
             .finish()
     }
 }
@@ -390,10 +553,38 @@ impl FastDownPuller {
     /// built (invalid proxy, TLS setup failure, etc.), or if certificate
     /// validation was disabled while the `reqwest-tls` feature is off.
     pub fn new(option: FastDownPullerOptions<'_>) -> Result<Self, BuildClientError> {
+        Self::from_options(option, None)
+    }
+
+    /// Like [`new`](Self::new), but pins the configured credentials and initial
+    /// `Referer` to `origin`'s origin.
+    ///
+    /// Use this when the download URL is a cross-origin redirect target (for
+    /// example `UrlInfo::final_url` from a prefetch of another URL): the
+    /// credentials belong to the upstream URL the caller was configured for,
+    /// not to the target. Without a pinned origin the first request URL's
+    /// origin is assumed, which would hand credentials to the cross-origin
+    /// target.
+    ///
+    /// # Errors
+    /// Returns [`BuildClientError`] if the underlying HTTP client cannot be
+    /// built (invalid proxy, TLS setup failure, etc.), or if certificate
+    /// validation was disabled while the `reqwest-tls` feature is off.
+    pub fn new_with_credential_origin(
+        option: FastDownPullerOptions<'_>,
+        origin: &Url,
+    ) -> Result<Self, BuildClientError> {
+        Self::from_options(option, Some(origin.clone()))
+    }
+
+    fn from_options(
+        option: FastDownPullerOptions<'_>,
+        credential_origin: Option<Url>,
+    ) -> Result<Self, BuildClientError> {
         let turn = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let available_ips = option.available_ips;
         let local_addr = next_local_addr(&available_ips, &turn);
-        let client = build_client(
+        let client = build_client_inner(
             option.headers.as_ref().clone(),
             option.proxy,
             option.accept_invalid_certs,
@@ -402,6 +593,7 @@ impl FastDownPuller {
             local_addr,
             option.max_redirects,
             option.connect_timeout,
+            credential_origin.as_ref(),
         )?;
         let url = Arc::new(option.url);
         Ok(Self {
@@ -417,7 +609,40 @@ impl FastDownPuller {
             turn,
             max_redirects: option.max_redirects,
             connect_timeout: option.connect_timeout,
+            credential_origin,
         })
+    }
+
+    /// Pin the origin the configured credentials and initial `Referer` belong
+    /// to, rebuilding the HTTP client with that origin bound.
+    ///
+    /// [`new`](Self::new) leaves the origin unset, so credentials are bound to
+    /// the download URL's own origin. When the download URL is a cross-origin
+    /// redirect target (for example `UrlInfo::final_url` resolved by a prefetch
+    /// of the original URL), call this with the original URL so a request to
+    /// the target is treated as cross-origin and does not receive the
+    /// credentials. The setting is preserved by `Clone`.
+    ///
+    /// # Errors
+    /// Returns [`BuildClientError`] if the underlying HTTP client cannot be
+    /// rebuilt (invalid proxy, TLS setup failure, etc.), or if certificate
+    /// validation was disabled while the `reqwest-tls` feature is off.
+    pub fn with_credential_origin(mut self, origin: &Url) -> Result<Self, BuildClientError> {
+        let local_addr = next_local_addr(&self.available_ips, &self.turn);
+        let client = build_client_inner(
+            self.headers.as_ref().clone(),
+            self.proxy.as_deref(),
+            self.accept_invalid_certs,
+            self.accept_invalid_hostnames,
+            &self.cookie_store,
+            local_addr,
+            self.max_redirects,
+            self.connect_timeout,
+            Some(origin),
+        )?;
+        self.inner = HttpPuller::new(self.url.clone(), client, self.file_id.clone());
+        self.credential_origin = Some(origin.clone());
+        Ok(self)
     }
 }
 
@@ -446,7 +671,7 @@ impl Clone for FastDownPuller {
         let turn = self.turn.clone();
         let local_addr = next_local_addr(&available_ips, &turn);
         Self {
-            inner: build_client(
+            inner: build_client_inner(
                 self.headers.as_ref().clone(),
                 self.proxy.as_deref(),
                 self.accept_invalid_certs,
@@ -455,6 +680,7 @@ impl Clone for FastDownPuller {
                 local_addr,
                 self.max_redirects,
                 self.connect_timeout,
+                self.credential_origin.as_ref(),
             )
             .map_or_else(
                 |_| self.inner.clone(),
@@ -471,6 +697,7 @@ impl Clone for FastDownPuller {
             turn,
             max_redirects: self.max_redirects,
             connect_timeout: self.connect_timeout,
+            credential_origin: self.credential_origin.clone(),
         }
     }
 }
@@ -661,6 +888,9 @@ mod tests {
             HeaderValue::from_static("https://example.com/page?token=hunter2"),
         );
         headers.insert("x-request-id", HeaderValue::from_static("visible-123"));
+        headers.insert("x-jfrog-art-api", HeaderValue::from_static("jfrog-secret"));
+        headers.insert("x-credential", HeaderValue::from_static("cred-secret"));
+        headers.insert("x-goog-credential", HeaderValue::from_static("goog-secret"));
         let mut opts = make_options(
             Url::parse("http://user:hunter2@example.com/a.bin?X-Amz-Signature=hunter2").unwrap(),
         );
@@ -669,7 +899,10 @@ mod tests {
 
         let options = format!("{opts:?}");
         assert!(
-            !options.contains("hunter2"),
+            !options.contains("hunter2")
+                && !options.contains("jfrog-secret")
+                && !options.contains("cred-secret")
+                && !options.contains("goog-secret"),
             "options Debug leaked a credential: {options}"
         );
         assert!(options.contains("authorization"), "{options}");
@@ -686,7 +919,10 @@ mod tests {
         let puller = FastDownPuller::new(opts).expect("new must succeed");
         let puller_debug = format!("{puller:?}");
         assert!(
-            !puller_debug.contains("hunter2"),
+            !puller_debug.contains("hunter2")
+                && !puller_debug.contains("jfrog-secret")
+                && !puller_debug.contains("cred-secret")
+                && !puller_debug.contains("goog-secret"),
             "puller Debug leaked a credential: {puller_debug}"
         );
         assert!(puller_debug.contains("authorization"), "{puller_debug}");
@@ -723,10 +959,6 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("x-api-key", HeaderValue::from_static("key-secret"));
         headers.insert("x-auth-token", HeaderValue::from_static("token-secret"));
-        headers.insert(
-            "proxy-authorization",
-            HeaderValue::from_static("Basic proxy-secret"),
-        );
         let first = server
             .mock("GET", "/a")
             .match_header("x-api-key", "key-secret")
@@ -780,14 +1012,16 @@ mod tests {
         headers.insert("x-api-key", HeaderValue::from_static("key-secret"));
         headers.insert("x-auth-token", HeaderValue::from_static("token-secret"));
         headers.insert("x-custom-secret", HeaderValue::from_static("secret-value"));
-        headers.insert(
-            "proxy-authorization",
-            HeaderValue::from_static("Basic proxy-secret"),
-        );
+        headers.insert("x-jfrog-art-api", HeaderValue::from_static("jfrog-secret"));
+        headers.insert("x-credential", HeaderValue::from_static("cred-secret"));
+        headers.insert("x-goog-credential", HeaderValue::from_static("goog-secret"));
         let target = format!("{}/b", second.url());
         let first_mock = first
             .mock("GET", "/a")
             .match_header("x-api-key", "key-secret")
+            .match_header("x-jfrog-art-api", "jfrog-secret")
+            .match_header("x-credential", "cred-secret")
+            .match_header("x-goog-credential", "goog-secret")
             .match_header("proxy-authorization", mockito::Matcher::Missing)
             .with_status(302)
             .with_header("location", &target)
@@ -798,6 +1032,9 @@ mod tests {
             .match_header("x-api-key", mockito::Matcher::Missing)
             .match_header("x-auth-token", mockito::Matcher::Missing)
             .match_header("x-custom-secret", mockito::Matcher::Missing)
+            .match_header("x-jfrog-art-api", mockito::Matcher::Missing)
+            .match_header("x-credential", mockito::Matcher::Missing)
+            .match_header("x-goog-credential", mockito::Matcher::Missing)
             .match_header("proxy-authorization", mockito::Matcher::Missing)
             .with_status(200)
             .with_header("content-length", "2")
@@ -880,6 +1117,141 @@ mod tests {
         start.assert_async().await;
         middle.assert_async().await;
         end.assert_async().await;
+    }
+
+    /// `Proxy-Authorization` is never forwarded as an origin request header;
+    /// silently dropping it would make a configured proxy credential appear to
+    /// work when it never reaches the proxy, so `build_client` rejects it and
+    /// points the caller at the `Proxy::Custom` URL.
+    #[test]
+    fn build_client_rejects_proxy_authorization_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "proxy-authorization",
+            HeaderValue::from_static("Basic proxy-secret"),
+        );
+        let err = build_client(
+            headers,
+            Proxy::Custom("http://127.0.0.1:1080"),
+            false,
+            false,
+            &CookieStore::new(false),
+            None,
+            10,
+            Duration::from_secs(10),
+        )
+        .expect_err("Proxy-Authorization must not be silently dropped");
+        assert!(
+            matches!(err, BuildClientError::UnsupportedHeader(_)),
+            "expected UnsupportedHeader, got {err:?}"
+        );
+        let shown = err.to_string();
+        assert!(
+            shown.contains("Proxy::Custom"),
+            "the error must explain where proxy credentials belong: {shown}"
+        );
+        assert!(
+            !shown.contains("proxy-secret"),
+            "the error must not echo the credential: {shown}"
+        );
+    }
+
+    /// Repeated managed headers are not silently truncated: multiple
+    /// `Authorization`/`Origin` values survive as repeated fields and multiple
+    /// `Cookie` values are combined with `; `.
+    #[tokio::test]
+    async fn build_client_preserves_multiple_managed_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let read = stream.read(&mut chunk).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                head.extend_from_slice(&chunk[..read]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\nconnection: close\r\n\r\nx")
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&head).to_ascii_lowercase()
+        });
+
+        let mut headers = HeaderMap::new();
+        headers.append("authorization", HeaderValue::from_static("Bearer one"));
+        headers.append("authorization", HeaderValue::from_static("Bearer two"));
+        headers.append("cookie", HeaderValue::from_static("a=1"));
+        headers.append("cookie", HeaderValue::from_static("b=2"));
+        headers.append("origin", HeaderValue::from_static("https://one.example"));
+        headers.append("origin", HeaderValue::from_static("https://two.example"));
+        headers.append("x-api-key", HeaderValue::from_static("key-one"));
+        headers.append("x-api-key", HeaderValue::from_static("key-two"));
+        let client = build_client(
+            headers,
+            Proxy::No,
+            false,
+            false,
+            &CookieStore::new(false),
+            None,
+            10,
+            Duration::from_secs(10),
+        )
+        .expect("build_client must succeed");
+        let resp = client
+            .get(Url::parse(&format!("http://{addr}/x")).unwrap(), None)
+            .send()
+            .await
+            .expect("the listener answers");
+        drop(resp);
+        let head = server.await.unwrap();
+        assert!(
+            head.contains("authorization: bearer one\r\n")
+                && head.contains("authorization: bearer two\r\n"),
+            "both Authorization values must be sent: {head}"
+        );
+        assert!(
+            head.contains("cookie: a=1; b=2\r\n"),
+            "multiple Cookie fields must be combined with `; `: {head}"
+        );
+        assert!(
+            head.contains("origin: https://one.example\r\n")
+                && head.contains("origin: https://two.example\r\n"),
+            "both Origin values must be sent: {head}"
+        );
+        assert!(
+            head.contains("x-api-key: key-one\r\n") && head.contains("x-api-key: key-two\r\n"),
+            "both sensitive header values must be sent: {head}"
+        );
+    }
+
+    /// `Referer` is a singleton header; silently keeping only its first value
+    /// would drop configuration, so a duplicate is rejected.
+    #[test]
+    fn build_client_rejects_duplicate_referer() {
+        let mut headers = HeaderMap::new();
+        headers.append("referer", HeaderValue::from_static("https://a.example/"));
+        headers.append("referer", HeaderValue::from_static("https://b.example/"));
+        let err = build_client(
+            headers,
+            Proxy::No,
+            false,
+            false,
+            &CookieStore::new(false),
+            None,
+            10,
+            Duration::from_secs(10),
+        )
+        .expect_err("duplicate Referer must not be silently truncated");
+        assert!(
+            matches!(err, BuildClientError::DuplicateHeader("referer")),
+            "expected DuplicateHeader(referer), got {err:?}"
+        );
     }
 
     #[test]
@@ -1005,8 +1377,10 @@ mod tests {
         let opts = make_options(Url::parse(&format!("http://{addr}/a.bin")).unwrap());
         let mut puller = FastDownPuller::new(opts).expect("FastDownPuller::new must succeed");
         // `pull` forwards to the inner `HttpPuller`; a reachable server makes the
-        // forwarding observable as an `Ok`.
-        let stream = FastDownPuller::pull(&mut puller, None, None).await;
+        // forwarding observable as an `Ok`. A ranged request matches the 206
+        // response the listener sends.
+        let range = 0..4u64;
+        let stream = FastDownPuller::pull(&mut puller, Some(&range), None).await;
         assert!(stream.is_ok());
     }
 
@@ -1067,6 +1441,275 @@ mod tests {
     /// The engine writes the body at the offsets `Content-Range` names, so a
     /// content coding would corrupt the output. Identity is not a default a
     /// caller may override: a `gzip` request header is replaced.
+    #[tokio::test]
+    #[allow(clippy::significant_drop_tightening)]
+    async fn store_response_cookies_disabled_store_saves_nothing() {
+        let mut server = mockito::Server::new_async().await;
+        let url = Url::parse(&format!("{}/set", server.url())).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::SET_COOKIE, HeaderValue::from_static("k=v"));
+        let store = CookieStore::new(false);
+        store.store_response_cookies(&url, &headers);
+        let needs = server
+            .mock("GET", "/needs")
+            .match_header("cookie", mockito::Matcher::Missing)
+            .with_status(200)
+            .with_header("content-length", "2")
+            .with_body("ok")
+            .create_async()
+            .await;
+        let client = build_client(
+            HeaderMap::new(),
+            Proxy::No,
+            false,
+            false,
+            &store,
+            None,
+            10,
+            Duration::from_secs(10),
+        )
+        .expect("build_client must succeed");
+        let resp = client
+            .get(
+                Url::parse(&format!("{}/needs", server.url())).unwrap(),
+                None,
+            )
+            .send()
+            .await
+            .expect("the request must succeed");
+        assert_eq!(resp.status().as_u16(), 200);
+        needs.assert_async().await;
+    }
+
+    #[cfg(feature = "cookie-store")]
+    #[tokio::test]
+    #[allow(clippy::significant_drop_tightening)]
+    async fn store_response_cookies_seeds_an_enabled_store() {
+        let mut server = mockito::Server::new_async().await;
+        let url = Url::parse(&format!("{}/set", server.url())).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.append(header::SET_COOKIE, HeaderValue::from_static("a=1; Path=/"));
+        headers.append(header::SET_COOKIE, HeaderValue::from_static("b=2; Path=/"));
+        let store = CookieStore::new(true);
+        store.store_response_cookies(&url, &headers);
+        let needs = server
+            .mock("GET", "/needs")
+            .match_header(
+                "cookie",
+                mockito::Matcher::Regex(r"^(?:a=1; b=2|b=2; a=1)$".to_string()),
+            )
+            .with_status(200)
+            .with_header("content-length", "2")
+            .with_body("ok")
+            .create_async()
+            .await;
+        let client = build_client(
+            HeaderMap::new(),
+            Proxy::No,
+            false,
+            false,
+            &store,
+            None,
+            10,
+            Duration::from_secs(10),
+        )
+        .expect("build_client must succeed");
+        let resp = client
+            .get(
+                Url::parse(&format!("{}/needs", server.url())).unwrap(),
+                None,
+            )
+            .send()
+            .await
+            .expect("the request must succeed");
+        assert_eq!(resp.status().as_u16(), 200);
+        needs.assert_async().await;
+    }
+
+    /// A custom `Host` is kept on same-origin redirects and is not replayed to
+    /// a cross-origin target (where the target's own host must be used).
+    #[tokio::test]
+    #[allow(clippy::significant_drop_tightening)]
+    async fn build_client_manages_host_header_per_origin() {
+        // Same-origin: both hops keep the configured Host.
+        let mut same = mockito::Server::new_async().await;
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("custom.example"));
+        let same_first = same
+            .mock("GET", "/a")
+            .match_header("host", "custom.example")
+            .with_status(302)
+            .with_header("location", "/b")
+            .create_async()
+            .await;
+        let same_dst = same
+            .mock("GET", "/b")
+            .match_header("host", "custom.example")
+            .with_status(200)
+            .with_header("content-length", "2")
+            .with_body("ok")
+            .create_async()
+            .await;
+        let client = build_client(
+            headers.clone(),
+            Proxy::No,
+            false,
+            false,
+            &CookieStore::new(false),
+            None,
+            10,
+            Duration::from_secs(10),
+        )
+        .expect("build_client must succeed");
+        let resp = client
+            .get(Url::parse(&format!("{}/a", same.url())).unwrap(), None)
+            .send()
+            .await
+            .expect("same-origin redirect must succeed");
+        assert_eq!(resp.status().as_u16(), 200);
+        same_first.assert_async().await;
+        same_dst.assert_async().await;
+
+        // Cross-origin: the first hop gets the configured Host, the target gets
+        // its own host instead of the old one.
+        let mut first = mockito::Server::new_async().await;
+        let mut second = mockito::Server::new_async().await;
+        let target_url = Url::parse(&format!("{}/b", second.url())).unwrap();
+        let target_host = target_url
+            .host_str()
+            .map(|host| {
+                target_url
+                    .port()
+                    .map_or_else(|| host.to_string(), |port| format!("{host}:{port}"))
+            })
+            .expect("the mock server URL has a host");
+        let target = format!("{}/b", second.url());
+        let first_mock = first
+            .mock("GET", "/a")
+            .match_header("host", "custom.example")
+            .with_status(302)
+            .with_header("location", &target)
+            .create_async()
+            .await;
+        let dst = second
+            .mock("GET", "/b")
+            .match_header("host", target_host.as_str())
+            .with_status(200)
+            .with_header("content-length", "2")
+            .with_body("ok")
+            .create_async()
+            .await;
+        let client = build_client(
+            headers,
+            Proxy::No,
+            false,
+            false,
+            &CookieStore::new(false),
+            None,
+            10,
+            Duration::from_secs(10),
+        )
+        .expect("build_client must succeed");
+        let resp = client
+            .get(Url::parse(&format!("{}/a", first.url())).unwrap(), None)
+            .send()
+            .await
+            .expect("cross-origin redirect must use the target host");
+        assert_eq!(resp.status().as_u16(), 200);
+        first_mock.assert_async().await;
+        dst.assert_async().await;
+    }
+
+    #[test]
+    fn build_client_rejects_body_framing_headers() {
+        for name in ["content-length", "transfer-encoding"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, HeaderValue::from_static("10"));
+            let err = build_client(
+                headers,
+                Proxy::No,
+                false,
+                false,
+                &CookieStore::new(false),
+                None,
+                10,
+                Duration::from_secs(10),
+            )
+            .expect_err("a framing header must be refused for a bodyless GET");
+            assert!(
+                matches!(err, BuildClientError::UnsupportedHeader(_)),
+                "expected UnsupportedHeader for {name}, got {err:?}"
+            );
+        }
+    }
+
+    /// A puller whose URL is a cross-origin redirect target must not send the
+    /// configured credentials when the credential origin names the original
+    /// source origin; it must send them when the URL is same-origin. `Clone`
+    /// preserves the pinned origin.
+    #[tokio::test]
+    #[allow(clippy::significant_drop_tightening)]
+    async fn fast_down_puller_with_credential_origin_guards_cross_origin() {
+        fn secret_headers() -> Arc<HeaderMap> {
+            let mut headers = HeaderMap::new();
+            headers.insert("authorization", HeaderValue::from_static("Bearer secret"));
+            headers.insert("x-api-key", HeaderValue::from_static("key-secret"));
+            Arc::new(headers)
+        }
+
+        // Cross-origin: URL is the target server, credentials belong to another
+        // origin, so no sensitive header is sent. The clone keeps the origin.
+        let mut target = mockito::Server::new_async().await;
+        let target_dst = target
+            .mock("GET", "/final")
+            .match_header("authorization", mockito::Matcher::Missing)
+            .match_header("x-api-key", mockito::Matcher::Missing)
+            .with_status(200)
+            .with_header("content-length", "2")
+            .with_body("ok")
+            .expect(2)
+            .create_async()
+            .await;
+        let mut opts = make_options(Url::parse(&format!("{}/final", target.url())).unwrap());
+        opts.headers = secret_headers();
+        let origin = Url::parse("https://original.example/start").unwrap();
+        let puller = FastDownPuller::new_with_credential_origin(opts, &origin)
+            .expect("new_with_credential_origin must succeed");
+        let cloned = puller.clone();
+        for mut puller in [puller, cloned] {
+            let stream = FastDownPuller::pull(&mut puller, None, None)
+                .await
+                .expect("cross-origin pull must skip sensitive headers");
+            drop(stream);
+        }
+        target_dst.assert_async().await;
+
+        // Same-origin: credential origin is the target's own origin, so the
+        // headers are sent (also after a chainable `with_credential_origin`).
+        let mut same = mockito::Server::new_async().await;
+        let same_dst = same
+            .mock("GET", "/final")
+            .match_header("authorization", "Bearer secret")
+            .match_header("x-api-key", "key-secret")
+            .with_status(200)
+            .with_header("content-length", "2")
+            .with_body("ok")
+            .create_async()
+            .await;
+        let same_origin = Url::parse(&format!("{}/start", same.url())).unwrap();
+        let mut opts = make_options(Url::parse(&format!("{}/final", same.url())).unwrap());
+        opts.headers = secret_headers();
+        let mut puller = FastDownPuller::new(opts)
+            .expect("new must succeed")
+            .with_credential_origin(&same_origin)
+            .expect("with_credential_origin must succeed");
+        let stream = FastDownPuller::pull(&mut puller, None, None)
+            .await
+            .expect("same-origin pull must send sensitive headers");
+        drop(stream);
+        same_dst.assert_async().await;
+    }
+
     #[tokio::test]
     #[allow(clippy::significant_drop_tightening)]
     async fn build_client_forces_the_identity_encoding() {

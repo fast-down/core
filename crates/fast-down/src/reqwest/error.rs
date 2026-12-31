@@ -34,6 +34,15 @@ pub enum BuildClientError {
     /// The configuration needs a feature that was not compiled in.
     #[error("{0}")]
     MissingFeature(&'static str),
+    /// A singleton request header was configured more than once.
+    #[error("duplicate `{0}` request header is not supported")]
+    DuplicateHeader(&'static str),
+    /// A request header cannot be honored by this client.
+    #[error("{0}")]
+    UnsupportedHeader(&'static str),
+    /// A combined header value could not be represented as an HTTP header value.
+    #[error("invalid `{0}` request header value")]
+    InvalidHeader(&'static str),
 }
 
 /// A transport-level failure from the underlying HTTP client.
@@ -156,17 +165,16 @@ fn header_summary(headers: &reqwest::header::HeaderMap) -> String {
         .join(", ")
 }
 
-/// Hide the query (which commonly carries a signature) of a `Location` header.
+/// Hide the query (which commonly carries a signature) and any userinfo of a
+/// `Location` header. Relative and scheme-relative locations (such as
+/// `//user:password@host/path?x=1`) are resolved against a placeholder base
+/// first so their userinfo and query are redacted the same way as an absolute
+/// URL.
 fn redact_location(location: &str) -> String {
-    Url::parse(location).map_or_else(
-        |_| {
-            location.split_once('?').map_or_else(
-                || location.to_string(),
-                |(before, _)| format!("{before}?<redacted>"),
-            )
-        },
-        |url| redacted_url(&url),
-    )
+    let parsed = Url::parse(location).or_else(|_| {
+        Url::parse("https://placeholder.invalid/").and_then(|base| base.join(location))
+    });
+    parsed.map_or_else(|_| "<redacted>".to_string(), |url| redacted_url(&url))
 }
 
 /// Most bytes of an error body read by [`StatusCodeError::body`].
@@ -237,7 +245,13 @@ impl StatusCodeError {
     /// at [`MAX_ERROR_BODY`] bytes. On timeout the bytes read so far are
     /// returned. An empty chunk ends the read instead of spinning.
     pub async fn body_with_timeout(mut self, timeout: Duration) -> Vec<u8> {
-        let deadline = (!timeout.is_zero()).then(|| tokio::time::Instant::now() + timeout);
+        // `Duration::MAX` and other huge values overflow `Instant + Duration`;
+        // treat an overflowing deadline as unbounded instead of panicking.
+        let deadline = if timeout.is_zero() {
+            None
+        } else {
+            tokio::time::Instant::now().checked_add(timeout)
+        };
         let mut body = Vec::new();
         while body.len() < MAX_ERROR_BODY {
             let chunk = match deadline {
@@ -355,6 +369,26 @@ mod tests {
         )
     }
 
+    /// A scheme-relative `Location` with embedded userinfo must not leak the
+    /// credentials even though `Url::parse` alone rejects it.
+    #[test]
+    fn redact_location_hides_scheme_relative_userinfo_and_query() {
+        let shown = redact_location("//user:hunter2@cdn.example.com/path?signature=hunter2");
+        assert!(
+            !shown.contains("user") && !shown.contains("hunter2"),
+            "scheme-relative Location leaked credentials: {shown}"
+        );
+        assert!(shown.contains("cdn.example.com/path"), "{shown}");
+        assert!(shown.contains("signature=<redacted>"), "{shown}");
+
+        let relative = redact_location("/next?token=hunter2");
+        assert!(
+            !relative.contains("hunter2"),
+            "relative Location leaked its query: {relative}"
+        );
+        assert!(relative.contains("token=<redacted>"), "{relative}");
+    }
+
     #[tokio::test]
     async fn test_error_handling() {
         let mut server = mockito::Server::new_async().await;
@@ -468,6 +502,45 @@ mod tests {
         assert!(
             debug.contains("token=<redacted>"),
             "the query parameter name must stay visible while its value is hidden: {debug}"
+        );
+    }
+
+    /// Newly covered credential header names (`X-JFrog-Art-Api`, `X-Credential`,
+    /// `X-Goog-Credential`) must be masked in `StatusCodeError` output too.
+    #[tokio::test]
+    async fn status_code_error_redacts_credential_headers() {
+        let mut server = mockito::Server::new_async().await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let _mock = server
+            .mock("GET", "/denied")
+            .with_status(403)
+            .with_header("x-jfrog-art-api", "jfrog-secret")
+            .with_header("x-credential", "cred-secret")
+            .with_header("x-goog-credential", "goog-secret")
+            .with_header("x-reason", "upstream down")
+            .create_async()
+            .await;
+        let url = Url::parse(&format!("{}/denied", server.url())).unwrap();
+        let (err, _) = client
+            .prefetch(url, options())
+            .await
+            .expect_err("403 must fail");
+        let shown = err.to_string();
+        for secret in ["jfrog-secret", "cred-secret", "goog-secret"] {
+            assert!(
+                !shown.contains(secret),
+                "StatusCodeError Display leaked {secret}: {shown}"
+            );
+        }
+        for name in ["x-jfrog-art-api", "x-credential", "x-goog-credential"] {
+            assert!(
+                shown.contains(&format!("{name}: <redacted>")),
+                "credential header {name} must be masked: {shown}"
+            );
+        }
+        assert!(
+            shown.contains("x-reason: upstream down"),
+            "non-sensitive headers stay diagnosable: {shown}"
         );
     }
 
@@ -669,6 +742,30 @@ mod tests {
             matches!(err, HttpError::UnexpectedStatus { status: 206, .. }),
             "expected UnexpectedStatus(206), got {err:?}"
         );
+    }
+
+    /// `Duration::MAX` overflows `Instant + Duration`; the body read must treat
+    /// it as unbounded instead of panicking.
+    #[tokio::test]
+    async fn status_code_error_body_accepts_overflowing_timeout() {
+        let mut server = mockito::Server::new_async().await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let _mock = server
+            .mock("GET", "/boom")
+            .with_status(500)
+            .with_body("boom")
+            .create_async()
+            .await;
+        let url = Url::parse(&format!("{}/boom", server.url())).unwrap();
+        let (err, _) = client
+            .prefetch(url, options())
+            .await
+            .expect_err("500 must fail");
+        let HttpError::Request(ReqwestResponseError::StatusCode(resp)) = err else {
+            panic!("expected a status code error, got {err:?}");
+        };
+        let body = resp.body_with_timeout(Duration::MAX).await;
+        assert_eq!(body, b"boom");
     }
 
     /// A failed response whose body stalls after the headers must not hang the

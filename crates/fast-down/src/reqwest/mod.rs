@@ -27,6 +27,7 @@ use reqwest::{
 };
 use std::{
     borrow::Cow,
+    sync::OnceLock,
     time::{Duration, SystemTime},
 };
 use url::Url;
@@ -64,6 +65,15 @@ impl HttpClient for Client {
     type RequestBuilder = RequestBuilder;
     fn get(&self, url: Url, range: Option<ProgressEntry>) -> Self::RequestBuilder {
         let mut req = self.get(url);
+        // The `HttpClient` contract requires the response body to be the
+        // resource's own bytes at the requested offsets. Request `identity`
+        // explicitly; `RequestBuilder::header` appends to the request headers,
+        // which prevents reqwest from applying a conflicting default
+        // `Accept-Encoding` later.
+        req = req.header(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
         if let Some(value) = range.as_ref().and_then(range_header) {
             req = req.header(header::RANGE, value);
         }
@@ -170,8 +180,29 @@ pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
 ///
 /// Covers the standard authentication/cookie headers, common custom API
 /// key/token headers, and any header whose name mentions a credential-shaped
-/// word. Header names are matched case-insensitively.
-pub(crate) fn is_sensitive_header(name: &str) -> bool {
+/// word (for example `cookie`, `token`, `secret`, `auth`, `key`, `session`,
+/// `password`, `credential`, or `jwt`). Header names are matched
+/// case-insensitively. Diagnostic headers such as `X-Request-Id`, `X-Reason`,
+/// and `X-Api-Version` are not treated as credentials.
+///
+/// This function is the single source of truth for credential-header detection
+/// across the crate (and callers such as `fast-down-api` that need the same
+/// rule); use it instead of keeping a local copy of the pattern list.
+///
+/// # Examples
+///
+/// ```
+/// use fast_down::reqwest::is_sensitive_header;
+///
+/// assert!(is_sensitive_header("Authorization"));
+/// assert!(is_sensitive_header("X-Cookie"));
+/// assert!(is_sensitive_header("X-Api-Key"));
+/// assert!(is_sensitive_header("X-JFrog-Art-Api"));
+/// assert!(!is_sensitive_header("X-Request-Id"));
+/// assert!(!is_sensitive_header("X-Api-Version"));
+/// ```
+#[must_use]
+pub fn is_sensitive_header(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     matches!(
         name.as_str(),
@@ -181,17 +212,29 @@ pub(crate) fn is_sensitive_header(name: &str) -> bool {
             | "set-cookie"
             | "x-api-key"
             | "x-auth-token"
-    ) || [
-        "token",
-        "secret",
-        "auth",
-        "key",
-        "signature",
-        "session",
-        "password",
-    ]
-    .iter()
-    .any(|needle| name.contains(needle))
+            | "x-jfrog-art-api"
+            | "api-key"
+            | "apikey"
+            | "api"
+    ) || name.ends_with("-api")
+        || [
+            "cookie",
+            "token",
+            "secret",
+            "auth",
+            "key",
+            "signature",
+            "session",
+            "password",
+            "passwd",
+            "pwd",
+            "credential",
+            "jwt",
+            "api-key",
+            "apikey",
+        ]
+        .iter()
+        .any(|needle| name.contains(needle))
 }
 
 /// A configured `Referer` rendered for logs, without its query values or
@@ -200,8 +243,58 @@ fn redacted_referer(value: &str) -> String {
     Url::parse(value).map_or_else(|_| "<redacted>".to_string(), |url| redacted_url(&url))
 }
 
+/// Where a redirect hop's `Referer` is computed from.
+///
+/// A configured initial `Referer` that belongs to the credential origin must
+/// be dropped for good once the chain leaves that origin; it must never fall
+/// back to the chain-start URL, which would leak that URL to a third party.
+/// Only a genuinely unconfigured referer falls back to the chain start.
+#[derive(Clone, Debug)]
+enum RefererSource {
+    /// A caller-configured initial `Referer` URL; used while hops stay on the
+    /// credential origin.
+    Configured(Url),
+    /// No configured `Referer`: compute the next hop's referrer from the chain
+    /// start URL.
+    ChainStart,
+    /// The configured `Referer` was discarded on leaving its origin; later
+    /// hops send no `Referer` at all.
+    Dropped,
+}
+
+/// The scheme/host/port identity of the origin the configured credentials
+/// belong to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OriginKey {
+    scheme: String,
+    host: Option<String>,
+    port: Option<u16>,
+}
+
+impl OriginKey {
+    fn from_url(url: &Url) -> Self {
+        Self {
+            scheme: url.scheme().to_ascii_lowercase(),
+            host: url.host_str().map(str::to_ascii_lowercase),
+            port: url.port_or_known_default(),
+        }
+    }
+}
+
 /// A [`reqwest::Client`] wrapper that handles HTTP redirects manually,
 /// respecting the `Referrer-Policy` header and RFC 9110 §15.4 redirect rules.
+///
+/// # Inner client default headers
+///
+/// `SmartRedirectClient` only manages the headers passed to [`new`](Self::new)
+/// and [`with_sensitive_headers`](Self::with_sensitive_headers). Any default
+/// header configured on the inner `reqwest::Client` is applied by reqwest on
+/// **every** hop, including cross-origin redirects, and is not inspected or
+/// stripped here. Do not put credentials (`Authorization`, `Cookie`, API keys,
+/// …) in the inner client's default headers; build the client with
+/// `build_client` (feature `fast-puller`) or pass those headers through
+/// [`new`](Self::new) / [`with_sensitive_headers`](Self::with_sensitive_headers)
+/// instead.
 #[derive(Clone)]
 pub struct SmartRedirectClient {
     client: Client,
@@ -209,15 +302,26 @@ pub struct SmartRedirectClient {
     referrer_policy: Option<ReferrerPolicy>,
     /// Per RFC 9110 §15.4 item 2.5, resource-specific headers that are dropped
     /// as soon as the redirect chain leaves the origin they were configured for.
-    origin: Option<HeaderValue>,
-    authorization: Option<HeaderValue>,
-    cookie: Option<HeaderValue>,
+    origin: HeaderMap,
+    authorization: HeaderMap,
+    cookie: HeaderMap,
+    /// A caller-configured `Host` header, managed like the other origin-bound
+    /// headers: kept on the configured origin and same-origin hops, dropped
+    /// permanently by the first cross-origin hop. reqwest would otherwise keep
+    /// it in its default headers and send the old virtual host to every hop.
+    host: HeaderMap,
     /// Additional credential-bearing headers extracted from the inner client's
     /// default headers (`X-Api-Key`, `X-Auth-Token`, …). Managed like
     /// `authorization`/`cookie`: sent only while the chain stays on the initial
     /// origin, dropped permanently by the first cross-origin hop.
     sensitive_headers: Option<HeaderMap>,
     max_redirects: usize,
+    /// Origin the configured credentials belong to. Bound to the first request
+    /// URL unless set explicitly with [`with_credential_origin`](Self::with_credential_origin),
+    /// so a later request to another origin (for example a probe sent directly
+    /// to a cross-origin redirect target) does not receive credentials that the
+    /// original chain had already stripped.
+    credential_origin: OnceLock<OriginKey>,
 }
 
 impl std::fmt::Debug for SmartRedirectClient {
@@ -239,12 +343,13 @@ impl std::fmt::Debug for SmartRedirectClient {
                 }),
             )
             .field("referrer_policy", &self.referrer_policy)
-            .field("origin", &self.origin.as_ref().map(|_| "<redacted>"))
+            .field("origin", &(!self.origin.is_empty()).then_some("<redacted>"))
             .field(
                 "authorization",
-                &self.authorization.as_ref().map(|_| "<redacted>"),
+                &(!self.authorization.is_empty()).then_some("<redacted>"),
             )
-            .field("cookie", &self.cookie.as_ref().map(|_| "<redacted>"))
+            .field("cookie", &(!self.cookie.is_empty()).then_some("<redacted>"))
+            .field("host", &(!self.host.is_empty()).then_some("<managed>"))
             .field(
                 "sensitive_headers",
                 &self.sensitive_headers.as_ref().map(|headers| {
@@ -255,6 +360,7 @@ impl std::fmt::Debug for SmartRedirectClient {
                 }),
             )
             .field("max_redirects", &self.max_redirects)
+            .field("credential_origin", &self.credential_origin.get())
             .finish()
     }
 }
@@ -265,6 +371,11 @@ impl SmartRedirectClient {
     /// * `client` — the underlying client. **Must** be built with
     ///   `redirect(reqwest::redirect::Policy::none())`, otherwise the manual
     ///   redirect logic here conflicts with reqwest's own auto-follow.
+    ///   **Must not** carry credentials in its default headers: reqwest
+    ///   re-applies default headers on every hop, including cross-origin ones,
+    ///   and this wrapper cannot strip them. Prefer `build_client` (feature
+    ///   `fast-puller`) or pass credential headers through this constructor and
+    ///   [`with_sensitive_headers`](Self::with_sensitive_headers).
     /// * `initial_referer` — the `Referer` sent on the first request.
     /// * `referrer_policy` — the policy applied when no `Referrer-Policy`
     ///   header is present on a response; per-hop headers override it.
@@ -273,8 +384,13 @@ impl SmartRedirectClient {
     ///   another origin drops them (RFC 9110 §15.4).
     /// * `max_redirects` — the maximum number of redirects to follow before
     ///   failing with a `StatusCode` error.
+    ///
+    /// The credentials are bound to the origin of the first URL passed to
+    /// [`HttpClient::get`] unless [`with_credential_origin`](Self::with_credential_origin)
+    /// sets it explicitly. A request to another origin never receives them
+    /// (nor the configured initial `Referer`).
     #[must_use]
-    pub const fn new(
+    pub fn new(
         client: Client,
         initial_referer: Option<HeaderValue>,
         referrer_policy: Option<ReferrerPolicy>,
@@ -283,16 +399,78 @@ impl SmartRedirectClient {
         cookie: Option<HeaderValue>,
         max_redirects: usize,
     ) -> Self {
+        let mut origin_headers = HeaderMap::new();
+        if let Some(value) = origin {
+            origin_headers.insert(header::ORIGIN, value);
+        }
+        let mut authorization_headers = HeaderMap::new();
+        if let Some(value) = authorization {
+            authorization_headers.insert(header::AUTHORIZATION, value);
+        }
+        let mut cookie_headers = HeaderMap::new();
+        if let Some(value) = cookie {
+            cookie_headers.insert(header::COOKIE, value);
+        }
         Self {
             client,
             initial_referer,
             referrer_policy,
-            origin,
-            authorization,
-            cookie,
+            origin: origin_headers,
+            authorization: authorization_headers,
+            cookie: cookie_headers,
+            host: HeaderMap::new(),
             sensitive_headers: None,
             max_redirects,
+            credential_origin: OnceLock::new(),
         }
+    }
+
+    /// Pin the origin the configured credentials and initial `Referer` belong
+    /// to.
+    ///
+    /// Without this, the origin of the first request URL is used. Setting it
+    /// explicitly lets a client be built for a redirect target while still
+    /// knowing the origin the credentials were configured for — for example
+    /// after a prefetch resolved `UrlInfo::final_url` on another origin, the
+    /// caller passes the original request URL here so a direct request to the
+    /// target does not receive the credentials. `build_client` returns a
+    /// `SmartRedirectClient`, so callers can chain this method on its result.
+    #[must_use]
+    pub fn with_credential_origin(mut self, url: &Url) -> Self {
+        // Replace any previously bound origin: the caller may be overriding a
+        // value initialized by an earlier request or copied by `clone`.
+        self.credential_origin = OnceLock::from(OriginKey::from_url(url));
+        self
+    }
+
+    /// Replace the resource-specific headers (`Origin`, `Authorization`,
+    /// `Cookie`) with multi-valued maps, preserving repeated fields.
+    #[cfg(feature = "fast-puller")]
+    #[must_use]
+    pub(crate) fn with_credential_headers(
+        mut self,
+        origin: HeaderMap,
+        authorization: HeaderMap,
+        cookie: HeaderMap,
+    ) -> Self {
+        self.origin = origin;
+        self.authorization = authorization;
+        self.cookie = cookie;
+        self
+    }
+
+    /// Attach an origin-bound `Host` header map extracted from the inner
+    /// client's default headers.
+    ///
+    /// `Host` is singletons in HTTP and reqwest would replay a default `Host`
+    /// on every redirect hop, sending the original virtual host to a
+    /// cross-origin target. `build_client` extracts it and calls this so the
+    /// header is sent only while the chain stays on its configured origin.
+    #[cfg(feature = "fast-puller")]
+    #[must_use]
+    pub(crate) fn with_host_header(mut self, host: HeaderMap) -> Self {
+        self.host = host;
+        self
     }
 
     /// Attach additional credential-bearing request headers managed with the
@@ -300,9 +478,9 @@ impl SmartRedirectClient {
     ///
     /// These headers are sent on the first request and on same-origin redirects,
     /// and are dropped permanently by the first cross-origin redirect.
-    /// [`build_client`](crate::fast_puller::build_client) uses this to move headers
-    /// such as `X-Api-Key` / `X-Auth-Token` out of the inner client's default
-    /// headers, where reqwest would otherwise resend them across origins.
+    /// `build_client` uses this to move headers such as `X-Api-Key` /
+    /// `X-Auth-Token` out of the inner client's default headers, where reqwest
+    /// would otherwise resend them across origins.
     /// `Proxy-Authorization` is never attached as an origin request header.
     #[must_use]
     pub fn with_sensitive_headers(mut self, headers: &HeaderMap) -> Self {
@@ -323,20 +501,43 @@ impl HttpClient for SmartRedirectClient {
 
     fn get(&self, url: Url, range: Option<ProgressEntry>) -> Self::RequestBuilder {
         let chain_start = url.clone();
+        let bound_origin = self
+            .credential_origin
+            .get_or_init(|| OriginKey::from_url(&url));
+        let same_origin = *bound_origin == OriginKey::from_url(&url);
+        let referer_source = if !same_origin && self.initial_referer.is_some() {
+            // The configured referer belongs to the credential origin, not this
+            // request's origin: never send it and never fall back to the
+            // chain-start URL on a later hop.
+            RefererSource::Dropped
+        } else {
+            self.initial_referer
+                .as_ref()
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| Url::parse(value).ok())
+                .map_or(RefererSource::ChainStart, RefererSource::Configured)
+        };
         ManualRedirectRequestBuilder {
             client: self.client.clone(),
             url,
             chain_start,
+            bound_origin: bound_origin.clone(),
             range,
-            next_referer: self.initial_referer.clone(),
+            next_referer: if same_origin {
+                self.initial_referer.clone()
+            } else {
+                None
+            },
+            referer_source,
             referrer_policy: self.referrer_policy,
             origin: self.origin.clone(),
             authorization: self.authorization.clone(),
             cookie: self.cookie.clone(),
+            host: self.host.clone(),
             sensitive_headers: self.sensitive_headers.clone(),
             max_redirects: self.max_redirects,
             redirect_count: 0,
-            send_credentials: true,
+            send_credentials: same_origin,
         }
     }
 }
@@ -358,14 +559,23 @@ pub struct ManualRedirectRequestBuilder {
     /// it: the referrer is the document that started the request, not the hop
     /// before it, so an intermediate (often signed) URL is never forwarded.
     chain_start: Url,
+    /// Origin the configured credentials belong to.
+    bound_origin: OriginKey,
     range: Option<ProgressEntry>,
     next_referer: Option<HeaderValue>,
+    /// Where the next hop's referrer source comes from. A configured referer
+    /// becomes [`RefererSource::Dropped`] on crossing off its origin; it never
+    /// falls back to `chain_start`.
+    referer_source: RefererSource,
     referrer_policy: Option<ReferrerPolicy>,
     /// Resource-specific headers injected on the first hop and dropped as soon
     /// as a redirect leaves the initial origin.
-    origin: Option<HeaderValue>,
-    authorization: Option<HeaderValue>,
-    cookie: Option<HeaderValue>,
+    origin: HeaderMap,
+    authorization: HeaderMap,
+    cookie: HeaderMap,
+    /// A caller-configured `Host` header, sent only while the chain stays on
+    /// the origin it was configured for.
+    host: HeaderMap,
     /// Additional credential-bearing headers managed like `authorization` and
     /// `cookie`; dropped permanently by the first cross-origin redirect.
     sensitive_headers: Option<HeaderMap>,
@@ -378,13 +588,53 @@ pub struct ManualRedirectRequestBuilder {
     send_credentials: bool,
 }
 
+impl ManualRedirectRequestBuilder {
+    /// Attach the origin-scoped headers (`Origin`, `Authorization`, `Cookie`,
+    /// a configured `Host`, and extra sensitive headers) while the chain still
+    /// belongs to its configured origin.
+    fn apply_managed_headers(&self, mut req: RequestBuilder) -> RequestBuilder {
+        if !self.send_credentials {
+            return req;
+        }
+        for (name, value) in &self.origin {
+            req = req.header(name, value);
+        }
+        for (name, value) in &self.authorization {
+            req = req.header(name, value);
+        }
+        for (name, value) in &self.cookie {
+            req = req.header(name, value);
+        }
+        for (name, value) in &self.host {
+            req = req.header(name, value);
+        }
+        if let Some(sensitive_headers) = &self.sensitive_headers {
+            for (name, value) in sensitive_headers {
+                if name.as_str() == "proxy-authorization" {
+                    continue;
+                }
+                req = req.header(name, value);
+            }
+        }
+        req
+    }
+}
+
 impl HttpRequestBuilder for ManualRedirectRequestBuilder {
     type Response = Response;
     type RequestError = ReqwestResponseError;
 
     async fn send(mut self) -> PullResult<Response, Self::RequestError> {
         loop {
-            let mut req = self.client.get(self.url.clone());
+            let mut req = self
+                .client
+                .get(self.url.clone())
+                // Keep the downloader's byte offsets valid even when the inner
+                // client was built with decompression features.
+                .header(
+                    header::ACCEPT_ENCODING,
+                    HeaderValue::from_static("identity"),
+                );
             if let Some(value) = self.range.as_ref().and_then(range_header) {
                 req = req.header(header::RANGE, value);
             }
@@ -394,25 +644,7 @@ impl HttpRequestBuilder for ManualRedirectRequestBuilder {
             // Per RFC 9110 §15.4 item 2.5, resource-specific headers follow the
             // origin they were configured for: a same-origin redirect keeps them,
             // the first cross-origin one strips them for the rest of the chain.
-            if self.send_credentials {
-                if let Some(ref origin) = self.origin {
-                    req = req.header(header::ORIGIN, origin);
-                }
-                if let Some(ref auth) = self.authorization {
-                    req = req.header(header::AUTHORIZATION, auth);
-                }
-                if let Some(ref cookie) = self.cookie {
-                    req = req.header(header::COOKIE, cookie);
-                }
-                if let Some(sensitive_headers) = &self.sensitive_headers {
-                    for (name, value) in sensitive_headers {
-                        if name.as_str() == "proxy-authorization" {
-                            continue;
-                        }
-                        req = req.header(name, value);
-                    }
-                }
-            }
+            req = self.apply_managed_headers(req);
             let resp = req
                 .send()
                 .await
@@ -470,17 +702,36 @@ impl HttpRequestBuilder for ManualRedirectRequestBuilder {
                 self.referrer_policy = Some(p);
             }
             // The referrer is the document that started the request, so every hop
-            // is computed against the URL the chain started from, not the hop that
+            // is computed against the configured initial `Referer` (when it is a
+            // URL) or else the URL the chain started from, not the hop that
             // redirected here: an intermediate URL is often a signed one, and
             // forwarding it leaks it while making the same-origin comparison use
-            // the wrong origin.
-            self.next_referer = compute_referer(self.referrer_policy, &self.chain_start, &next_url)
-                .and_then(|s| HeaderValue::from_str(&s).ok());
+            // the wrong origin. Once the chain leaves the origin the configured
+            // referer belongs to, it is dropped for the rest of the chain rather
+            // than handed to a cross-origin target.
+            let next_same_origin = OriginKey::from_url(&next_url) == self.bound_origin;
+            let next_referer = match &self.referer_source {
+                RefererSource::Configured(configured) if next_same_origin => {
+                    compute_referer(self.referrer_policy, configured, &next_url)
+                }
+                RefererSource::Configured(_) => {
+                    // The configured referer belongs to the original origin;
+                    // never hand it to a cross-origin target. Mark it dropped
+                    // for good so a later hop does not fall back to chain_start.
+                    self.referer_source = RefererSource::Dropped;
+                    None
+                }
+                RefererSource::ChainStart => {
+                    compute_referer(self.referrer_policy, &self.chain_start, &next_url)
+                }
+                RefererSource::Dropped => None,
+            };
+            self.next_referer = next_referer.and_then(|s| HeaderValue::from_str(&s).ok());
             // The configured Origin/Authorization/Cookie belong to the origin
             // this request started on, so the first hop to another origin ends
             // their use for the whole chain -- a later hop back must not
             // resurrect them.
-            if self.send_credentials && self.url.origin() != next_url.origin() {
+            if self.send_credentials && !next_same_origin {
                 self.send_credentials = false;
             }
             self.url = next_url;
@@ -1266,6 +1517,66 @@ mod tests {
         third.assert_async().await;
     }
 
+    /// Once a configured initial `Referer` is dropped on the first cross-origin
+    /// hop, later hops must not fall back to the chain-start URL and send it to
+    /// a third party.
+    #[tokio::test]
+    async fn configured_referer_dropped_on_cross_origin_hop_stays_dropped() {
+        let mut first = mockito::Server::new_async().await;
+        let mut second = mockito::Server::new_async().await;
+        let mut third = mockito::Server::new_async().await;
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let third_url = format!("{}/step3", third.url());
+        let second_url = format!("{}/step2", second.url());
+        let start_url = format!("{}/secret-path", first.url());
+
+        let first_mock = first
+            .mock("GET", "/secret-path")
+            .match_header("referer", "https://origin.example/page")
+            .with_status(302)
+            .with_header("location", &second_url)
+            .create_async()
+            .await;
+        let second_mock = second
+            .mock("GET", "/step2")
+            .match_header("referer", mockito::Matcher::Missing)
+            .with_status(302)
+            .with_header("location", &third_url)
+            .create_async()
+            .await;
+        let third_mock = third
+            .mock("GET", "/step3")
+            .match_header("referer", mockito::Matcher::Missing)
+            .with_status(200)
+            .with_header("content-length", "2")
+            .with_body("ok")
+            .create_async()
+            .await;
+
+        let redirect_client = SmartRedirectClient::new(
+            client,
+            Some(HeaderValue::from_static("https://origin.example/page")),
+            None,
+            None,
+            None,
+            None,
+            10,
+        );
+        let resp = redirect_client
+            .get(Url::parse(&start_url).unwrap(), None)
+            .send()
+            .await
+            .expect("the two-hop cross-origin chain must be followed");
+        assert_eq!(resp.status(), StatusCode::OK);
+        first_mock.assert_async().await;
+        second_mock.assert_async().await;
+        third_mock.assert_async().await;
+    }
+
     #[tokio::test]
     async fn test_smart_redirect_injects_resource_headers() {
         let mut server = mockito::Server::new_async().await;
@@ -1548,6 +1859,455 @@ mod tests {
             .await
             .expect("ranged request across redirect must succeed");
         assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    }
+
+    #[test]
+    fn sensitive_header_patterns_cover_common_credential_headers() {
+        for name in [
+            "Authorization",
+            "Proxy-Authorization",
+            "Cookie",
+            "Set-Cookie",
+            "X-Cookie",
+            "Cookie2",
+            "Set-Cookie2",
+            "X-Api-Key",
+            "X-Auth-Token",
+            "X-JFrog-Art-Api",
+            "X-Credential",
+            "X-Goog-Credential",
+            "X-Goog-OAuth-Token",
+            "X-Jwt",
+            "X-Passwd",
+            "X-Pwd",
+            "X-Custom-Secret",
+        ] {
+            assert!(
+                is_sensitive_header(name),
+                "{name} must be treated as credential-bearing"
+            );
+        }
+        for name in ["X-Request-Id", "X-Reason", "X-Api-Version", "Content-Type"] {
+            assert!(
+                !is_sensitive_header(name),
+                "{name} is a diagnostic header and must stay visible"
+            );
+        }
+    }
+
+    /// A cross-origin redirect drops the configured credentials, and a later
+    /// request on the same client sent straight to the redirect target must not
+    /// resurrect them (nor the configured initial `Referer`).
+    #[tokio::test]
+    async fn cross_origin_redirect_credentials_are_not_resent_to_final_url() {
+        let mut first = mockito::Server::new_async().await;
+        let mut second = mockito::Server::new_async().await;
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let target = format!("{}/final", second.url());
+        let start = first
+            .mock("GET", "/start")
+            .match_header("authorization", "Bearer secret")
+            .match_header("cookie", "sid=secret")
+            .match_header("origin", "https://origin.example")
+            .match_header("x-api-key", "key-secret")
+            .match_header("referer", "https://origin.example/page")
+            .with_status(302)
+            .with_header("location", &target)
+            .create_async()
+            .await;
+        let dst = second
+            .mock("GET", "/final")
+            .match_header("authorization", mockito::Matcher::Missing)
+            .match_header("cookie", mockito::Matcher::Missing)
+            .match_header("origin", mockito::Matcher::Missing)
+            .match_header("x-api-key", mockito::Matcher::Missing)
+            .match_header("referer", mockito::Matcher::Missing)
+            .with_status(200)
+            .with_header("content-length", "2")
+            .with_body("ok")
+            .expect(2)
+            .create_async()
+            .await;
+        let mut sensitive = HeaderMap::new();
+        sensitive.insert("x-api-key", HeaderValue::from_static("key-secret"));
+        let redirect_client = SmartRedirectClient::new(
+            client,
+            Some(HeaderValue::from_static("https://origin.example/page")),
+            None,
+            Some(HeaderValue::from_static("https://origin.example")),
+            Some(HeaderValue::from_static("Bearer secret")),
+            Some(HeaderValue::from_static("sid=secret")),
+            10,
+        )
+        .with_sensitive_headers(&sensitive);
+
+        let start_url = Url::parse(&format!("{}/start", first.url())).unwrap();
+        let resp = redirect_client
+            .get(start_url, None)
+            .send()
+            .await
+            .expect("the redirect chain must complete");
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Same client, direct request to the cross-origin redirect target.
+        let final_url = Url::parse(&target).unwrap();
+        let resp = redirect_client
+            .get(final_url, None)
+            .send()
+            .await
+            .expect("the direct request to the final URL must complete");
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        start.assert_async().await;
+        dst.assert_async().await;
+    }
+
+    /// A same-origin redirect keeps the configured credentials, and a second
+    /// request to the same origin on the same client still receives them.
+    #[tokio::test]
+    async fn same_origin_redirect_and_followup_keep_credentials() {
+        let mut server = mockito::Server::new_async().await;
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let start = server
+            .mock("GET", "/a")
+            .match_header("authorization", "Bearer secret")
+            .match_header("cookie", "sid=secret")
+            .match_header("x-api-key", "key-secret")
+            .with_status(302)
+            .with_header("location", "/b")
+            .create_async()
+            .await;
+        let dst = server
+            .mock("GET", "/b")
+            .match_header("authorization", "Bearer secret")
+            .match_header("cookie", "sid=secret")
+            .match_header("x-api-key", "key-secret")
+            .with_status(200)
+            .with_header("content-length", "2")
+            .with_body("ok")
+            .expect(2)
+            .create_async()
+            .await;
+        let mut sensitive = HeaderMap::new();
+        sensitive.insert("x-api-key", HeaderValue::from_static("key-secret"));
+        let redirect_client = SmartRedirectClient::new(
+            client,
+            None,
+            None,
+            None,
+            Some(HeaderValue::from_static("Bearer secret")),
+            Some(HeaderValue::from_static("sid=secret")),
+            10,
+        )
+        .with_sensitive_headers(&sensitive);
+
+        let start_url = Url::parse(&format!("{}/a", server.url())).unwrap();
+        assert_eq!(
+            redirect_client
+                .get(start_url, None)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let dst_url = Url::parse(&format!("{}/b", server.url())).unwrap();
+        assert_eq!(
+            redirect_client
+                .get(dst_url, None)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        start.assert_async().await;
+        dst.assert_async().await;
+    }
+
+    /// An explicit credential origin keeps credentials off a request whose URL
+    /// differs from the origin they were configured for.
+    #[tokio::test]
+    async fn explicit_credential_origin_guards_another_origin() {
+        let mut server = mockito::Server::new_async().await;
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let dst = server
+            .mock("GET", "/b")
+            .match_header("authorization", mockito::Matcher::Missing)
+            .with_status(200)
+            .with_header("content-length", "2")
+            .with_body("ok")
+            .create_async()
+            .await;
+        let redirect_client = SmartRedirectClient::new(
+            client,
+            None,
+            None,
+            None,
+            Some(HeaderValue::from_static("Bearer secret")),
+            None,
+            10,
+        )
+        .with_credential_origin(&Url::parse("https://other.example/a").unwrap());
+        let url = Url::parse(&format!("{}/b", server.url())).unwrap();
+        assert_eq!(
+            redirect_client
+                .get(url, None)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        dst.assert_async().await;
+    }
+
+    /// A later `with_credential_origin` call replaces an earlier one instead of
+    /// being ignored once the origin has already been set.
+    #[tokio::test]
+    async fn chained_credential_origin_last_call_wins() {
+        let origin_a = mockito::Server::new_async().await;
+        let mut origin_b = mockito::Server::new_async().await;
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let mock_b = origin_b
+            .mock("GET", "/b")
+            .match_header("authorization", "Bearer secret")
+            .with_status(200)
+            .with_header("content-length", "2")
+            .with_body("ok")
+            .create_async()
+            .await;
+        let redirect_client = SmartRedirectClient::new(
+            client,
+            None,
+            None,
+            None,
+            Some(HeaderValue::from_static("Bearer secret")),
+            None,
+            10,
+        )
+        .with_credential_origin(&Url::parse(&origin_a.url()).unwrap())
+        .with_credential_origin(&Url::parse(&origin_b.url()).unwrap());
+        let url = Url::parse(&format!("{}/b", origin_b.url())).unwrap();
+        assert_eq!(
+            redirect_client
+                .get(url, None)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        mock_b.assert_async().await;
+    }
+
+    /// Replacing the credential origin works on a client that has already
+    /// issued a request and on a clone carrying the initialized origin.
+    #[tokio::test]
+    async fn credential_origin_can_be_replaced_after_use_and_clone() {
+        let mut server = mockito::Server::new_async().await;
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let first = server
+            .mock("GET", "/a")
+            .match_header("authorization", "Bearer secret")
+            .with_status(200)
+            .with_header("content-length", "2")
+            .with_body("ok")
+            .create_async()
+            .await;
+        let cloned = server
+            .mock("GET", "/b")
+            .match_header("authorization", mockito::Matcher::Missing)
+            .with_status(200)
+            .with_header("content-length", "2")
+            .with_body("ok")
+            .create_async()
+            .await;
+        let direct = server
+            .mock("GET", "/c")
+            .match_header("authorization", mockito::Matcher::Missing)
+            .with_status(200)
+            .with_header("content-length", "2")
+            .with_body("ok")
+            .create_async()
+            .await;
+        let used = SmartRedirectClient::new(
+            client,
+            None,
+            None,
+            None,
+            Some(HeaderValue::from_static("Bearer secret")),
+            None,
+            10,
+        );
+        let url = Url::parse(&format!("{}/a", server.url())).unwrap();
+        assert_eq!(
+            used.get(url, None).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        first.assert_async().await;
+
+        let other = Url::parse("https://other.example/a").unwrap();
+        let from_clone = used.clone().with_credential_origin(&other);
+        let url = Url::parse(&format!("{}/b", server.url())).unwrap();
+        assert_eq!(
+            from_clone.get(url, None).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        cloned.assert_async().await;
+
+        let from_used = used.with_credential_origin(&other);
+        let url = Url::parse(&format!("{}/c", server.url())).unwrap();
+        assert_eq!(
+            from_used.get(url, None).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        direct.assert_async().await;
+    }
+
+    /// A configured `Referer` remains the referrer source after a same-origin
+    /// redirect (with the policy applied to it), instead of being replaced by
+    /// the request URL.
+    #[tokio::test]
+    async fn configured_referer_is_used_as_the_redirect_source() {
+        let mut server = mockito::Server::new_async().await;
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let start = server
+            .mock("GET", "/a")
+            .match_header("referer", "http://origin.example/page")
+            .with_status(302)
+            .with_header("location", "/b")
+            .create_async()
+            .await;
+        let dst = server
+            .mock("GET", "/b")
+            .match_header("referer", "http://origin.example/page")
+            .with_status(200)
+            .with_header("content-length", "2")
+            .with_body("ok")
+            .create_async()
+            .await;
+        let redirect_client = SmartRedirectClient::new(
+            client,
+            Some(HeaderValue::from_static("http://origin.example/page")),
+            None,
+            None,
+            None,
+            None,
+            10,
+        );
+        let url = Url::parse(&format!("{}/a", server.url())).unwrap();
+        assert_eq!(
+            redirect_client
+                .get(url, None)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        start.assert_async().await;
+        dst.assert_async().await;
+    }
+
+    /// With a policy header, the redirect referer is computed from the
+    /// configured referer source, not from the request URL.
+    #[tokio::test]
+    async fn configured_referer_is_policy_filtered_on_redirect() {
+        let mut server = mockito::Server::new_async().await;
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let _start = server
+            .mock("GET", "/a")
+            .with_status(302)
+            .with_header("location", "/b")
+            .with_header("referrer-policy", "origin")
+            .create_async()
+            .await;
+        let dst = server
+            .mock("GET", "/b")
+            .match_header("referer", "https://origin.example")
+            .with_status(200)
+            .with_header("content-length", "2")
+            .with_body("ok")
+            .create_async()
+            .await;
+        let redirect_client = SmartRedirectClient::new(
+            client,
+            Some(HeaderValue::from_static("https://origin.example/page")),
+            None,
+            None,
+            None,
+            None,
+            10,
+        );
+        let url = Url::parse(&format!("{}/a", server.url())).unwrap();
+        assert_eq!(
+            redirect_client
+                .get(url, None)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        dst.assert_async().await;
+    }
+
+    /// `reqwest::Client` used directly as an `HttpClient` must request
+    /// `identity`, even when its default headers ask for a coding.
+    #[tokio::test]
+    async fn reqwest_client_http_get_forces_identity_encoding() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/identity")
+            .match_header("accept-encoding", "identity")
+            .with_status(200)
+            .with_header("content-length", "1")
+            .with_body("x")
+            .create_async()
+            .await;
+        let mut defaults = HeaderMap::new();
+        defaults.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        let client = Client::builder()
+            .no_proxy()
+            .default_headers(defaults)
+            .build()
+            .unwrap();
+        let url = Url::parse(&format!("{}/identity", server.url())).unwrap();
+        let resp = HttpClient::get(&client, url, None)
+            .send()
+            .await
+            .expect("request with identity must succeed");
+        assert_eq!(resp.status(), StatusCode::OK);
+        mock.assert_async().await;
     }
 }
 
