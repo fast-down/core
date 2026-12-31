@@ -1690,6 +1690,72 @@ async fn resume_with_the_crate_defaults_lands_next_to_the_fd() {
     );
 }
 
+/// A resumable `.fd` that lacks `ETag`/`Last-Modified` still validates against
+/// a response that carries them (a one-sided header counts as matching), so an
+/// `Auto` resume must adopt and persist those validators instead of leaving the
+/// old `.fd` without them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_auto_resume_learns_validators_missing_from_the_fd() {
+    let payload: Vec<u8> = (0..FILE_SIZE).map(|i| (i % 239) as u8).collect();
+    let (_server, url) = start_server_stalled(payload.clone(), "v1", true).await;
+    let dir = temp_dir("learn_validators");
+    let (final_path, info) = probe(&url, &dir).await;
+    let fd = final_path.with_added_extension("fd");
+    let part = fd.with_extension("part");
+    assert_eq!(info.file_id.etag.as_deref(), Some("v1"));
+    let expected_lm = info.file_id.last_modified.clone();
+    assert!(expected_lm.is_some());
+
+    let mut record = Record::new(Url::parse(&url).unwrap(), make_config(&dir));
+    record.size = info.size;
+    record.etag = None;
+    record.last_modified = None;
+    record.set_progress(vec![0..PARTIAL]);
+    record.store(&fd).await.expect("seed .fd");
+    tokio::fs::write(&part, &payload[..PARTIAL as usize])
+        .await
+        .expect("seed .part");
+
+    let (tx, rx) = create_channel();
+    let ctx = Ctx::new();
+    let ready = State::at_path(Url::parse(&url).unwrap(), fd.clone(), make_config(&dir))
+        .build(&tx)
+        .await
+        .expect("build");
+    assert!(
+        matches!(&ready.outcome, ResumeOutcome::Resumable),
+        "precondition: the old .fd without validators resumes, got {:?}",
+        ready.outcome
+    );
+    let handle = ready.start(StartMode::Auto, tx, &ctx);
+    let mut started = false;
+    while let Some(event) = next_event(&rx).await {
+        if matches!(event, Event::Start { .. }) {
+            started = true;
+            break;
+        }
+    }
+    assert!(started, "the Auto resume must reach Start");
+    ctx.cancel();
+    while next_event(&rx).await.is_some() {}
+    assert_eq!(handle.await, TerminationReason::Cancelled);
+
+    let stored = Record::load(&fd)
+        .await
+        .expect("the .fd survives the cancel");
+    assert_eq!(
+        stored.etag.as_deref(),
+        Some("v1"),
+        "the Auto resume must persist the validator the old .fd lacked"
+    );
+    assert_eq!(
+        stored.last_modified, expected_lm,
+        "the Auto resume must persist the Last-Modified the old .fd lacked"
+    );
+    assert_eq!(stored.size, info.size);
+    assert_eq!(stored.progress().to_vec(), vec![0..PARTIAL]);
+}
+
 /// A `.fd` remembers where its download was heading: resuming under the crate
 /// defaults must land the file under the recorded `filename`, not under the name
 /// the freshly probed URL would suggest.

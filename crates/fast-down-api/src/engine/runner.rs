@@ -872,15 +872,24 @@ async fn revalidate_part_after_store(
         return Ok(());
     }
     let Some(outcome) = reprobe_part(record, Some(fd_path)).await else {
-        // The part is still ready. Persist the refreshed identity only now,
-        // after the check, so a run rejected below leaves the old `.fd`
-        // identity in place.
-        if record.validate(info).is_err() {
-            record.refresh_identity(info);
-            if let Err(e) = record.store(fd_path).await {
-                let _ = tx.send(Event::StateSaveError(e));
-                return Err(TerminationReason::Failed);
-            }
+        // The part is still ready. Refresh the recorded identity to what this
+        // prefetch saw, even when the old record validated: a recorded `.fd`
+        // may lack an `ETag`/`Last-Modified` the new response carries, and
+        // `FileId::matches` treats a header present on only one side as a match.
+        // Adopting it here is what lets a later run use the stronger validator.
+        // Persist the refreshed identity only now, after the check, so a run
+        // rejected below leaves the old `.fd` identity in place; skip the disk
+        // write when nothing changed.
+        let previous_size = record.size;
+        let previous_etag = record.etag.clone();
+        let previous_last_modified = record.last_modified.clone();
+        record.refresh_identity(info);
+        let changed = record.size != previous_size
+            || record.etag != previous_etag
+            || record.last_modified != previous_last_modified;
+        if changed && let Err(e) = record.store(fd_path).await {
+            let _ = tx.send(Event::StateSaveError(e));
+            return Err(TerminationReason::Failed);
         }
         return Ok(());
     };
@@ -2820,6 +2829,65 @@ mod tests {
         assert_eq!(stored.last_modified.as_deref(), Some("new-lm"));
         assert_eq!(stored.size, 100);
         drop(target);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// A `Resumable` `.fd` that lacks an `ETag`/`Last-Modified` the current
+    /// response carries still validates (`FileId::matches` skips a header only
+    /// one side has). A ready part must still learn and persist those
+    /// validators so a later run checks the stronger identity.
+    #[tokio::test]
+    async fn a_ready_resume_learns_and_persists_validators_missing_from_the_fd() {
+        let dir =
+            std::env::temp_dir().join(format!("fd_runner_learn_validators_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let fd = dir.join("out.fd");
+        let part = crate::utils::part_path(&fd);
+        let final_path = dir.join("out.bin");
+        tokio::fs::write(&part, vec![0u8; 64]).await.unwrap();
+
+        let mut on_disk = Record::new(download_url(), PartialConfig::default());
+        on_disk.size = 100;
+        assert!(on_disk.etag.is_none() && on_disk.last_modified.is_none());
+        on_disk.set_progress(vec![0..64]);
+        on_disk.store(&fd).await.unwrap();
+
+        let mut record = on_disk.clone();
+        let mut info = one_byte_info();
+        info.size = 100;
+        info.file_id = fast_down::FileId::new(Some("learned-etag"), Some("learned-lm"));
+        let origin = PartialConfig {
+            save_dir: Some(dir.clone()),
+            ..PartialConfig::default()
+        };
+        let (tx, _rx) = create_channel();
+        let mut resuming = true;
+        let mut created = CreatedFiles::default();
+        revalidate_part_after_store(
+            StartPolicy::auto(),
+            &mut record,
+            &download_url(),
+            &origin,
+            None,
+            &info,
+            &fd,
+            &part,
+            &final_path,
+            &mut resuming,
+            &mut created,
+            &tx,
+        )
+        .await
+        .expect("the ready part keeps resuming");
+        assert!(resuming);
+        assert_eq!(record.etag.as_deref(), Some("learned-etag"));
+        assert_eq!(record.last_modified.as_deref(), Some("learned-lm"));
+        let stored = Record::load(&fd).await.unwrap();
+        assert_eq!(stored.size, 100);
+        assert_eq!(stored.etag.as_deref(), Some("learned-etag"));
+        assert_eq!(stored.last_modified.as_deref(), Some("learned-lm"));
+        assert_eq!(stored.progress().to_vec(), vec![0..64]);
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
