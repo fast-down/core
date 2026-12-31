@@ -329,7 +329,6 @@ dependencies = [
  "getifaddrs",
  "httpdate",
  "mockito",
- "parking_lot",
  "path_helper",
  "reqwest",
  "serde",

@@ -22,7 +22,6 @@ fast-pull.workspace = true
 futures.workspace = true
 async-stream = { version = "0.3", optional = true }
 httpdate = { version = "1.0", optional = true }
-parking_lot = { workspace = true, optional = true }
 path_helper = { version = "0.1", features = ["sanitize"], optional = true }
 serde = { version = "1.0.156", features = [
     "rc",
@@ -42,7 +41,6 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [features]
 http = [
-    "dep:parking_lot",
     "dep:thiserror",
     "dep:urlencoding",
     "dep:async-stream",
@@ -52,6 +50,8 @@ sanitize-filename = ["dep:path_helper"]
 serde = ["dep:serde", "url/serde"]
 getifaddrs = ["dep:getifaddrs"]
 fast-puller = ["reqwest", "reqwest/system-proxy"]
+socks = ["reqwest/socks"]
+http2 = ["reqwest/http2"]
 reqwest-tls = ["fast-puller", "reqwest/default-tls"]
 cookie-store = ["fast-puller", "reqwest/cookies"]
 
