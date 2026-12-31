@@ -46,11 +46,18 @@ pub struct Ready {
     /// The caller's original overrides, kept so a fresh start can rebuild a
     /// clean configuration with any recorded progress cleared.
     pub origin_config: PartialConfig,
-    /// The record to persist: identity refreshed, config merged. Its progress is
-    /// not the caller's to set — [`start`](Ready::start) replaces it with the
-    /// ranges read from the `.fd` at [`build`](crate::State::build) time, so
-    /// editing this field between planning and starting cannot seed the run with
-    /// bytes nothing on disk holds.
+    /// The record to persist: identity refreshed, config merged.
+    ///
+    /// The `.fd` on disk is the single authority for the persisted run. On a
+    /// resuming start, [`start`](Ready::start) re-reads it and overwrites this
+    /// record's progress, `size`, `etag`, `last_modified` and `elapsed` with
+    /// what the file records, so edits to those public fields between planning
+    /// and starting are not trusted and cannot influence the run. If the `.fd`
+    /// was modified or removed in that window, the adopted state is re-validated
+    /// and the start policy decides what happens (for example `Auto` may fall
+    /// back to a fresh download when the `.fd` is gone). A fresh start or a
+    /// fresh fallback does not re-read the old `.fd`: it rebuilds the record
+    /// from `origin_config` and the current prefetch.
     ///
     /// Its `url` is the requested URL when it identifies the recorded resource,
     /// or the recorded URL when [`ResumeOutcome::Mismatch`] carries
@@ -99,9 +106,12 @@ pub struct Ready {
     pub(crate) name: Option<RecordedName>,
     /// The progress the `.fd` held when [`build`](crate::State::build) read it,
     /// and nothing else: `None` for a fresh plan or a pair `start` will claim, so
-    /// a whole-file download never inherits ranges. [`start`](Ready::start) puts
-    /// this back into [`record`](Self::record), which keeps the public field from
-    /// being a way to inject progress no state file agrees with.
+    /// a whole-file download never inherits ranges.
+    /// [`start`](Ready::start) installs this into [`record`](Self::record), and a
+    /// resuming start then re-reads the `.fd` on disk, which remains the sole
+    /// authority for progress as well as identity, size and elapsed time.
+    /// Together this keeps the public field from being a way to inject progress
+    /// no state file agrees with.
     pub(crate) recorded_progress: Option<Vec<ProgressEntry>>,
     /// The cookie store the probe used, handed on to the run so a session the
     /// prefetch established survives into the download.
@@ -203,7 +213,8 @@ impl Ready {
     ///
     /// This mirrors [`record`](Self::record) as it stands, including any edit a
     /// caller made after [`build`](crate::State::build); [`start`](Ready::start)
-    /// still runs with the ranges the `.fd` held at build time.
+    /// does not trust those edits: it runs with the ranges the `.fd` holds,
+    /// re-reading it on a resuming start.
     #[must_use]
     pub fn progress(&self) -> &[ProgressEntry] {
         self.record

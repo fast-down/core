@@ -77,8 +77,10 @@ pub(crate) fn reconcile_cookie_store(
 /// [`State::build`], which reads the candidate (pinned or default) `.fd` at
 /// most once — a pinned `.fd` is read once before the prefetch and that same
 /// record is reused when classifying — and compares it against the freshly
-/// prefetched remote. [`Ready::start`] re-reads the `.fd` before running so
-/// progress edited on disk between planning and starting is re-adopted. To
+/// prefetched remote. [`Ready::start`] re-reads the `.fd` before running so its
+/// progress, identity, size and elapsed time edited on disk between planning
+/// and starting are re-adopted; the disk file is the authority and edited
+/// public `Ready::record` fields are not trusted. To
 /// *inspect* an existing `.fd` offline — list what is resumable, or validate a
 /// file you located yourself — use [`Record::load`], which decodes it without
 /// any network access.

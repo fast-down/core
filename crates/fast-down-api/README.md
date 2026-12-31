@@ -466,10 +466,15 @@ Resolving a download against the remote:
    so a pair an interrupted run claimed on a later stem is found again. A pinned
    `.fd` pre-read for the prefetch is reused for classification instead of being
    opened again. Only regular files count as an existing `.fd` or `.part`;
-   directories and special files are skipped by the probe. Only a resume path
-   re-reads the `.fd` in `Ready::start`, so progress written on disk between
-   planning and starting is re-adopted instead of trusting the in-memory copy.
-   A `StartMode::Fresh` start (or a fresh fallback after a mismatch) does not
+   directories and special files are skipped by the probe. A resuming
+   `Ready::start` re-reads the `.fd` and treats it as the sole authority:
+   progress, identity (`etag` / `last_modified`), `size` and `elapsed` from disk
+   overwrite the in-memory `Ready::record`, so edits to
+   those public fields are not trusted and progress written on disk between
+   planning and starting is re-adopted instead. If the `.fd` was modified or
+   removed in that window, the adopted state is re-validated and the start
+   policy decides (for example `Auto` may fall back to a fresh download). A
+   `StartMode::Fresh` start (or a fresh fallback after a mismatch) does not
    re-read it: the record is rebuilt from `origin_config` and the `.fd` is
    overwritten.
 3. The record is validated against the freshly fetched identity **before** it is
