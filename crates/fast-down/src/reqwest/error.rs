@@ -62,15 +62,13 @@ pub enum BuildClientError {
 /// The client's own error renders the request URL query included in `Display`
 /// and `Debug`, and a presigned download URL signs with its query. The
 /// [`From<reqwest::Error>`] conversion therefore calls `.without_url()` before
-/// wrapping and keeps only [`crate::redact::redacted_url`] of the request URL,
-/// so the public `Display`, `Debug`, and `source` chain never carry the query
-/// values. The redacted URL (parameter names kept, values replaced by
-/// `<redacted>`) stays visible for diagnosis. Request headers are not captured
+/// wrapping and keeps only the redacted rendering of the request URL (parameter
+/// names kept, values replaced by `<redacted>`),
 /// here; only the response side (`StatusCodeError`) carries a header snapshot.
 pub struct RequestError {
     error: reqwest::Error,
-    /// The request URL rendered by [`crate::redact::redacted_url`] when the
-    /// error was wrapped; `None` when the client error carried no URL.
+    /// The request URL redacted when the error was wrapped; `None` when the
+    /// client error carried no URL.
     url: Option<String>,
 }
 
