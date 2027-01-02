@@ -8,6 +8,7 @@ use crate::session::assembly::{self, SessionParts};
 use crate::session::clock::ProgressClock;
 use crate::session::control::{SessionControl, SessionGuard};
 use crate::session::panic::{ArmedFuture, CatchUnwindDrop, CompletionGuard};
+use crate::session::shutdown::ShutdownFlag;
 use crate::{DownloadResult, Event, ProgressEntry, Puller, Pusher, WorkerId};
 use bytes::Bytes;
 use core::{
@@ -18,7 +19,7 @@ use crossfire::{MAsyncTx, MTx, RecvTimeoutError, WeakTx, mpmc, mpsc};
 use fast_steal::{ArmedTask, Executor, Handle, TaskQueue};
 use parking_lot::Mutex;
 use std::sync::Arc;
-use tokio_util::sync::CancellationToken;
+use tokio::task::JoinSet;
 
 /// Options for a multi-threaded concurrent download.
 ///
@@ -415,7 +416,7 @@ pub fn download_multi<R: Puller, W: Pusher>(
     let SessionParts {
         control,
         event_chain,
-        token,
+        shutdown,
         tx,
         clock,
     } = assembly::session_parts::<R::Error, W::Error, W>(&mut pusher, options.stall_timeout);
@@ -459,6 +460,7 @@ pub fn download_multi<R: Puller, W: Pusher>(
 
     let min_chunk_size = Arc::new(AtomicU64::new(options.min_chunk_size.max(1)));
     let rt = tokio::runtime::Handle::current();
+    let mut workers = JoinSet::new();
     let executor: TokioExecutor<R, W::Error> = TokioExecutor {
         control: control.clone(),
         tx: executor_tx,
@@ -472,13 +474,25 @@ pub fn download_multi<R: Puller, W: Pusher>(
         min_chunk_size: min_chunk_size.clone(),
         max_speculative: options.max_speculative,
         rt,
+        workers: Arc::new(parking_lot::Mutex::new({
+            // Park the push driver thread on behalf of the supervisor: when
+            // `JoinSet` is dropped, `UnparkDriver` wakes the blocking driver
+            // even if the supervisor future was already aborted.
+            let _ = &mut workers;
+            workers
+        })),
     };
     let _ = task_queue.set_threads(options.concurrent, options.min_chunk_size, Some(&executor));
-    let _supervisor = assembly::spawn_supervisor(control.clone(), None, push_handle, push_thread);
+    let supervisor = assembly::spawn_supervisor(control.clone(), None, push_handle, push_thread);
+    // `workers` is held by both the executor (for `set_threads` growth) and the
+    // returned handle. Dropping the last `DownloadResult` clone drops the final
+    // `JoinSet`, which aborts every worker future directly — no signal object in
+    // the loop. The supervisor is kept alive by the same handle.
     let result = DownloadResult::with_control(
         event_chain,
         Some((executor, task_queue)),
-        token,
+        Some(supervisor),
+        shutdown,
         Some(min_chunk_size),
         control,
     );
@@ -486,32 +500,39 @@ pub fn download_multi<R: Puller, W: Pusher>(
     result
 }
 
-/// A [`Handle`] implementation whose cancellation is a worker-local
-/// [`CancellationToken`], itself a child of the session's root token.
+/// A [`Handle`] implementation whose cooperative shutdown is a worker-local
+/// private [`ShutdownFlag`].
 ///
 /// It carries no worker id: the queue identifies a worker by the `ArmedTask` it
 /// owns, and the event `WorkerId` lives on the shared worker state instead.
 #[derive(Debug, Clone)]
 pub struct TokioHandle {
-    token: CancellationToken,
+    shutdown: ShutdownFlag,
 }
 impl Handle for TokioHandle {
-    /// Cancels this worker's own token; the worker observes it at its next
-    /// `select!`.
+    /// Triggers this worker's private shutdown flag; the worker observes it at
+    /// its next `select!`.
     ///
-    /// **This must stay cooperative: only cancel the token, never terminate the
-    /// worker's future.** `fast-steal` calls `abort` on a worker that may
-    /// already have claimed a span with `ArmedTask::safe_add_start` and not yet
-    /// published it — `run_stream` reaches the end of a shared range and calls
-    /// `TaskQueue::cancel_task` *before* it pushes its own last span, and a
-    /// shrink can abort a worker in the middle of any span. The claim→publish
-    /// window contains no cancellation point, so a cooperative cancel always
-    /// lets the span reach the push queue. A hard abort (`JoinHandle::abort`, an
-    /// `AbortHandle`, dropping the future) would drop the span instead, and the
-    /// cursor has already moved past it: no worker can ever claim those bytes
-    /// again, so the file would silently lose a hole.
+    /// **This stays cooperative, and that is still the preferred path.**
+    /// `fast-steal` calls `abort` on a worker that may already have claimed a
+    /// span and not yet published it — `run_stream` reaches the end of a shared
+    /// range and calls `TaskQueue::cancel_task` *before* it pushes its own last
+    /// span, and a shrink can abort a worker in the middle of any span.
+    ///
+    /// The claim→publish window is now covered by a `ClaimGuard`: `run_stream`
+    /// claims through `TaskQueue::claim_guarded` and commits the guard only
+    /// after the span reaches the push queue. A hard abort (`JoinSet` drop,
+    /// `JoinHandle::abort`, dropping the future) inside that window drops the
+    /// guard uncommitted, and its `Drop` re-queues the span, so the bytes are no
+    /// longer lost to a permanent hole — another worker claims them again.
+    ///
+    /// Cooperative cancellation is still preferable: a hard abort also discards
+    /// network bytes the worker had pulled but not yet claimed, wasting bandwidth
+    /// on a re-download, and it interrupts the worker mid-unit rather than at a
+    /// clean boundary. Triggering the private shutdown flag lets the worker
+    /// finish publishing the span it holds and stop at the next `select!`.
     fn abort(&mut self) {
-        self.token.cancel();
+        self.shutdown.trigger();
     }
 }
 
@@ -533,10 +554,9 @@ where
     tx: WeakTx<mpmc::List<Event<R::Error, WE>>>,
     tx_push: WeakTx<mpsc::Array<(WorkerId, ProgressEntry, Bytes)>>,
     /// Session end-state control, shared with the push driver, supervisor and
-    /// [`DownloadResult::abort`]. Its root token broadcasts cancellation to
-    /// every linked worker token (including ones spawned after the cancel
-    /// call), so a worker only has to observe the cancel once to know the
-    /// session is over.
+    /// [`DownloadResult::abort`]. Its private shutdown signal stops the
+    /// blocking write driver, and every worker is additionally owned by
+    /// `workers`.
     control: Arc<SessionControl<R::Error, WE>>,
     puller: SessionGuard<R, R::Error, WE>,
     /// The prefetched response, shared with every worker: only the task whose
@@ -559,6 +579,10 @@ where
     /// spawned later by [`DownloadResult::set_threads`](crate::DownloadResult::set_threads)
     /// does not need the calling thread to be inside a runtime context.
     rt: tokio::runtime::Handle,
+    /// The worker futures. Dropping the last `DownloadResult` handle drops the
+    /// `Arc<JoinSet>` (the executor itself lives inside that handle), which
+    /// aborts every worker future in place.
+    workers: Arc<parking_lot::Mutex<JoinSet<()>>>,
 }
 
 impl<R, WE> Executor for TokioExecutor<R, WE>
@@ -569,7 +593,11 @@ where
     type Handle = TokioHandle;
     fn execute(&self, task: ArmedTask, task_queue: TaskQueue<Self::Handle>) -> Self::Handle {
         let id = self.id.fetch_add(1, Ordering::SeqCst);
-        let token = self.control.token().child_token();
+        // Worker-local cooperative shutdown, triggered by shrink or a
+        // speculative-twin cancel through `TokioHandle::abort`. The session's
+        // own shutdown (stall, caller abort, panicking side) is observed in
+        // addition to this flag inside the worker loop.
+        let shutdown = ShutdownFlag::new();
 
         let tx: Option<MTx<_>> = self.tx.upgrade();
         let tx_push: Option<MAsyncTx<_>> = self.tx_push.upgrade();
@@ -580,7 +608,7 @@ where
             // into `waiting`, but no worker remains to claim it. The finished
             // session guard in `DownloadResult::set_threads` keeps growth from
             // claiming ranges into this dead registration in the first place.
-            return TokioHandle { token };
+            return TokioHandle { shutdown };
         };
 
         let min_chunk_size = self.min_chunk_size.clone();
@@ -588,7 +616,7 @@ where
         let retry_gap = self.retry_gap;
         let max_speculative = self.max_speculative;
         let clock = self.clock.clone();
-        let worker_token = token.clone();
+        let worker_shutdown = shutdown.clone();
         // A worker that dies without finishing would otherwise look like one
         // that finished: its cursor stops moving and it drops its queue sender,
         // after which the push driver flushes and can end the session as if the
@@ -610,8 +638,8 @@ where
         // thread-local context: `set_threads` calls this while the caller may be
         // a plain OS thread (a GUI thread, for example), where `tokio::spawn`
         // would panic *after* the queue already took the range out of `waiting`.
-        self.rt
-            .spawn(ArmedFuture::new(completion_guard, async move {
+        self.workers.lock().spawn_on(
+            ArmedFuture::new(completion_guard, async move {
                 let mut mode = engine::Mode::Shared(engine::Shared {
                     puller,
                     prefetched,
@@ -621,7 +649,7 @@ where
                     tx,
                     tx_push,
                     clock,
-                    token: worker_token,
+                    shutdown: worker_shutdown,
                     control: session_control,
                     pull_timeout,
                     policy: engine::SharedPullPolicy::new(retry_gap),
@@ -630,15 +658,17 @@ where
                     current: 0..0,
                 });
                 // A body-local guard declared after `mode` claims aborted and
-                // cancels before the mode drops its senders on a panic/unwind
-                // after polling; the outer `ArmedFuture` guard covers drops
-                // before the first poll and while pending. On a normal exit
-                // `complete` makes both drops no-ops.
+                // triggers shutdown before the mode drops its senders on a
+                // panic/unwind after polling; the outer `ArmedFuture` guard
+                // covers drops before the first poll and while pending. On a
+                // normal exit `complete` makes both drops no-ops.
                 let mut completion_guard = CompletionGuard::new(worker_guard_control);
                 mode.drive().await;
                 completion_guard.complete();
-            }));
-        TokioHandle { token }
+            }),
+            &self.rt,
+        );
+        TokioHandle { shutdown }
     }
 }
 
@@ -2730,17 +2760,17 @@ mod tests {
         drop(result);
     }
 
-    fn release_control() -> (CancellationToken, Arc<SessionControl<(), ()>>) {
+    fn release_control() -> (ShutdownFlag, Arc<SessionControl<(), ()>>) {
         let (tx, _rx) = mpmc::unbounded_async::<Event<(), ()>>();
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let clock = Arc::new(ProgressClock::new());
         let control = Arc::new(SessionControl::new(
             &tx,
-            token.clone(),
+            shutdown.clone(),
             clock,
             Duration::ZERO,
         ));
-        (token, control)
+        (shutdown, control)
     }
 
     /// The guard the write driver installs must release an unconsumed prefetch
@@ -2770,7 +2800,7 @@ mod tests {
             dropped: dropped.clone(),
             unlocked_on_drop: unlocked_on_drop.clone(),
         });
-        let (token, control) = release_control();
+        let (shutdown, control) = release_control();
         let guard = ReleasePrefetched::new(slot.clone(), control);
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _guard = guard;
@@ -2788,11 +2818,11 @@ mod tests {
         );
         assert!(slot.lock().is_none(), "the slot must be empty afterwards");
         assert!(
-            token.is_cancelled(),
+            shutdown.is_triggered(),
             "the enclosing unwind must cancel even though the value drop returns normally"
         );
 
-        let (normal_token, normal_control) = release_control();
+        let (normal_shutdown, normal_control) = release_control();
         *slot.lock() = Some(Probe {
             slot: slot.clone(),
             dropped,
@@ -2801,7 +2831,7 @@ mod tests {
         drop(ReleasePrefetched::new(slot.clone(), normal_control));
         assert!(slot.lock().is_none(), "a normal drop must release too");
         assert!(
-            !normal_token.is_cancelled(),
+            !normal_shutdown.is_triggered(),
             "a Drop outside an unwind must not cancel the session"
         );
     }
@@ -2882,7 +2912,7 @@ mod tests {
         fn execute(&self, task: ArmedTask, _: TaskQueue<Self::Handle>) -> Self::Handle {
             *self.task.lock() = Some(task);
             TokioHandle {
-                token: CancellationToken::new(),
+                shutdown: ShutdownFlag::new(),
             }
         }
     }
@@ -2894,7 +2924,6 @@ mod tests {
     /// time and only then reporting `Ok(None)`.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_range_split_down_to_the_cursor_stops_reading_the_tail() {
-        use fast_steal::Claim;
         use std::convert::Infallible;
 
         let queue = TaskQueue::new(std::iter::once(0..100u64));
@@ -2912,17 +2941,27 @@ mod tests {
         // midpoint: `40..70` stays here and `70..100` becomes another worker's
         // range. A twin sharing this cursor then claims `40..70`, leaving the
         // shared range empty while the victim's local cursor is still at 40.
-        assert_eq!(task.safe_add_start(0, 40), Claim::Span(0..40));
+        let guard = queue
+            .claim_guarded(&task, 0, 40)
+            .expect("0..40 is claimable");
+        assert_eq!(guard.span(), 0..40);
+        assert!(!guard.is_last());
+        guard.commit();
         let _ = queue.set_threads(2, 1, Some(&executor));
         assert_eq!(task.get(), 40..70);
-        assert_eq!(task.safe_add_start(40, 30), Claim::Last(40..70));
+        let guard = queue
+            .claim_guarded(&task, 40, 30)
+            .expect("40..70 is claimable");
+        assert_eq!(guard.span(), 40..70);
+        assert!(guard.is_last());
+        guard.commit();
         assert_eq!(task.get(), 70..70);
 
         let (tx, _events) = mpmc::unbounded_async::<Event<Infallible, Infallible>>();
         let (tx_push, _rx_push) =
             mpsc::bounded_async_blocking::<(WorkerId, ProgressEntry, Bytes)>(8);
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let policy = crate::engine::SharedPullPolicy::new(Duration::ZERO);
         let ctx = crate::engine::StreamCtx {
             task: &task,
@@ -2931,7 +2970,8 @@ mod tests {
             tx: &tx,
             tx_push: &tx_push,
             clock: &clock,
-            worker_token: &token,
+            worker_shutdown: &shutdown,
+            session_shutdown: &shutdown,
             pull_timeout: Duration::ZERO,
             policy: &policy,
         };
@@ -2987,7 +3027,7 @@ mod tests {
         let (tx_push, _rx_push) =
             mpsc::bounded_async_blocking::<(WorkerId, ProgressEntry, Bytes)>((chunks as usize) + 1);
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let policy = crate::engine::SharedPullPolicy::new(Duration::ZERO);
         let ctx = crate::engine::StreamCtx {
             task: &task,
@@ -2996,7 +3036,8 @@ mod tests {
             tx: &tx,
             tx_push: &tx_push,
             clock: &clock,
-            worker_token: &token,
+            worker_shutdown: &shutdown,
+            session_shutdown: &shutdown,
             pull_timeout: Duration::ZERO,
             policy: &policy,
         };
@@ -3036,7 +3077,6 @@ mod tests {
     /// force a second request for them.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_twin_ahead_of_the_local_cursor_keeps_the_attempt_reading() {
-        use fast_steal::Claim;
         use std::convert::Infallible;
 
         let queue = TaskQueue::new(std::iter::once(0..100u64));
@@ -3053,14 +3093,18 @@ mod tests {
         // A twin claimed `0..50` through the shared cursor before this worker
         // delivered anything, so the shared range is `50..100` while the local
         // cursor is still 0.
-        assert_eq!(task.safe_add_start(0, 50), Claim::Span(0..50));
+        let guard = queue
+            .claim_guarded(&task, 0, 50)
+            .expect("0..50 is claimable");
+        assert_eq!(guard.span(), 0..50);
+        guard.commit();
         assert_eq!(task.get(), 50..100);
 
         let (tx, events) = mpmc::unbounded_async::<Event<Infallible, Infallible>>();
         let (tx_push, _rx_push) =
             mpsc::bounded_async_blocking::<(WorkerId, ProgressEntry, Bytes)>(8);
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let policy = crate::engine::SharedPullPolicy::new(Duration::ZERO);
         let ctx = crate::engine::StreamCtx {
             task: &task,
@@ -3069,7 +3113,8 @@ mod tests {
             tx: &tx,
             tx_push: &tx_push,
             clock: &clock,
-            worker_token: &token,
+            worker_shutdown: &shutdown,
+            session_shutdown: &shutdown,
             pull_timeout: Duration::ZERO,
             policy: &policy,
         };
@@ -3137,7 +3182,7 @@ mod tests {
         let (tx_push, _rx_push) =
             mpsc::bounded_async_blocking::<(WorkerId, ProgressEntry, Bytes)>(8);
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let policy = crate::engine::SharedPullPolicy::new(Duration::ZERO);
         let ctx = crate::engine::StreamCtx {
             task: &task,
@@ -3146,7 +3191,8 @@ mod tests {
             tx: &tx,
             tx_push: &tx_push,
             clock: &clock,
-            worker_token: &token,
+            worker_shutdown: &shutdown,
+            session_shutdown: &shutdown,
             pull_timeout: Duration::ZERO,
             policy: &policy,
         };
@@ -3163,13 +3209,98 @@ mod tests {
             "an overflowing cursor advance must end the attempt, not wrap"
         );
         assert!(
-            !token.is_cancelled(),
+            !shutdown.is_triggered(),
             "ending one attempt is not a session cancellation"
         );
         assert!(
             events.try_recv().is_err(),
             "no progress may be announced for a rejected advance"
         );
+    }
+
+    /// Aborting a worker future while it is suspended on the push-queue send
+    /// must not lose the span it already claimed: the uncommitted `ClaimGuard`
+    /// re-queues the span on drop, so another worker can claim it again and the
+    /// bytes are not a permanent hole.
+    #[tokio::test(flavor = "current_thread")]
+    async fn aborting_a_worker_at_the_push_send_requeues_the_claimed_span() {
+        use std::convert::Infallible;
+
+        let queue = TaskQueue::new(std::iter::once(0..100u64));
+        let executor = RetainedTaskExecutor {
+            task: Mutex::new(None),
+        };
+        let _ = queue.set_threads(1, 1, Some(&executor));
+        let task = executor
+            .task
+            .lock()
+            .take()
+            .expect("the queue must hand the worker its task");
+
+        let (tx, _events) = mpmc::unbounded_async::<Event<Infallible, Infallible>>();
+        // Capacity 1, pre-filled: the worker's first send suspends because the
+        // queue is full and nobody drains it.
+        let (tx_push, _rx_push) =
+            mpsc::bounded_async_blocking::<(WorkerId, ProgressEntry, Bytes)>(1);
+        tx_push
+            .try_send((0, 0..0, Bytes::new()))
+            .expect("the empty queue accepts the filler");
+        let clock = Arc::new(ProgressClock::new());
+        let shutdown = ShutdownFlag::new();
+        let policy = crate::engine::SharedPullPolicy::new(Duration::ZERO);
+        let ctx = crate::engine::StreamCtx {
+            task: &task,
+            task_queue: &queue,
+            id: 0,
+            tx: &tx,
+            tx_push: &tx_push,
+            clock: &clock,
+            worker_shutdown: &shutdown,
+            session_shutdown: &shutdown,
+            pull_timeout: Duration::ZERO,
+            policy: &policy,
+        };
+
+        // One 10-byte chunk: the worker claims 0..10, then suspends on the send.
+        let stream = stream::iter(std::iter::once(Ok::<_, (Infallible, Option<Duration>)>(
+            Bytes::from_static(b"0123456789"),
+        )));
+        // Drive the worker future by hand so it can be dropped at the exact
+        // suspension point. `ctx` borrows locals, so the future is not `'static`
+        // and cannot be `tokio::spawn`ed; polling it once runs it to the send
+        // await, where it parks because the push queue is full.
+        let mut future = Box::pin(crate::engine::run_stream(stream, 0, &ctx));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            future.as_mut().poll(&mut cx).is_pending(),
+            "the worker must suspend on the full push queue's send"
+        );
+        assert_eq!(task.get(), 10..100, "the claim advanced the shared cursor");
+
+        // Hard abort: drop the future while it is parked at the send await. The
+        // guard is uncommitted, so its drop re-queues the claimed span.
+        drop(future);
+
+        // The abandoned span is back in the queue: growing the pool drains
+        // `waiting` first and hands exactly 0..10 to a new worker, so the bytes
+        // are recoverable, not a hole. (`steal` authenticates by registration
+        // identity, so a fresh unregistered value cannot be used here.)
+        let _ = queue.set_threads(2, 1, Some(&executor));
+        let worker = executor
+            .task
+            .lock()
+            .take()
+            .expect("growth must spawn a worker for the re-queued span");
+        assert_eq!(
+            worker.get(),
+            0..10,
+            "the re-queued span is the abandoned one"
+        );
+        let guard = queue
+            .claim_guarded(&worker, 0, 10)
+            .expect("the abandoned span is claimable again");
+        assert_eq!(guard.span(), 0..10);
+        guard.commit();
     }
 
     /// Records every range a pull is asked for and serves it in one chunk.
@@ -3932,7 +4063,7 @@ mod tests {
         let drops = Arc::new(AtomicUsize::new(0));
         let slot: Arc<Mutex<Option<PanickingDrop>>> =
             Arc::new(Mutex::new(Some(PanickingDrop(drops.clone()))));
-        let (token, control) = release_control();
+        let (shutdown, control) = release_control();
         let guard = ReleasePrefetched::new(slot.clone(), control.clone());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(guard)));
         assert!(
@@ -3941,7 +4072,7 @@ mod tests {
         );
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert!(
-            token.is_cancelled(),
+            shutdown.is_triggered(),
             "the session must be cancelled before the panic escapes"
         );
         assert_eq!(
@@ -3967,7 +4098,7 @@ mod tests {
         let drops = Arc::new(AtomicUsize::new(0));
         let slot: Arc<Mutex<Option<PanickingDrop>>> =
             Arc::new(Mutex::new(Some(PanickingDrop(drops.clone()))));
-        let (token, control) = release_control();
+        let (shutdown, control) = release_control();
         let guard = ReleasePrefetched::new(slot.clone(), control.clone());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _guard = guard;
@@ -3976,7 +4107,7 @@ mod tests {
         assert!(result.is_err(), "the original panic must still unwind");
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert!(
-            token.is_cancelled(),
+            shutdown.is_triggered(),
             "the drop panic must still cancel the session"
         );
         assert_eq!(
