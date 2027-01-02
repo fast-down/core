@@ -10,9 +10,9 @@
 //!   `start..end` range, advanced without locks on targets with native 128-bit
 //!   atomics. A worker owns the `ArmedTask` handed to it by [`Executor::execute`];
 //!   every other reference is a [`Task`] handle to the same unit, which can read
-//!   progress but not claim. Each [`ArmedTask::safe_add_start`] call reports a
-//!   [`Claim`]: the slice it took, whether that slice
-//!   consumed the rest of the range, or that nothing was left to claim.
+//!   progress but not claim. Each [`TaskQueue::claim_guarded`] call reports a
+//!   [`ClaimGuard`] holding the slice it took, whether that slice
+//!   consumed the rest of the range, or `None` when nothing was left to claim.
 //! - [`TaskQueue`] — a concurrent queue that hands out work and steals sub-ranges
 //!   from busy workers.
 //! - [`Executor`] / [`Handle`] — traits you implement to plug the queue into any
@@ -34,4 +34,4 @@ mod task_queue;
 
 pub use executor::{Executor, Handle};
 pub use task::{ArmedTask, Claim, Task};
-pub use task_queue::{StealOutcome, TaskQueue};
+pub use task_queue::{ClaimGuard, StealOutcome, TaskQueue};

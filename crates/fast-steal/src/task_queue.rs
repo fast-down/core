@@ -7,12 +7,12 @@
 
 #![allow(clippy::significant_drop_tightening)]
 extern crate alloc;
-use crate::{ArmedTask, Executor, Handle, Task};
+use crate::{ArmedTask, Claim, Executor, Handle, Task};
 #[cfg(test)]
 use alloc::boxed::Box;
 use alloc::{
     collections::{BTreeSet, vec_deque::VecDeque},
-    sync::Arc,
+    sync::{Arc, Weak},
     vec::Vec,
 };
 use core::{fmt, ops::Range};
@@ -534,6 +534,72 @@ impl<H: Handle> TaskQueueInner<H> {
     }
 }
 
+/// A claimed span whose publication is still pending, returned by
+/// [`TaskQueue::claim_guarded`].
+///
+/// Claiming advances the shared cursor past the span before the worker has
+/// published it. If the worker's future is dropped in that window (a tokio
+/// abort, a `JoinSet` drop, a runtime shutdown), the span would otherwise be
+/// lost: the cursor already moved past it and no worker could claim it again.
+/// This guard closes that hole. Call [`commit`](ClaimGuard::commit) once the
+/// span has been handed to its sink (a successful send); if the guard is
+/// dropped without committing, its [`Drop`] re-queues the span so another
+/// worker picks it up.
+///
+/// The re-queue goes through a [`Weak`] to the queue's inner state: if the
+/// queue itself is already gone (the session was torn down), the upgrade fails
+/// and the drop is a no-op. There is no separate abandoned/inflight bookkeeping
+/// and no extra lock -- an uncommitted span simply returns to `waiting`.
+///
+/// Correctness rests on two facts: the CAS in the claim hands each span to
+/// exactly one worker per session, and the commit happens *after* the span
+/// reaches the sink. So anything already in the sink was committed (never
+/// re-queued), and anything re-queued never reached the sink -- re-downloading
+/// it cannot overlap a delivered span.
+///
+/// Not `Clone`: the guard owns the span exclusively, so it is re-queued at most
+/// once.
+#[must_use = "dropping a ClaimGuard without committing re-queues its span"]
+pub struct ClaimGuard<H: Handle> {
+    inner: Weak<Mutex<TaskQueueInner<H>>>,
+    span: Range<u64>,
+    last: bool,
+    committed: bool,
+}
+impl<H: Handle> ClaimGuard<H> {
+    /// The span this guard claimed.
+    #[must_use]
+    pub fn span(&self) -> Range<u64> {
+        self.span.clone()
+    }
+    /// Whether the claim consumed the rest of the range ([`Claim::Last`]), so
+    /// the caller can keep its existing deregistration timing.
+    #[must_use]
+    pub const fn is_last(&self) -> bool {
+        self.last
+    }
+    /// Marks the span as published. Consumes the guard so its [`Drop`] does not
+    /// re-queue the span. No queue operation and no lock: just flips a flag and
+    /// lets the value drop normally.
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
+}
+impl<H: Handle> Drop for ClaimGuard<H> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        // The queue may already be gone (session teardown); then there is
+        // nothing to re-queue into and the drop is harmless.
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let mut guard = inner.lock();
+        guard.waiting.push_back(Task::new(self.span.clone()));
+    }
+}
+
 impl<H: Handle> TaskQueue<H> {
     /// Creates a queue from an iterator of `start..end` ranges, each wrapped in its
     /// own [`Task`].
@@ -597,8 +663,8 @@ impl<H: Handle> TaskQueue<H> {
     /// [`ArmedTask::handle`](crate::ArmedTask::handle)) is accepted but wrong:
     /// the next [`steal`](TaskQueue::steal) or growth `take`s the cursor's whole
     /// remainder for another worker, emptying it underneath its live owner,
-    /// whose next [`safe_add_start`](ArmedTask::safe_add_start) then reports
-    /// [`Claim::Exhausted`](crate::Claim::Exhausted).
+    /// whose next [`claim_guarded`](TaskQueue::claim_guarded) then reports
+    /// `None`.
     ///
     /// The range must also be disjoint from every pending and running range: two
     /// cursors over the same bytes are two units and both execute. Deduplication
@@ -613,6 +679,38 @@ impl<H: Handle> TaskQueue<H> {
         // `running` is alive: this is the "a live worker remains" answer the
         // sweep used to compute for every caller.
         !guard.running.is_empty()
+    }
+    /// Claims a span from `task` and returns it wrapped in a [`ClaimGuard`] that
+    /// re-queues the span if it is dropped before
+    /// [`commit`](ClaimGuard::commit).
+    ///
+    /// This is the crate's atomic CAS claim plus a publication guard: the claim
+    /// is unchanged, but the returned guard owns the span until the caller
+    /// confirms it reached its sink. A worker future dropped between the claim
+    /// and the publish (a hard abort, a runtime shutdown) drops the guard
+    /// uncommitted, and its `Drop` puts the span back into `waiting` for
+    /// another worker -- closing the claim→publish hole that a bare claim leaves
+    /// open. Call `commit` right after the successful send/write.
+    ///
+    /// Returns `None` for [`Claim::Exhausted`] (nothing claimable); otherwise a
+    /// guard whose [`is_last`](ClaimGuard::is_last) mirrors [`Claim::Last`] so
+    /// the caller can keep its deregistration timing.
+    ///
+    /// `task` is borrowed, not consumed: the claim only reads and CAS-advances
+    /// the shared cursor, so the worker keeps owning its [`ArmedTask`].
+    #[must_use]
+    pub fn claim_guarded(&self, task: &ArmedTask, start: u64, bias: u64) -> Option<ClaimGuard<H>> {
+        let (span, last) = match task.safe_add_start(start, bias) {
+            Claim::Span(span) => (span, false),
+            Claim::Last(span) => (span, true),
+            Claim::Exhausted => return None,
+        };
+        Some(ClaimGuard {
+            inner: Arc::downgrade(&self.inner),
+            span,
+            last,
+            committed: false,
+        })
     }
     /// Tries to refill `task` with more work for the worker that owns it.
     ///
@@ -4388,6 +4486,191 @@ mod tests {
         );
         assert!(
             guard.waiting.is_empty(),
+            "no unclaimed range may remain in waiting"
+        );
+    }
+
+    /// A guard dropped without committing re-queues its span exactly once, and
+    /// the span is stealable again through the normal `steal` path.
+    #[test]
+    fn claim_guard_uncommitted_drop_requeues_span_once() {
+        let ex = SyncExecutor::new();
+        let q = TaskQueue::new(core::iter::once(0..100u64));
+        q.set_threads(1, 1, Some(&ex)).unwrap();
+        let task = ex.take_value_of(0);
+
+        let guard = q.claim_guarded(&task, 0, 40).expect("0..40 claimable");
+        assert_eq!(guard.span(), 0..40);
+        assert!(!guard.is_last());
+        assert_eq!(task.get(), 40..100, "the claim advanced the cursor");
+        drop(guard); // uncommitted -> re-queue
+
+        {
+            let inner = q.inner.lock();
+            assert_eq!(inner.waiting.len(), 1, "exactly one re-queued task");
+            assert_eq!(inner.waiting[0].get(), 0..40);
+        }
+
+        // The re-queued span is handed back out through `steal`.
+        let mut worker = ArmedTask::new(0..0);
+        {
+            let mut inner = q.inner.lock();
+            let (registered, handle) = registration(1, &worker);
+            inner.running.push_back((registered, handle));
+        }
+        assert_eq!(q.steal(&mut worker, 1, 1), StealOutcome::Refilled);
+        assert_eq!(worker.get(), 0..40);
+    }
+
+    /// A committed guard does not re-queue on drop: `waiting` stays empty.
+    #[test]
+    fn claim_guard_committed_drop_does_not_requeue() {
+        let ex = SyncExecutor::new();
+        let q = TaskQueue::new(core::iter::once(0..100u64));
+        q.set_threads(1, 1, Some(&ex)).unwrap();
+        let task = ex.take_value_of(0);
+
+        let guard = q.claim_guarded(&task, 0, 40).expect("0..40 claimable");
+        guard.commit();
+        let inner = q.inner.lock();
+        assert!(
+            inner.waiting.is_empty(),
+            "a committed span is not re-queued"
+        );
+    }
+
+    /// Dropping the queue before the guard makes the `Weak` upgrade fail: the
+    /// guard's drop is a harmless no-op and does not panic.
+    #[test]
+    fn claim_guard_drop_after_queue_gone_is_noop() {
+        let ex = SyncExecutor::new();
+        let q = TaskQueue::new(core::iter::once(0..100u64));
+        q.set_threads(1, 1, Some(&ex)).unwrap();
+        let task = ex.take_value_of(0);
+        let guard = q.claim_guarded(&task, 0, 40).expect("0..40 claimable");
+        drop(q);
+        drop(ex);
+        drop(task);
+        drop(guard); // queue already gone: must not panic
+    }
+
+    /// An exhausted cursor yields `None`; a claim that consumes the rest of the
+    /// range reports `is_last() == true`.
+    #[test]
+    fn claim_guard_exhausted_is_none_and_last_flag() {
+        let ex = SyncExecutor::new();
+        let q = TaskQueue::new(core::iter::once(0..10u64));
+        q.set_threads(1, 1, Some(&ex)).unwrap();
+        let task = ex.take_value_of(0);
+
+        let guard = q.claim_guarded(&task, 0, 10).expect("0..10 claimable");
+        assert!(guard.is_last(), "the claim consumed the whole range");
+        assert_eq!(guard.span(), 0..10);
+        guard.commit();
+        assert!(
+            q.claim_guarded(&task, 10, 1).is_none(),
+            "an exhausted cursor yields None"
+        );
+    }
+
+    /// Under contention, `claim_guarded` with a random commit/drop decision per
+    /// claim still completes every byte exactly once: committed spans are
+    /// recorded, dropped spans return to `waiting` and are claimed again, and
+    /// the recorded spans tile the range with no loss or overlap.
+    #[test]
+    fn concurrent_claim_guarded_random_commit_drop_completes_exactly_once() {
+        use std::sync::mpsc;
+        use std::thread;
+
+        const END: u64 = 4_000;
+        const MIN_CHUNK: u64 = 8;
+        const WORKERS: usize = 4;
+
+        let ex = SyncExecutor::new();
+        let q = TaskQueue::new(core::iter::once(0..END));
+        q.set_threads(1, 1, Some(&ex)).unwrap();
+        let first = ex.take_value_of(0);
+
+        // Register the remaining workers on empty cursors; they refill via steal.
+        let mut tasks = Vec::new();
+        tasks.push(first);
+        for id in 1..WORKERS {
+            let t = ArmedTask::new(0..0);
+            {
+                let mut inner = q.inner.lock();
+                let (registered, handle) = registration(id, &t);
+                inner.running.push_back((registered, handle));
+            }
+            tasks.push(t);
+        }
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let mut handles = Vec::new();
+        for (id, mut task) in tasks.into_iter().enumerate() {
+            let q = q.clone();
+            let done_tx = done_tx.clone();
+            handles.push(thread::spawn(move || {
+                let mut committed = Vec::new();
+                let mut seed = (id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+                loop {
+                    loop {
+                        let range = task.get();
+                        if range.start >= range.end {
+                            break;
+                        }
+                        let Some(guard) = q.claim_guarded(&task, range.start, 1) else {
+                            continue;
+                        };
+                        let span = guard.span();
+                        // xorshift64* — deterministic per worker, no deps.
+                        seed ^= seed >> 12;
+                        seed ^= seed << 25;
+                        seed ^= seed >> 27;
+                        let r = seed.wrapping_mul(0x2545_F491_4F6C_DD1D);
+                        if (r >> 63) == 0 {
+                            guard.commit();
+                            committed.push(span);
+                        } else {
+                            drop(guard); // re-queue
+                        }
+                    }
+                    match q.steal(&mut task, MIN_CHUNK, 2) {
+                        StealOutcome::Refilled => {}
+                        // NoWork/Unregistered: this worker is leaving.
+                        _ => break,
+                    }
+                }
+                let _ = done_tx.send(committed);
+            }));
+        }
+        drop(done_tx);
+        let mut spans = Vec::new();
+        while let Ok(part) = done_rx.recv() {
+            spans.extend(part);
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        spans.sort_unstable_by_key(|s| s.start);
+        let mut next = 0;
+        for span in spans {
+            assert_eq!(
+                span.start, next,
+                "a byte was skipped or completed twice: expected {next}, got {span:?}"
+            );
+            assert!(span.end > span.start, "an empty span was recorded");
+            next = span.end;
+        }
+        assert_eq!(next, END, "the committed spans must cover 0..{END}");
+        let mut inner = q.inner.lock();
+        inner.sweep_dead();
+        assert!(
+            inner.running.iter().all(|(t, _)| t.remain() == 0),
+            "no unclaimed range may remain in running"
+        );
+        assert!(
+            inner.waiting.is_empty(),
             "no unclaimed range may remain in waiting"
         );
     }

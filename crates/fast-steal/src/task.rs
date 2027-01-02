@@ -19,6 +19,12 @@
 //! they cannot observe a missing `Release`/`Acquire` pair on x86, and `loom`
 //! cannot model `portable_atomic::AtomicU128`. Re-derive this chain by hand
 //! before changing those orderings.
+//!
+//! The [`ClaimGuard`](crate::ClaimGuard)'s re-queue of an uncommitted span does
+//! not touch this chain: it publishes the span back into the queue's `waiting`
+//! list under the queue's `Mutex`, whose lock/unlock pair provides the
+//! happens-before between the dropping worker and whoever picks the span up.
+//! The CAS claim itself is unchanged.
 
 extern crate alloc;
 use alloc::sync::Arc;
@@ -62,8 +68,9 @@ pub struct Task {
 /// lifetime, and the only type that can claim from the cursor.
 ///
 /// [`Task`] handles observe progress (and are what the queue registers), but
-/// [`safe_add_start`](ArmedTask::safe_add_start) lives here: an observer must not
-/// be able to advance a worker's cursor.
+/// claiming lives here (through
+/// [`TaskQueue::claim_guarded`](crate::TaskQueue::claim_guarded)): an observer
+/// must not be able to advance a worker's cursor.
 ///
 /// The queue builds one for every worker it starts -- each spawn in
 /// [`set_threads`](crate::TaskQueue::set_threads) growth, which is the only place
@@ -177,8 +184,12 @@ impl ArmedTask {
     /// A *stale* `start` is still accepted, but the returned span then begins at
     /// the real cursor and is shorter than `bias` — always consume the reported
     /// span, never assume `start..start + bias`.
+    ///
+    /// Crate-internal: outside the crate, claim through
+    /// [`TaskQueue::claim_guarded`](crate::TaskQueue::claim_guarded), which pairs
+    /// this CAS with a guard that re-queues a span dropped before publication.
     #[must_use]
-    pub fn safe_add_start(&self, start: u64, bias: u64) -> Claim {
+    pub(crate) fn safe_add_start(&self, start: u64, bias: u64) -> Claim {
         let new_start = start.saturating_add(bias);
         let mut old_state = self.task.inner.state.load(Ordering::Acquire);
         loop {
@@ -245,9 +256,8 @@ impl fmt::Debug for ArmedTask {
 struct TaskInner {
     /// Atomic state packing `start` (high 64 bits) and `end` (low 64 bits).
     ///
-    /// Private to this module, as is [`TaskInner`] itself: the only way in is
-    /// through [`Task`]'s accessors ([`Task::get`],
-    /// [`ArmedTask::safe_add_start`]), which is what keeps the packed encoding an
+    /// The only way in is through [`Task`]'s accessors ([`Task::get`]) and the
+    /// crate-internal claim, which is what keeps the packed encoding an
     /// implementation detail.
     state: Arc<AtomicU128>,
     /// `true` while the [`ArmedTask`] that owns this identity is alive,
@@ -257,7 +267,8 @@ struct TaskInner {
     alive: Arc<AtomicBool>,
 }
 
-/// What one call to [`ArmedTask::safe_add_start`] got out of the range.
+/// What one claim got out of the range; produced by
+/// [`TaskQueue::claim_guarded`](crate::TaskQueue::claim_guarded).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Claim {
     /// Claimed this slice; work may still remain after it.
