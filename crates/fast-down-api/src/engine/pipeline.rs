@@ -1,6 +1,7 @@
 //! Builds the pull/push pipeline for a `.part` file.
 
 use super::open_existing;
+use crate::engine::shutdown::CtlShutdown;
 use crate::{Config, Event, Tx, WriteMethod, utils::build_download_header};
 use fast_down::{
     BoxPusher, CacheFilePusher, MmapFilePusher, UrlInfo,
@@ -8,11 +9,10 @@ use fast_down::{
 };
 use file_alloc::FileAlloc;
 use std::path::Path;
-use tokio_util::sync::CancellationToken;
 
 /// Construct the (puller, pusher) pipeline for `path`.
 ///
-/// Returns `None` if `token` is cancelled before construction finishes, and
+/// Returns `None` if `shutdown` is triggered before construction finishes, and
 /// `Some(Err(event))` (with the failure as a public [`Event`], for the caller to
 /// report) if the HTTP client or the output file cannot be created.
 ///
@@ -53,11 +53,11 @@ pub async fn build_pipeline(
     requested_url: &url::Url,
     path: &Path,
     tx: &Tx,
-    token: &CancellationToken,
+    shutdown: &CtlShutdown,
     cookie_store: CookieStore,
     pre_reported_invalid: &[String],
 ) -> Option<Result<(FastDownPuller, BoxPusher), Event>> {
-    token
+    shutdown
         .run_until_cancelled(async move {
             // Report rejected headers here: this map is built from the run's
             // merged config, so it covers every header the download request
@@ -184,14 +184,14 @@ mod tests {
             ..Config::default()
         };
         let (tx, _rx) = create_channel();
-        let token = CancellationToken::new();
+        let shutdown = CtlShutdown::new();
         let built = build_pipeline(
             &config,
             &info,
             &url,
             &path,
             &tx,
-            &token,
+            &shutdown,
             CookieStore::default(),
             &[],
         )
@@ -241,14 +241,14 @@ mod tests {
         // pipeline sees both names in the merged config and must only report
         // the one not reported yet.
         let (tx, rx) = create_channel();
-        let token = CancellationToken::new();
+        let shutdown = CtlShutdown::new();
         let built = build_pipeline(
             &config,
             &info,
             &url,
             &path,
             &tx,
-            &token,
+            &shutdown,
             CookieStore::default(),
             &["Invalid Name".to_string()],
         )
@@ -304,14 +304,14 @@ mod tests {
             ..Config::default()
         };
         let (tx, rx) = create_channel();
-        let token = CancellationToken::new();
+        let shutdown = CtlShutdown::new();
         let built = build_pipeline(
             &config,
             &info,
             &url,
             &path,
             &tx,
-            &token,
+            &shutdown,
             CookieStore::default(),
             &[],
         )
