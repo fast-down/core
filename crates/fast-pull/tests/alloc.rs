@@ -49,10 +49,10 @@ type Handle = DownloadResult<TokioExecutor<MockPuller, Infallible>, Infallible, 
 fn handle_construction_allocates_once_and_clone_allocates_none() {
     // Build everything that could allocate *before* the measured region.
     let (tx, rx) = mpmc::unbounded_async::<Event<Infallible, Infallible>>();
-    let token = tokio_util::sync::CancellationToken::new();
+    let shutdown = fast_pull::ShutdownFlag::new();
 
     let before = ALLOCATIONS.load(Ordering::Relaxed);
-    let handle: Handle = DownloadResult::new_for_tests(rx, None, token, None);
+    let handle: Handle = DownloadResult::new_for_tests(rx, None, shutdown, None);
     let after = ALLOCATIONS.load(Ordering::Relaxed);
     assert_eq!(
         after - before,
