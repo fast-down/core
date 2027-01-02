@@ -109,18 +109,17 @@ pub trait Handle {
     ///
     /// **Cancellation must not lose progress the worker already claimed but has
     /// not published yet.** A worker advances its cursor with
-    /// [`ArmedTask::safe_add_start`](crate::ArmedTask::safe_add_start) (claiming a span) and
-    /// only afterwards publishes the result of that span — a write, a send, an
-    /// `await`. A hard abort (e.g. `AbortHandle::abort`) takes effect at the
-    /// worker's next await point, which is typically inside that very publish, so
-    /// the span is claimed and then dropped: the cursor has already moved past it,
-    /// [`TaskQueue::set_threads`](TaskQueue::set_threads) can only reclaim what is
-    /// still unclaimed, and no worker can ever claim the span again. Implementations
-    /// must therefore either cancel cooperatively (observe the signal only between
-    /// publishing one unit and claiming the next) or make the claim itself the
-    /// publish point, so no await sits between "claimed" and "published". An `abort`
-    /// that simply drops the worker mid-unit silently truncates the range it was
-    /// working on.
+    /// [`TaskQueue::claim_guarded`](crate::TaskQueue::claim_guarded) (claiming a
+    /// span) and only afterwards publishes the result of that span — a write, a
+    /// send, an `await`. A hard abort (e.g. `AbortHandle::abort`) takes effect at
+    /// the worker's next await point, which is typically inside that very publish.
+    /// The returned [`ClaimGuard`](crate::ClaimGuard) is what keeps that safe: a
+    /// worker that commits the guard only after a successful publish re-queues
+    /// any span it drops uncommitted, so the abort loses no range. Implementations
+    /// should still prefer cooperative cancellation (observe the signal between
+    /// publishing one unit and claiming the next) to avoid re-downloading bytes a
+    /// hard abort discards mid-unit, but a claim taken through `claim_guarded` is
+    /// never silently truncated.
     ///
     /// **It must not block.** Under the `spin` backend the queue lock spins while
     /// this runs, so a blocking implementation starves every other worker (and on

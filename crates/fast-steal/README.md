@@ -34,12 +34,13 @@ The executor captures the runtime it was built on and spawns every worker
 through that handle, never through a bare `tokio::spawn`: `set_threads` may be
 called from a plain OS thread (with no runtime context), and `tokio::spawn`
 would panic there. Each worker yields at a cooperative cancellation point,
-then claims one unit with `safe_add_start` and does the work: the only
-suspension point is before the claim, so an abort lands after the previous unit
-was published.
+then claims one unit with `claim_guarded` and does the work, committing the
+guard once the unit is published. The claim guard re-queues a span dropped
+before it is committed, so even a hard abort between claim and publish loses
+no work.
 
 ```rust
-use fast_steal::{ArmedTask, Claim, Executor, Handle, StealOutcome, TaskQueue};
+use fast_steal::{ArmedTask, Executor, Handle, StealOutcome, TaskQueue};
 use std::collections::HashMap;
 use tokio::{runtime::Handle as RuntimeHandle, sync::mpsc, task::AbortHandle};
 
@@ -57,10 +58,10 @@ struct TokioHandle {
 
 impl Handle for TokioHandle {
     fn abort(&mut self) {
-        // Cooperative cancellation: the worker can only be aborted where its
-        // future suspends, and it yields only *between* publishing one unit and
-        // claiming the next. A hard stop in the middle of a claim would lose
-        // the claimed-but-unwritten span.
+        // The worker claims through `claim_guarded`, whose guard re-queues any
+        // span dropped before it is committed, so even this hard abort loses no
+        // claimed-but-unpublished work. Cooperative cancellation is still
+        // preferred to avoid re-downloading bytes discarded mid-unit.
         self.abort.abort();
     }
 }
@@ -96,18 +97,20 @@ impl Executor for TokioExecutor {
                     continue;
                 }
 
-                // Claim before computing. `safe_add_start` advances the shared
+                // Claim before computing. `claim_guarded` advances the shared
                 // cursor atomically, so two workers can never compute the same
                 // unit *within this cursor*; two overlapping ranges are two
                 // units and both run (see `TaskQueue::new`). A stale
                 // `current.start` yields a shorter span that begins at the real
-                // cursor; always use the returned range.
-                let i = match task.safe_add_start(current.start, 1) {
-                    Claim::Span(span) | Claim::Last(span) => span.start,
-                    Claim::Exhausted => continue,
+                // cursor; always use the returned range. The guard re-queues the
+                // span if this future is dropped before `commit`.
+                let Some(guard) = task_queue.claim_guarded(&task, current.start, 1) else {
+                    continue;
                 };
+                let i = guard.span().start;
                 let res = fib(i);
                 tx.send((i, res)).unwrap();
+                guard.commit();
             }
         });
         TokioHandle {
@@ -173,26 +176,29 @@ async fn main() {
 
 ## API notes
 
-### `Claim`
+### `Claim` and `ClaimGuard`
 
-[`ArmedTask::safe_add_start`] atomically advances the shared cursor and reports what
-the caller got:
+[`TaskQueue::claim_guarded`] atomically advances the shared cursor and reports what
+the caller got, wrapped in a [`ClaimGuard`]:
 
-- `Claim::Span(range)` — claimed `range`; work may remain after it.
-- `Claim::Last(range)` — claimed `range`, which consumed the rest of the task as
-  of that claim. Later splits never shrink the end below `range.end`, so a
-  `Last` stays the last claim.
-- `Claim::Exhausted` — nothing was claimable: the cursor is already at the end,
-  the supplied `start` ran ahead of it, or the call asked for no forward progress
-  (a zero bias, or a `start` far enough behind the cursor that `start + bias` does
-  not pass it).
+- `Some(guard)` with `guard.is_last() == false` — claimed `guard.span()`; work may
+  remain after it (`Claim::Span`).
+- `Some(guard)` with `guard.is_last() == true` — claimed `guard.span()`, which
+  consumed the rest of the task as of that claim (`Claim::Last`). Later splits
+  never shrink the end below `span.end`, so a `Last` stays the last claim.
+- `None` — nothing was claimable (`Claim::Exhausted`): the cursor is already at
+  the end, the supplied `start` ran ahead of it, or the call asked for no forward
+  progress (a zero bias, or a `start` far enough behind the cursor that
+  `start + bias` does not pass it).
 
-Always use the returned range instead of assuming `start..start + bias`: a stale
+Always use the returned span instead of assuming `start..start + bias`: a stale
 `start` still succeeds, but the span begins at the real cursor and is shorter
 than the bias. Claim before computing, so two workers never compute the same
-unit; then publish the claimed unit before the next suspension point, so a
-cancellation cannot drop it. The claim is what moves the cursor past the span,
-so an await between the claim and the publish lets an abort truncate it.
+unit. The guard owns the span until you call `guard.commit()`; call it right
+after the span reaches its sink (a successful send/write). If the worker's
+future is dropped before committing — a hard abort, a runtime shutdown — the
+guard's `Drop` re-queues the span so another worker picks it up, closing the
+claim→publish hole. Committing is lock-free and does no queue work.
 
 ### `StealOutcome`
 
@@ -259,16 +265,18 @@ size, and an optional executor:
   target until the next `set_threads` call, which fills it with new workers; the
   queue never spawns a worker on its own.
 - Shrinking aborts the surplus workers and returns their not-yet-claimed ranges
-  to `waiting` for the survivors. `Handle::abort` must be cooperative — it may
-  signal the worker but must not synchronously terminate a future that has
-  already claimed a span, because that span is past the cursor and no sweep can
-  reclaim it — and it must not panic: the drained ranges are already back in
+  to `waiting` for the survivors. A span a worker already claimed through
+  [`TaskQueue::claim_guarded`] but had not committed is re-queued by its
+  [`ClaimGuard`]'s `Drop`, so even a hard abort loses no claimed work; cooperative
+  cancellation is still preferred to avoid re-downloading bytes discarded
+  mid-unit. `Handle::abort` must not panic: the drained ranges are already back in
   `waiting` when an unwind happens, but the handles it had not reached are
   dropped without aborting their workers.
 - `Executor::execute` is called while the queue's lock is held, for both the
   `waiting` drain and every split, so it must not re-enter the queue.
 
-[`ArmedTask::safe_add_start`]: https://docs.rs/fast-steal/latest/fast_steal/struct.ArmedTask.html#method.safe_add_start
+[`TaskQueue::claim_guarded`]: https://docs.rs/fast-steal/latest/fast_steal/struct.TaskQueue.html#method.claim_guarded
+[`ClaimGuard`]: https://docs.rs/fast-steal/latest/fast_steal/struct.ClaimGuard.html
 [`TaskQueue::add`]: https://docs.rs/fast-steal/latest/fast_steal/struct.TaskQueue.html#method.add
 [`TaskQueue::steal`]: https://docs.rs/fast-steal/latest/fast_steal/struct.TaskQueue.html#method.steal
 [`TaskQueue::set_threads`]: https://docs.rs/fast-steal/latest/fast_steal/struct.TaskQueue.html#method.set_threads
