@@ -362,7 +362,6 @@ dependencies = [
  "soft-canonicalize",
  "thiserror",
  "tokio",
- "tokio-util",
  "toml",
  "url",
  "urlencoding",
@@ -380,7 +379,6 @@ dependencies = [
  "parking_lot",
  "tempfile",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]
