@@ -60,7 +60,8 @@ mod event;
 
 pub use event::QueueEvent;
 
-use crate::{CancellationToken, Ctx, Event, StartPolicy, State, TerminationReason};
+use crate::engine::shutdown::CtlShutdown;
+use crate::{Ctx, Event, StartPolicy, State, TerminationReason};
 use crossfire::{MAsyncRx, MTx, mpmc::List};
 use parking_lot::Mutex;
 use std::{
@@ -68,7 +69,7 @@ use std::{
     hash::Hash,
     sync::Arc,
 };
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, task::JoinSet};
 
 /// Sending half of the queue event channel, for a queue keyed by `K`.
 pub type QueueTx<K> = MTx<List<QueueEvent<K>>>;
@@ -102,8 +103,7 @@ pub enum QueueError {
 /// and watch the matching [`QueueRx`]. [`Queue::cancel`] stops a queued or
 /// running task by key. Cloning a `Queue` shares the same tasks; dropping the
 /// last caller-owned clone clears tasks still waiting for a slot (they never
-/// start or touch the disk), while already-running tasks keep running to
-/// completion.
+/// start or touch the disk) and aborts all running task futures directly.
 ///
 /// The queue never blocks on its event channel and does not report a closed one:
 /// once the receiver is dropped every event becomes a no-op, while the tasks keep
@@ -124,8 +124,10 @@ struct QueueState<K> {
     limit: usize,
     /// Tasks waiting for a slot, in arrival order.
     pending: VecDeque<(K, PendingRun)>,
-    /// Keys holding a slot, with the token that cancels the running task.
-    running: HashMap<K, CancellationToken>,
+    /// Keys holding a slot, with the private shutdown flag for each task.
+    running: HashMap<K, CtlShutdown>,
+    /// Owned drive futures. Dropping the last caller handle aborts them all.
+    runs: JoinSet<()>,
     /// Whether a thread is currently admitting tasks. Re-entrant pumps (a
     /// `SlotGuard::drop` caused by a closed runtime dropping a future inside
     /// `Handle::spawn`) return immediately and let the outer loop continue.
@@ -171,7 +173,13 @@ impl<K: 'static> Drop for Queue<K> {
             // No caller can observe or cancel these any more: tasks that were
             // only queued must never start or touch the disk. Their `Queued`
             // notifications are already on the stream and stay there.
+            // Running tasks are stopped by triggering their shutdown flags and
+            // aborting the `JoinSet` that owns their drive futures.
             state.pending.clear();
+            for shutdown in state.running.values() {
+                shutdown.trigger();
+            }
+            state.runs.abort_all();
         }
     }
 }
@@ -202,6 +210,7 @@ where
                 limit: concurrency.max(1),
                 pending: VecDeque::new(),
                 running: HashMap::new(),
+                runs: JoinSet::new(),
                 pumping: false,
                 handles: 1,
             })),
@@ -255,7 +264,7 @@ where
     /// would deadlock on that re-entry. A `pumping` flag makes that re-entrant
     /// pump a no-op while this loop re-checks the freed slot itself.
     fn pump(&self) {
-        let Ok(handle) = Handle::try_current() else {
+        let Ok(_handle) = Handle::try_current() else {
             // Nothing can run right now. Keep the tasks queued: the next
             // `push`/`finish` inside a runtime starts them.
             return;
@@ -283,7 +292,7 @@ where
                     state.pumping = false;
                     return;
                 };
-                state.running.insert(id.clone(), run.ctx.token().clone());
+                state.running.insert(id.clone(), run.ctx.shutdown().clone());
                 // Emit `Started` before the future is spawned. A task dropped
                 // before its first poll (for example when the runtime shuts
                 // down) then still has a `Started` before the `SlotGuard`
@@ -298,7 +307,10 @@ where
                 (slot, id, run)
             };
             let (slot, id, run) = next;
-            handle.spawn(self.internal_clone().drive(slot, id, run));
+            self.state
+                .lock()
+                .runs
+                .spawn(self.internal_clone().drive(slot, id, run));
         }
     }
 
@@ -306,7 +318,7 @@ where
     ///
     /// A task still waiting for a slot is removed and reported as
     /// [`QueueEvent::Cancelled`] without ever running; a running task has its
-    /// cancellation token triggered, and its own run reports the outcome.
+    /// private shutdown triggered, and its own run reports the outcome.
     /// Returns whether `id` named a task the queue still knew about. A running
     /// task is only removed when its terminal event is published under the queue
     /// lock, so `true` also covers the short window after the run itself ended
@@ -317,8 +329,8 @@ where
     /// [`QueueError::AlreadyQueued`].
     pub fn cancel(&self, id: &K) -> bool {
         let mut guard = self.state.lock();
-        if let Some(token) = guard.running.get(id) {
-            token.cancel();
+        if let Some(shutdown) = guard.running.get(id) {
+            shutdown.trigger();
             return true;
         }
         if let Some(pos) = guard.pending.iter().position(|(key, _)| key == id) {
@@ -346,14 +358,14 @@ where
         // retry from a queue consumer (and stall its view of a slow probe).
         let (tx, rx) = crate::create_channel();
         let mut terminal = None;
-        // Resolving (prefetch) is watched by the cancel token too: dropping the
-        // future abandons the request, so cancelling a task that is still probing
-        // the remote does not wait out its retries.
+        // Resolving (prefetch) is watched by the private shutdown flag too:
+        // dropping the future abandons the request, so cancelling a task that is
+        // still probing the remote does not wait out its retries.
         let mut build_fut = Box::pin(state.build(&tx));
         let resolution = loop {
             tokio::select! {
                 biased;
-                () = ctx.token().cancelled() => break None,
+                () = ctx.shutdown().notified() => break None,
                 event = rx.recv() => {
                     if let Ok(event) = event {
                         forward_task_event(&self.tx, &id, &mut terminal, event);
@@ -370,12 +382,14 @@ where
         //   - success: `start` takes `tx` and drops it when the run finishes,
         //   - failure: the failure events are still ours to publish, so emit them
         //     and drop `tx` ourselves.
+        let mut handle = None;
         match resolution {
             None => drop(tx),
             Some(Ok(ready)) => {
                 // `start` returns as soon as the run is spawned; its events
-                // arrive on `tx` while `rx` is drained below.
-                drop(ready.start(policy, tx, &ctx));
+                // arrive on `tx` while `rx` is drained below. Keep the handle
+                // alive until the drain finishes: dropping it aborts the run.
+                handle = Some(ready.start(policy, tx, &ctx));
             }
             Some(Err(e)) => {
                 // Keep the "one Terminated per task" contract even when the
@@ -390,9 +404,12 @@ where
         while let Ok(event) = rx.recv().await {
             forward_task_event(&self.tx, &id, &mut terminal, event);
         }
+        // The run's event channel closed; the run itself has finished, so the
+        // handle can go without aborting anything.
+        drop(handle);
         // A panicking run drops its sender before reporting; keep the
         // "exactly one `Terminated` per started task" contract.
-        let terminal = terminal.unwrap_or(if ctx.token().is_cancelled() {
+        let terminal = terminal.unwrap_or(if ctx.is_cancelled() {
             Event::Terminated(TerminationReason::Cancelled)
         } else {
             Event::Terminated(TerminationReason::Failed)
@@ -482,11 +499,7 @@ mod tests {
         let queue = Queue::new(1, tx);
         // Fill the only slot with a task that never runs here, then queue one
         // more so `cancel` sees it as waiting.
-        queue
-            .state
-            .lock()
-            .running
-            .insert(0, Ctx::new().token().clone());
+        queue.state.lock().running.insert(0, CtlShutdown::new());
         queue.state.lock().pending.push_back(waiting(7));
 
         assert!(queue.cancel(&7));
