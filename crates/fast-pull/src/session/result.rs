@@ -2,22 +2,23 @@
 
 use crate::Event;
 use crate::session::control::{SessionControl, SessionState};
+use crate::session::shutdown::ShutdownFlag;
 use crate::utils::ForceSend;
 use crossfire::{MAsyncRx, mpmc};
 use fast_steal::{Executor, TaskQueue};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio_util::sync::CancellationToken;
 
 /// Shared state of an active download session.
 ///
 /// Owned inside an `Arc` by [`DownloadResult`]. Because all clones of a
 /// `DownloadResult` share the **same** `Arc<DownloadResultInner>`, the `Drop`
 /// impl below runs exactly once — when the last clone is dropped. That is where
-/// cancellation happens, giving `DownloadResult` `Arc`-style "last owner gone →
-/// release" semantics: the download keeps running as long as any handle is
-/// alive, and is cancelled only when the final one is dropped.
+/// the session's owned tasks are torn down: the `JoinSet` of worker futures
+/// (inside `task_queue`'s executor) and the supervisor `JoinHandle` drop and
+/// abort their futures directly, giving `DownloadResult` `Arc`-style "last
+/// owner gone → release" semantics without any cancellation signal object.
 ///
 /// `E::Handle: Send` is required, not incidental: the queue's worker handles
 /// live in the shared `TaskQueue`, so without it this type would not be
@@ -39,24 +40,26 @@ where
     /// download is running. It reaches the session's channels through a weak
     /// reference, so retaining it here never keeps a finished session open.
     task_queue: Option<(E, TaskQueue<E::Handle>)>,
+    /// The supervisor future, owned here so dropping this inner value aborts
+    /// it directly (which in turn aborts the pull task and unparks the blocking
+    /// write driver). `None` for a test handle that spawns no tasks.
+    _supervisor: Option<tokio::task::JoinHandle<()>>,
     /// Live lower bound on how finely a worker may split a range when it steals,
     /// shared with the session's executor. `None` for a single-threaded session,
     /// which has no work-stealing and so no granularity to change.
     min_chunk_size: Option<Arc<AtomicU64>>,
-    /// Session-wide cancellation token, shared (as a clone) with every worker
-    /// and with the `spawn_blocking` push driver. [`abort`](Self::abort) cancels
-    /// this root token, which broadcasts to all linked child tokens — including
-    /// workers spawned *after* the cancel call — so a late worker observes
-    /// cancellation on its next poll instead of needing a separate one-shot
-    /// notify per handle. Cancellation is terminal: once cancelled it never
+    /// Private shutdown notification used only to stop the `spawn_blocking`
+    /// write driver and to record the session's terminal state. There is no
+    /// public token: workers are aborted by dropping their `JoinSet`, not by
+    /// observing this flag. Shutdown is terminal: once triggered it never
     /// clears, so `is_aborted` stays `true` for the rest of the session.
-    abort_token: CancellationToken,
+    shutdown: ShutdownFlag,
     /// The session's end-state control shared with the write driver and the
-    /// supervisor. [`abort`](Self::abort) claims it before cancelling the
-    /// token, so a flush or stall check that is about to report `Stalled`
-    /// loses the claim instead of attributing the end to the engine. `None`
-    /// for a handle built by the test-only
-    /// [`DownloadResult::new_for_tests`], which spawns no tasks.
+    /// supervisor. [`abort`](Self::abort) claims it before triggering shutdown,
+    /// so a flush or stall check that is about to report `Stalled` loses the
+    /// claim instead of attributing the end to the engine. `None` for a handle
+    /// built by the test-only [`DownloadResult::new_for_tests`], which spawns
+    /// no tasks.
     control: Option<Arc<SessionControl<RE, WE>>>,
 }
 
@@ -70,7 +73,7 @@ where
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DownloadResultInner")
             .field("event_chain", &self.event_chain)
-            .field("is_aborted", &self.abort_token.is_cancelled())
+            .field("is_aborted", &self.shutdown.is_triggered())
             .finish_non_exhaustive()
     }
 }
@@ -82,11 +85,15 @@ where
     RE: Send + Unpin + 'static,
     WE: Send + Unpin + 'static,
 {
-    /// Cancel the session's root token.
+    /// Cancel the session.
     ///
-    /// Every worker, the write driver and the pull side observe it at their next
-    /// cancellation point; this call does not wait for them and cannot interrupt
-    /// a `push` or `flush` already in progress.
+    /// Claims the end-state control as `aborted` and triggers the private
+    /// shutdown signal, which wakes the `spawn_blocking` write driver. The
+    /// worker `JoinSet` is **not** touched here — the last handle's `Drop`
+    /// aborts it; until then explicit `abort()` lets workers wind down through
+    /// their own cooperative shutdown point and finish publishing an in-flight
+    /// span. This call does not wait for any task and cannot interrupt a `push`
+    /// or `flush` already in progress.
     ///
     /// The end-state control is claimed first, so a flush or stall check that
     /// is about to report [`Event::Stalled`] sees the caller's abort and stays
@@ -95,7 +102,7 @@ where
         if let Some(control) = &self.control {
             control.abort();
         } else {
-            self.abort_token.cancel();
+            self.shutdown.trigger();
         }
     }
 
@@ -129,7 +136,7 @@ where
 
     #[must_use]
     pub fn is_aborted(&self) -> bool {
-        self.abort_token.is_cancelled()
+        self.shutdown.is_triggered()
     }
 }
 
@@ -141,7 +148,13 @@ where
     WE: Send + Unpin + 'static,
 {
     fn drop(&mut self) {
+        // Claim the end state and wake the blocking write driver before the
+        // owned futures go away, so a flush or stall check cannot report this
+        // drop as an engine stall.
         self.abort();
+        // Field order: `supervisor` then `task_queue` (holding the executor and
+        // its `JoinSet`) drop here, aborting their futures directly. No token
+        // is involved in stopping them.
     }
 }
 
@@ -235,25 +248,27 @@ where
     pub fn new_for_tests(
         event_chain: MAsyncRx<mpmc::List<Event<RE, WE>>>,
         task_queue: Option<(E, TaskQueue<E::Handle>)>,
-        abort_token: CancellationToken,
+        shutdown: ShutdownFlag,
         min_chunk_size: Option<Arc<AtomicU64>>,
     ) -> Self {
         Self {
             inner: ForceSend::new(Arc::new(DownloadResultInner {
                 event_chain,
                 task_queue,
+                _supervisor: None,
                 min_chunk_size,
-                abort_token,
+                shutdown,
                 control: None,
             })),
         }
     }
 
-    /// Construct a handle that shares the session's end-state control.
+    /// Construct a handle that owns the session's tasks and end-state control.
     pub(crate) fn with_control(
         event_chain: MAsyncRx<mpmc::List<Event<RE, WE>>>,
         task_queue: Option<(E, TaskQueue<E::Handle>)>,
-        abort_token: CancellationToken,
+        supervisor: Option<tokio::task::JoinHandle<()>>,
+        shutdown: ShutdownFlag,
         min_chunk_size: Option<Arc<AtomicU64>>,
         control: Arc<SessionControl<RE, WE>>,
     ) -> Self {
@@ -261,8 +276,9 @@ where
             inner: ForceSend::new(Arc::new(DownloadResultInner {
                 event_chain,
                 task_queue,
+                _supervisor: supervisor,
                 min_chunk_size,
-                abort_token,
+                shutdown,
                 control: Some(control),
             })),
         }
@@ -1065,10 +1081,10 @@ mod tests {
         use super::DownloadResult;
         use crate::session::clock::ProgressClock;
         use crate::session::control::{SessionControl, SessionState};
+        use crate::session::shutdown::ShutdownFlag;
         use crossfire::mpmc;
         use fast_steal::{ArmedTask, Executor, Handle, TaskQueue};
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio_util::sync::CancellationToken;
 
         struct CountingExecutor {
             spawns: Arc<AtomicUsize>,
@@ -1092,11 +1108,11 @@ mod tests {
 
         let make = |stall_timeout: Duration| {
             let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
-            let token = CancellationToken::new();
+            let shutdown = ShutdownFlag::new();
             let clock = Arc::new(ProgressClock::new());
             let control = Arc::new(SessionControl::new(
                 &tx,
-                token.clone(),
+                shutdown.clone(),
                 clock,
                 stall_timeout,
             ));
@@ -1108,7 +1124,8 @@ mod tests {
             let result = DownloadResult::with_control(
                 rx,
                 Some((executor, queue)),
-                token,
+                None,
+                shutdown,
                 None,
                 control.clone(),
             );
@@ -1148,8 +1165,8 @@ mod tests {
         drop(completed);
 
         let (cancelled, spawns, control) = make(Duration::ZERO);
-        control.token().cancel();
-        check_noop("a directly cancelled token", &cancelled, &spawns);
+        control.shutdown().trigger();
+        check_noop("a directly triggered shutdown", &cancelled, &spawns);
         drop(cancelled);
 
         let (flushing, spawns, control) = make(Duration::ZERO);
