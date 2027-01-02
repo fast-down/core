@@ -6,3 +6,4 @@ pub mod clock;
 pub mod control;
 pub mod panic;
 pub mod result;
+pub mod shutdown;

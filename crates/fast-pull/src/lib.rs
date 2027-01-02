@@ -36,5 +36,7 @@ pub use pusher::mmap::MmapFilePusher;
 pub use pusher::std::StdFilePusher;
 
 pub use session::result::DownloadResult;
+#[doc(hidden)]
+pub use session::shutdown::ShutdownFlag;
 
 pub use utils::mock;
