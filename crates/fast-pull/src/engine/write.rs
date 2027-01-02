@@ -46,7 +46,7 @@ where
     RE: Send + Unpin + 'static,
     WE: PushError,
 {
-    /// The session's end-state control, event channel, cancellation token,
+    /// The session's end-state control, event channel, private shutdown signal,
     /// progress clock and stall window.
     pub control: &'a SessionControl<RE, WE>,
     /// Delay before retrying a rejected chunk.
@@ -98,10 +98,10 @@ where
         // A user `Pusher` destructor that panics while a push or flush call is
         // already unwinding would abort the process before the driver's panic
         // guard can cancel the session. The wrapper swallows that second panic
-        // and cancels `token` before the unwind continues.
+        // and triggers shutdown before the unwind continues.
         let mut pusher = CatchUnwindDrop::with_cancel(pusher, self.control);
         let mut policy = PushPolicy::new(self.retry_gap, self.max_unproductive_pushes);
-        let waiter = Waiter::new(self.control.token());
+        let waiter = Waiter::new(self.control.shutdown());
         let clock = self.control.clock();
         loop {
             if self.control.is_cancelled() {
@@ -201,8 +201,8 @@ where
                                 }
                                 // The pull task/supervisor may be gone (runtime
                                 // shutdown), so no one may unpark us when the
-                                // token is cancelled. The waiter wakes at least
-                                // every `PUSH_POLL` to re-check the token, but
+                                // shutdown is triggered. The waiter wakes at least
+                                // every `PUSH_POLL` to re-check shutdown, but
                                 // does not shorten the wait: the next attempt
                                 // still starts only once the whole `gap`
                                 // deadline has passed.
@@ -320,9 +320,9 @@ where
             clock.stamp(),
             clock.push_stamp(),
         );
-        let waiter = Waiter::new(control.token());
+        let waiter = Waiter::new(control.shutdown());
         loop {
-            // The token and then the window are checked before an attempt
+            // Shutdown and then the window are checked before an attempt
             // starts: a wait that reached the deadline must not launch another
             // `flush()` (it could succeed without `Stalled`, or block for
             // another whole call).
@@ -355,17 +355,17 @@ where
                     // A caller may abort while this attempt is inside
                     // `pusher.flush()`, where no cancellation point exists. The
                     // window has run out too, but the end was the caller's
-                    // decision: `expire_flush_window` rechecks the token and
+                    // decision: `expire_flush_window` rechecks shutdown and
                     // suppresses `Stalled` for it, closing the narrower race
-                    // and covering a token cancelled directly by the sink.
+                    // and covering a shutdown triggered directly by the sink.
                     control.expire_flush_window();
                     return false;
                 }
                 FlushStep::Retry { wait } => {
                     // The supervisor may be gone (runtime shutdown), so the
-                    // token cancellation may not be followed by an `unpark`.
+                    // shutdown may not be followed by an `unpark`.
                     // The waiter wakes at least every `PUSH_POLL` to re-check
-                    // the token, but does not shorten the wait: the next
+                    // shutdown, but does not shorten the wait: the next
                     // attempt still starts only once the whole `wait` (which
                     // already accounts for the remaining stall window) has
                     // elapsed.
@@ -389,16 +389,16 @@ mod tests {
     use crate::engine::wait::PUSH_POLL;
     use crate::session::clock::ProgressClock;
     use crate::session::control::SessionState;
+    use crate::session::shutdown::ShutdownFlag;
     use crossfire::mpmc;
     use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio_util::sync::CancellationToken;
 
     /// Persists one byte, hands the tail back, and cancels the session so the
     /// driver returns immediately after that single partial write.
     struct PartialThenCancel {
-        token: CancellationToken,
+        shutdown: ShutdownFlag,
         pushes: Arc<AtomicUsize>,
     }
 
@@ -412,7 +412,7 @@ mod tests {
             // One byte reached the sink before it failed: the prefix is real
             // progress even though the chunk as a whole was rejected.
             let rem = bytes.slice(1..);
-            self.token.cancel();
+            self.shutdown.trigger();
             Err((std::io::Error::other("partial"), rem))
         }
     }
@@ -423,7 +423,7 @@ mod tests {
         // sink that kept persisting a prefix and then failing was judged
         // stalled even though the `.part` file was still growing.
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
 
         let stall_timeout = Duration::from_millis(500);
@@ -437,7 +437,7 @@ mod tests {
         );
 
         let pushes = Arc::new(AtomicUsize::new(0));
-        let control = SessionControl::new(&tx, token.clone(), clock.clone(), stall_timeout);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock.clone(), stall_timeout);
         let ctx = Ctx {
             control: &control,
             retry_gap: Duration::ZERO,
@@ -446,7 +446,7 @@ mod tests {
         let mut first = true;
         ctx.run(
             PartialThenCancel {
-                token,
+                shutdown,
                 pushes: pushes.clone(),
             },
             || {
@@ -528,13 +528,13 @@ mod tests {
         // A window measured from the first failure would cancel the session at
         // ~`stall_timeout` with most of the buffer still unwritten.
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let stall_timeout = Duration::from_millis(50);
         // Eight attempts of ~10 ms are ~90 ms: past the window, and the ninth
         // attempt sees `remaining == 0` and succeeds.
         let remaining = Arc::new(AtomicUsize::new(8));
-        let control = SessionControl::new(&tx, token.clone(), clock.clone(), stall_timeout);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock.clone(), stall_timeout);
         let ctx = Ctx {
             control: &control,
             retry_gap: Duration::ZERO,
@@ -555,7 +555,7 @@ mod tests {
             "the flush must run to completion"
         );
         assert!(
-            !token.is_cancelled(),
+            !shutdown.is_triggered(),
             "a flush that is still persisting bytes must not abort the session"
         );
         assert!(
@@ -607,10 +607,10 @@ mod tests {
         // `push_stamp` can report progress here.
         let clock = Arc::new(ProgressClock::new());
         clock.last_ms.store(1_000_000, Ordering::Relaxed);
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let remaining = Arc::new(AtomicUsize::new(5));
-        let control = SessionControl::new(&tx, token.clone(), clock.clone(), Duration::ZERO);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock.clone(), Duration::ZERO);
         let ctx = Ctx {
             control: &control,
             retry_gap: Duration::ZERO,
@@ -630,7 +630,7 @@ mod tests {
             0,
             "every failing attempt must run: each one reported a write"
         );
-        assert!(!token.is_cancelled(), "the flush must not be abandoned");
+        assert!(!shutdown.is_triggered(), "the flush must not be abandoned");
     }
 
     #[test]
@@ -641,10 +641,10 @@ mod tests {
         // that cannot move the pinned millisecond clock.
         let clock = Arc::new(ProgressClock::new());
         clock.last_ms.store(1_000_000, Ordering::Relaxed);
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let remaining = Arc::new(AtomicUsize::new(5));
-        let control = SessionControl::new(&tx, token.clone(), clock.clone(), Duration::ZERO);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock.clone(), Duration::ZERO);
         let ctx = Ctx {
             control: &control,
             retry_gap: Duration::ZERO,
@@ -665,7 +665,7 @@ mod tests {
             3,
             "`1` tolerates one zero-progress flush and gives up on the second"
         );
-        assert!(token.is_cancelled());
+        assert!(shutdown.is_triggered());
         assert_eq!(
             control.state(),
             SessionState::ABORTED,
@@ -678,10 +678,10 @@ mod tests {
         // The restart must not turn a dead sink into an endless retry: without
         // a beat the window keeps running from the first failure.
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let stall_timeout = Duration::from_millis(50);
-        let control = SessionControl::new(&tx, token.clone(), clock, stall_timeout);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock, stall_timeout);
         let ctx = Ctx {
             control: &control,
             retry_gap: Duration::ZERO,
@@ -691,7 +691,7 @@ mod tests {
         ctx.run(DeadFlush, || Received::Closed);
 
         assert!(
-            token.is_cancelled(),
+            shutdown.is_triggered(),
             "a flush that moves nothing must abort the session"
         );
         assert!(
@@ -701,7 +701,7 @@ mod tests {
         );
 
         // The give-up must be observable as a stall, not just as a cancelled
-        // token: a caller that distinguishes an engine timeout from its own
+        // shutdown: a caller that distinguishes an engine timeout from its own
         // `abort()` reads `Stalled`. Once the flush owns the session the stall
         // timer cannot win, so this event can only come from here.
         let mut events = Vec::new();
@@ -722,7 +722,7 @@ mod tests {
     /// cancellation point runs), cancels the session exactly like a caller's
     /// `abort` landing on a blocking `flush`.
     struct CancelDuringSecondFlush {
-        token: CancellationToken,
+        shutdown: ShutdownFlag,
         attempts: Arc<AtomicUsize>,
     }
 
@@ -743,7 +743,7 @@ mod tests {
             // The stall window runs out during this call, and so does the
             // caller's patience: the abort is only visible after it returns.
             std::thread::sleep(Duration::from_millis(60));
-            self.token.cancel();
+            self.shutdown.trigger();
             Err(std::io::Error::other("aborted by the caller"))
         }
     }
@@ -755,11 +755,11 @@ mod tests {
         // Reporting `Stalled` would attribute the end to the engine's window and
         // erase the distinction `abort()` exists to provide.
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let stall_timeout = Duration::from_millis(50);
         let attempts = Arc::new(AtomicUsize::new(0));
-        let control = SessionControl::new(&tx, token.clone(), clock, stall_timeout);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock, stall_timeout);
         let ctx = Ctx {
             control: &control,
             retry_gap: Duration::ZERO,
@@ -767,7 +767,7 @@ mod tests {
         };
         ctx.run(
             CancelDuringSecondFlush {
-                token: token.clone(),
+                shutdown: shutdown.clone(),
                 attempts: attempts.clone(),
             },
             || Received::Closed,
@@ -779,7 +779,7 @@ mod tests {
             "the abort must land on the attempt that was already running"
         );
         assert!(
-            token.is_cancelled(),
+            shutdown.is_triggered(),
             "the caller's abort still ended the session"
         );
         let mut events = Vec::new();
@@ -823,9 +823,9 @@ mod tests {
         // must not be flushed: a partial or failing flush would only add work to
         // an aborted session and could persist a truncated file.
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
-        let control = SessionControl::new(&tx, token, clock, Duration::from_millis(50));
+        let control = SessionControl::new(&tx, shutdown, clock, Duration::from_millis(50));
         assert!(
             control.on_stall_timeout(Instant::now() + Duration::from_secs(1)),
             "the stall timer decides first"
@@ -857,9 +857,9 @@ mod tests {
         // stalled session must not announce `Flushing` or touch the sink.
         let timeout = Duration::from_millis(50);
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
-        let control = SessionControl::new(&tx, token, clock, timeout);
+        let control = SessionControl::new(&tx, shutdown, clock, timeout);
         assert!(
             control.on_stall_timeout(Instant::now() + timeout + Duration::from_millis(1)),
             "the stall timer decides first"
@@ -928,14 +928,14 @@ mod tests {
         // be aborted and the buffered bytes must reach the sink.
         let stall_timeout = Duration::from_millis(50);
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let flushes = Arc::new(AtomicUsize::new(0));
         let control = Arc::new(SessionControl::new(
             &tx,
-            token.clone(),
+            shutdown.clone(),
             clock.clone(),
             stall_timeout,
         ));
@@ -986,7 +986,7 @@ mod tests {
         );
         tokio::time::sleep(stall_timeout * 3).await;
         assert!(
-            !token.is_cancelled(),
+            !shutdown.is_triggered(),
             "the stall check must not cancel a session whose flush already began"
         );
         assert!(
@@ -1018,7 +1018,7 @@ mod tests {
             1,
             "the buffered flush must run to completion exactly once"
         );
-        assert!(!token.is_cancelled(), "the download completed normally");
+        assert!(!shutdown.is_triggered(), "the download completed normally");
         assert_eq!(
             control.state(),
             SessionState::COMPLETED,
@@ -1074,10 +1074,10 @@ mod tests {
         // ends the session, and the ending is a cancellation without `Stalled`
         // (the engine's bound, not its stall window, decided it).
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let flushes = Arc::new(AtomicUsize::new(0));
-        let control = SessionControl::new(&tx, token.clone(), clock, Duration::ZERO);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock, Duration::ZERO);
         let ctx = Ctx {
             control: &control,
             retry_gap: Duration::ZERO,
@@ -1096,7 +1096,7 @@ mod tests {
             4,
             "three failures are tolerated and the fourth ends the session"
         );
-        assert!(token.is_cancelled());
+        assert!(shutdown.is_triggered());
         assert_eq!(
             control.state(),
             SessionState::ABORTED,
@@ -1133,10 +1133,10 @@ mod tests {
         // `stall_timeout` the session never ended at all. The bound has to stop
         // the driver without a flush, and the session must report the abort.
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let pushes = Arc::new(AtomicUsize::new(0));
-        let control = SessionControl::new(&tx, token.clone(), clock, Duration::ZERO);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock, Duration::ZERO);
         let ctx = Ctx {
             control: &control,
             retry_gap: Duration::ZERO,
@@ -1162,7 +1162,7 @@ mod tests {
             4,
             "`3` tolerates three zero-progress attempts and gives up on the fourth"
         );
-        assert!(token.is_cancelled(), "giving up must cancel the session");
+        assert!(shutdown.is_triggered(), "giving up must cancel the session");
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "the bound must end the driver promptly, took {:?}",
@@ -1200,11 +1200,11 @@ mod tests {
         // supervisor whose timer already passed its idle check loses the state
         // transition and stays silent.
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let control = Arc::new(SessionControl::new(
             &tx,
-            token.clone(),
+            shutdown.clone(),
             clock,
             Duration::from_millis(10),
         ));
@@ -1223,7 +1223,7 @@ mod tests {
             }
         });
         assert_eq!(control.state(), SessionState::ABORTED);
-        assert!(token.is_cancelled());
+        assert!(shutdown.is_triggered());
 
         // Model a supervisor timer that wakes after the give-up with an idle
         // clock: only the state transition can keep it from reporting a stall.
@@ -1246,7 +1246,7 @@ mod tests {
     struct DeadPushUntilQuit {
         pushes: Arc<AtomicUsize>,
         quit_after: usize,
-        token: CancellationToken,
+        shutdown: ShutdownFlag,
     }
 
     impl Pusher for DeadPushUntilQuit {
@@ -1256,7 +1256,7 @@ mod tests {
 
         fn push(&mut self, _: &ProgressEntry, bytes: Bytes) -> Result<(), (Self::Error, Bytes)> {
             if self.pushes.fetch_add(1, Ordering::SeqCst) + 1 >= self.quit_after {
-                self.token.cancel();
+                self.shutdown.trigger();
             }
             Err((std::io::Error::other("dead push"), bytes))
         }
@@ -1267,10 +1267,10 @@ mod tests {
         // `0` has to keep the documented "no bound" semantics, or a session that
         // relies on `stall_timeout` (or on its own abort) would end early.
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let pushes = Arc::new(AtomicUsize::new(0));
-        let control = SessionControl::new(&tx, token.clone(), clock, Duration::ZERO);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock, Duration::ZERO);
         let ctx = Ctx {
             control: &control,
             retry_gap: Duration::ZERO,
@@ -1281,7 +1281,7 @@ mod tests {
             DeadPushUntilQuit {
                 pushes: pushes.clone(),
                 quit_after: 6,
-                token: token.clone(),
+                shutdown: shutdown.clone(),
             },
             || {
                 if std::mem::take(&mut first) {
@@ -1297,7 +1297,7 @@ mod tests {
             6,
             "`0` must not impose any bound"
         );
-        assert!(token.is_cancelled(), "the sink cancelled the session");
+        assert!(shutdown.is_triggered(), "the sink cancelled the session");
     }
 
     /// Records every push and returns a remainder longer than the chunk, which
@@ -1340,10 +1340,10 @@ mod tests {
         // the buffer on every retry. It must keep the original chunk and offset,
         // count the attempt as zero progress, and let the bound end the session.
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let pushes = Arc::new(Mutex::new(Vec::new()));
-        let control = SessionControl::new(&tx, token.clone(), clock, Duration::ZERO);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock, Duration::ZERO);
         let ctx = Ctx {
             control: &control,
             retry_gap: Duration::ZERO,
@@ -1378,7 +1378,7 @@ mod tests {
             );
         }
         drop(pushes);
-        assert!(token.is_cancelled(), "the bound must end the session");
+        assert!(shutdown.is_triggered(), "the bound must end the session");
     }
 
     /// Records every push and returns the chunk's **prefix** — a remainder of a
@@ -1417,10 +1417,10 @@ mod tests {
         // half the chunk as written and shift the retry past bytes that are not
         // on disk; the suffix check must keep the offset and the payload.
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let pushes = Arc::new(Mutex::new(Vec::new()));
-        let control = SessionControl::new(&tx, token.clone(), clock, Duration::ZERO);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock, Duration::ZERO);
         let ctx = Ctx {
             control: &control,
             retry_gap: Duration::ZERO,
@@ -1459,7 +1459,7 @@ mod tests {
             );
         }
         drop(pushes);
-        assert!(token.is_cancelled(), "the bound must end the session");
+        assert!(shutdown.is_triggered(), "the bound must end the session");
     }
 
     /// Reports a listener-style write and then rejects the chunk without
@@ -1468,7 +1468,7 @@ mod tests {
         clock: Arc<ProgressClock>,
         pushes: Arc<AtomicUsize>,
         quit_after: usize,
-        token: CancellationToken,
+        shutdown: ShutdownFlag,
     }
 
     impl Pusher for ProgressThenReject {
@@ -1483,7 +1483,7 @@ mod tests {
             // `push` comes back untouched.
             self.clock.push_beat();
             if attempt >= self.quit_after {
-                self.token.cancel();
+                self.shutdown.trigger();
             }
             Err((std::io::Error::other("rejected"), bytes))
         }
@@ -1499,10 +1499,10 @@ mod tests {
         // invisible to the driver: every caller chunk came back whole, so
         // `written == 0` and the bound killed a sink that was still writing.
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let pushes = Arc::new(AtomicUsize::new(0));
-        let control = SessionControl::new(&tx, token.clone(), clock.clone(), Duration::ZERO);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock.clone(), Duration::ZERO);
         let ctx = Ctx {
             control: &control,
             retry_gap: Duration::ZERO,
@@ -1514,7 +1514,7 @@ mod tests {
                 clock,
                 pushes: pushes.clone(),
                 quit_after: 4,
-                token: token.clone(),
+                shutdown: shutdown.clone(),
             },
             || {
                 if std::mem::take(&mut first) {
@@ -1531,7 +1531,7 @@ mod tests {
             "each listener report must reset the zero-progress count"
         );
         assert!(
-            token.is_cancelled(),
+            shutdown.is_triggered(),
             "the sink cancelled the session itself"
         );
     }
@@ -1568,10 +1568,10 @@ mod tests {
         // a permanent error is checked first: the session is cancelled and the
         // accepted chunk is discarded with the rest of the buffer.
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let pushes = Arc::new(AtomicUsize::new(0));
-        let control = SessionControl::new(&tx, token.clone(), clock, Duration::ZERO);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock, Duration::ZERO);
         let ctx = Ctx {
             control: &control,
             retry_gap: Duration::ZERO,
@@ -1596,7 +1596,7 @@ mod tests {
             1,
             "a permanent error is not retried"
         );
-        assert!(token.is_cancelled());
+        assert!(shutdown.is_triggered());
         let mut events = Vec::new();
         while let Ok(event) = rx.try_recv() {
             events.push(event);
@@ -1646,10 +1646,10 @@ mod tests {
         // succeeded (or is still writing).
         let stall_timeout = Duration::from_millis(40);
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let flushes = Arc::new(AtomicUsize::new(0));
-        let control = SessionControl::new(&tx, token.clone(), clock, stall_timeout);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock, stall_timeout);
         let ctx = Ctx {
             control: &control,
             retry_gap: Duration::ZERO,
@@ -1676,7 +1676,7 @@ mod tests {
             "the test must outlive the window, took {elapsed:?}"
         );
         assert!(
-            !token.is_cancelled(),
+            !shutdown.is_triggered(),
             "a flush that returned `Ok` must complete the session even after the window"
         );
         assert_eq!(
@@ -1739,12 +1739,12 @@ mod tests {
         // repeat the error (and with a zero retry gap flood the channel), so the
         // driver must report it once, cancel, and leave the sink unflushed.
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let pushes = Arc::new(AtomicUsize::new(0));
         // A long gap: a retry would show up as a multi-second test, while the
         // permanent path returns at once.
-        let control = SessionControl::new(&tx, token.clone(), clock, Duration::ZERO);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock, Duration::ZERO);
         let ctx = Ctx {
             control: &control,
             retry_gap: Duration::from_secs(5),
@@ -1771,7 +1771,7 @@ mod tests {
             "no second push may follow"
         );
         assert!(
-            token.is_cancelled(),
+            shutdown.is_triggered(),
             "the permanent error cancels the session"
         );
         assert!(
@@ -1812,10 +1812,10 @@ mod tests {
         // Control for the test above: without the classification the identical
         // error is retried and the zero-progress bound ends the driver.
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let pushes = Arc::new(AtomicUsize::new(0));
-        let control = SessionControl::new(&tx, token.clone(), clock, Duration::ZERO);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock, Duration::ZERO);
         let ctx = Ctx {
             control: &control,
             retry_gap: Duration::ZERO,
@@ -1840,7 +1840,7 @@ mod tests {
             2,
             "`1` tolerates one zero-progress push and gives up on the second"
         );
-        assert!(token.is_cancelled());
+        assert!(shutdown.is_triggered());
     }
 
     #[test]
@@ -1854,9 +1854,9 @@ mod tests {
         // the whole test binary; the timeout only guards that regression.
         std::thread::spawn(move || {
             let clock = Arc::new(ProgressClock::new());
-            let token = CancellationToken::new();
+            let shutdown = ShutdownFlag::new();
             let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
-            let control = SessionControl::new(&tx, token.clone(), clock, Duration::ZERO);
+            let control = SessionControl::new(&tx, shutdown.clone(), clock, Duration::ZERO);
             let ctx = Ctx {
                 control: &control,
                 retry_gap: Duration::ZERO,
@@ -1878,7 +1878,7 @@ mod tests {
                     push_errors += 1;
                 }
             }
-            let _ = done_tx.send((token.is_cancelled(), push_errors));
+            let _ = done_tx.send((shutdown.is_triggered(), push_errors));
         });
         let (cancelled, push_errors) = done_rx
             .recv_timeout(Duration::from_secs(5))
@@ -1895,10 +1895,10 @@ mod tests {
         // regressed to the default `false`, the driver would retry until the
         // zero-progress bound (and the test would see more than one push).
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, rx) = mpmc::unbounded_async::<Event<(), Box<dyn crate::AnyError>>>();
         let pushes = Arc::new(AtomicUsize::new(0));
-        let control = SessionControl::new(&tx, token.clone(), clock, Duration::ZERO);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock, Duration::ZERO);
         let ctx = Ctx {
             control: &control,
             retry_gap: Duration::ZERO,
@@ -1923,7 +1923,7 @@ mod tests {
             1,
             "the boxed permanent error must not be retried"
         );
-        assert!(token.is_cancelled());
+        assert!(shutdown.is_triggered());
         let mut events = Vec::new();
         while let Ok(event) = rx.try_recv() {
             events.push(event);
@@ -1992,10 +1992,10 @@ mod tests {
         // A type that overrides `PushError` to `true` must end the driver on the
         // first failure even through `BoxPusher`, despite a large bound.
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, rx) = mpmc::unbounded_async::<Event<(), Box<dyn crate::AnyError>>>();
         let pushes = Arc::new(AtomicUsize::new(0));
-        let control = SessionControl::new(&tx, token.clone(), clock, Duration::ZERO);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock, Duration::ZERO);
         let ctx = Ctx {
             control: &control,
             retry_gap: Duration::from_secs(5),
@@ -2022,7 +2022,7 @@ mod tests {
             1,
             "the custom irrecoverable error must not be retried"
         );
-        assert!(token.is_cancelled());
+        assert!(shutdown.is_triggered());
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "the driver must not wait out `retry_gap`, took {:?}",
@@ -2052,10 +2052,10 @@ mod tests {
         // retry behaviour, so the test above is not passing just because every
         // boxed error ends the driver.
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<(), Box<dyn crate::AnyError>>>();
         let pushes = Arc::new(AtomicUsize::new(0));
-        let control = SessionControl::new(&tx, token.clone(), clock, Duration::ZERO);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock, Duration::ZERO);
         let ctx = Ctx {
             control: &control,
             retry_gap: Duration::ZERO,
@@ -2081,14 +2081,14 @@ mod tests {
             2,
             "a default `false` error must be retried until the bound ends the session"
         );
-        assert!(token.is_cancelled());
+        assert!(shutdown.is_triggered());
     }
 
-    /// Fails every flush permanently until the sink itself cancels the token on
+    /// Fails every flush permanently until the sink itself triggers shutdown on
     /// the `cancel_after`-th attempt (which also tests the retry path).
     struct FlushErrorSink {
         flushes: Arc<AtomicUsize>,
-        token: CancellationToken,
+        shutdown: ShutdownFlag,
         cancel_after: usize,
     }
 
@@ -2104,7 +2104,7 @@ mod tests {
         fn flush(&mut self) -> Result<(), Self::Error> {
             let attempt = self.flushes.fetch_add(1, Ordering::SeqCst) + 1;
             if attempt >= self.cancel_after {
-                self.token.cancel();
+                self.shutdown.trigger();
             }
             Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -2119,10 +2119,10 @@ mod tests {
         // handle forever (and hold the write thread, so the caller's drain never
         // ends). The permanent flag must end it after the first failure.
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let flushes = Arc::new(AtomicUsize::new(0));
-        let control = SessionControl::new(&tx, token.clone(), clock, Duration::ZERO);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock, Duration::ZERO);
         let ctx = Ctx {
             control: &control,
             retry_gap: Duration::ZERO,
@@ -2131,7 +2131,7 @@ mod tests {
         ctx.run(
             FlushErrorSink {
                 flushes: flushes.clone(),
-                token: token.clone(),
+                shutdown: shutdown.clone(),
                 // A retry would show up as a second flush; the permanent path
                 // returns before that.
                 cancel_after: usize::MAX,
@@ -2144,7 +2144,7 @@ mod tests {
             1,
             "the flush must not retry"
         );
-        assert!(token.is_cancelled(), "the permanent flush error cancels");
+        assert!(shutdown.is_triggered(), "the permanent flush error cancels");
         assert_eq!(
             control.state(),
             SessionState::ABORTED,
@@ -2173,7 +2173,7 @@ mod tests {
     /// second attempt so the retry path terminates.
     struct TransientFlush {
         flushes: Arc<AtomicUsize>,
-        token: CancellationToken,
+        shutdown: ShutdownFlag,
     }
 
     impl Pusher for TransientFlush {
@@ -2186,7 +2186,7 @@ mod tests {
         fn flush(&mut self) -> Result<(), Self::Error> {
             let attempt = self.flushes.fetch_add(1, Ordering::SeqCst) + 1;
             if attempt >= 2 {
-                self.token.cancel();
+                self.shutdown.trigger();
             }
             Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
@@ -2201,10 +2201,10 @@ mod tests {
         // loop keeps retrying (here the sink aborts on the second attempt so the
         // test terminates).
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let flushes = Arc::new(AtomicUsize::new(0));
-        let control = SessionControl::new(&tx, token.clone(), clock, Duration::ZERO);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock, Duration::ZERO);
         let ctx = Ctx {
             control: &control,
             retry_gap: Duration::ZERO,
@@ -2213,7 +2213,7 @@ mod tests {
         ctx.run(
             TransientFlush {
                 flushes: flushes.clone(),
-                token: token.clone(),
+                shutdown: shutdown.clone(),
             },
             || Received::Closed,
         );
@@ -2223,7 +2223,7 @@ mod tests {
             2,
             "an unclassified flush error must be retried"
         );
-        assert!(token.is_cancelled());
+        assert!(shutdown.is_triggered());
     }
 
     /// Records the instant of every push attempt and rejects the chunk without
@@ -2256,10 +2256,10 @@ mod tests {
         let retry_gap = Duration::from_millis(700);
         assert!(retry_gap > PUSH_POLL);
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let attempts = Arc::new(Mutex::new(Vec::new()));
-        let control = SessionControl::new(&tx, token.clone(), clock, Duration::ZERO);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock, Duration::ZERO);
         let ctx = Ctx {
             control: &control,
             retry_gap,
@@ -2291,7 +2291,7 @@ mod tests {
             gap >= retry_gap,
             "the retry gap must not be shortened to `PUSH_POLL`: {gap:?} < {retry_gap:?}",
         );
-        assert!(token.is_cancelled());
+        assert!(shutdown.is_triggered());
     }
 
     /// Records the instant of every flush attempt and fails transiently.
@@ -2321,10 +2321,10 @@ mod tests {
         let retry_gap = Duration::from_millis(700);
         assert!(retry_gap > PUSH_POLL);
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let attempts = Arc::new(Mutex::new(Vec::new()));
-        let control = SessionControl::new(&tx, token.clone(), clock, Duration::ZERO);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock, Duration::ZERO);
         let ctx = Ctx {
             control: &control,
             retry_gap,
@@ -2349,19 +2349,19 @@ mod tests {
             gap >= retry_gap,
             "the flush retry gap must not be shortened to `PUSH_POLL`: {gap:?} < {retry_gap:?}",
         );
-        assert!(token.is_cancelled());
+        assert!(shutdown.is_triggered());
     }
 
     #[test]
     fn a_duration_max_push_retry_gap_does_not_overflow_and_wakes_on_abort() {
         // `Instant::now() + Duration::MAX` overflows and panics. An
         // unrepresentable deadline means "wait indefinitely", polled in
-        // `PUSH_POLL` slices until the token is cancelled.
+        // `PUSH_POLL` slices until shutdown is triggered.
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let pushes = Arc::new(AtomicUsize::new(0));
-        let control = SessionControl::new(&tx, token.clone(), clock, Duration::ZERO);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock, Duration::ZERO);
         let ctx = Ctx {
             control: &control,
             retry_gap: Duration::MAX,
@@ -2370,10 +2370,10 @@ mod tests {
         let mut first = true;
         let started = Instant::now();
         std::thread::scope(|scope| {
-            let canceller = token.clone();
+            let canceller = shutdown.clone();
             scope.spawn(move || {
                 std::thread::sleep(Duration::from_millis(50));
-                canceller.cancel();
+                canceller.trigger();
             });
             ctx.run(
                 DeadPush {
@@ -2390,7 +2390,7 @@ mod tests {
         });
         let elapsed = started.elapsed();
         assert_eq!(pushes.load(Ordering::SeqCst), 1);
-        assert!(token.is_cancelled());
+        assert!(shutdown.is_triggered());
         assert!(
             elapsed >= Duration::from_millis(40),
             "the infinite wait returned before the abort: {elapsed:?}"
@@ -2404,10 +2404,10 @@ mod tests {
     #[test]
     fn a_duration_max_flush_retry_gap_does_not_overflow_and_wakes_on_abort() {
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let flushes = Arc::new(AtomicUsize::new(0));
-        let control = SessionControl::new(&tx, token.clone(), clock, Duration::ZERO);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock, Duration::ZERO);
         let ctx = Ctx {
             control: &control,
             retry_gap: Duration::MAX,
@@ -2415,10 +2415,10 @@ mod tests {
         };
         let started = Instant::now();
         std::thread::scope(|scope| {
-            let canceller = token.clone();
+            let canceller = shutdown.clone();
             scope.spawn(move || {
                 std::thread::sleep(Duration::from_millis(50));
-                canceller.cancel();
+                canceller.trigger();
             });
             ctx.run(
                 DeadFlushCounting {
@@ -2429,7 +2429,7 @@ mod tests {
         });
         let elapsed = started.elapsed();
         assert_eq!(flushes.load(Ordering::SeqCst), 1);
-        assert!(token.is_cancelled());
+        assert!(shutdown.is_triggered());
         assert!(
             elapsed >= Duration::from_millis(40),
             "the infinite wait returned before the abort: {elapsed:?}"
@@ -2473,11 +2473,11 @@ mod tests {
         // deadline the loop must report the stall instead of calling `flush()`
         // one more time, even though the second attempt would succeed.
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
         let stall_timeout = Duration::from_millis(50);
         let flushes = Arc::new(AtomicUsize::new(0));
-        let control = SessionControl::new(&tx, token.clone(), clock, stall_timeout);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock, stall_timeout);
         let ctx = Ctx {
             control: &control,
             retry_gap: Duration::from_secs(10),
@@ -2496,7 +2496,7 @@ mod tests {
             1,
             "the expired window must not start a second flush attempt"
         );
-        assert!(token.is_cancelled());
+        assert!(shutdown.is_triggered());
         assert_eq!(control.state(), SessionState::STALLED);
         assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
         let mut events = Vec::new();
@@ -2548,13 +2548,13 @@ mod tests {
     #[test]
     fn a_pusher_drop_panic_during_a_push_or_flush_unwind_is_swallowed() {
         // A second panic while unwinding aborts the process. `Ctx::run` wraps
-        // the pusher so its destructor's panic is swallowed, the token is
+        // the pusher so its destructor's panic is swallowed, shutdown is
         // cancelled, and the original push/flush panic still propagates.
         for panic_on_flush in [false, true] {
             let clock = Arc::new(ProgressClock::new());
-            let token = CancellationToken::new();
+            let shutdown = ShutdownFlag::new();
             let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
-            let control = SessionControl::new(&tx, token.clone(), clock, Duration::ZERO);
+            let control = SessionControl::new(&tx, shutdown.clone(), clock, Duration::ZERO);
             let ctx = Ctx {
                 control: &control,
                 retry_gap: Duration::ZERO,
@@ -2583,7 +2583,7 @@ mod tests {
                     "push panic"
                 })
             );
-            assert!(token.is_cancelled(), "the session must be aborted");
+            assert!(shutdown.is_triggered(), "the session must be aborted");
         }
     }
 
@@ -2613,12 +2613,12 @@ mod tests {
     #[test]
     fn a_pusher_drop_panic_on_the_normal_path_cancels_and_propagates() {
         // The driver returned from `run` after a successful flush; dropping the
-        // pusher then panics. The guard must cancel the token before re-raising
+        // pusher then panics. The guard must trigger shutdown before re-raising
         // so the session is not reported as a clean completion.
         let clock = Arc::new(ProgressClock::new());
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<(), std::io::Error>>();
-        let control = SessionControl::new(&tx, token.clone(), clock, Duration::ZERO);
+        let control = SessionControl::new(&tx, shutdown.clone(), clock, Duration::ZERO);
         let ctx = Ctx {
             control: &control,
             retry_gap: Duration::ZERO,
@@ -2632,7 +2632,7 @@ mod tests {
             "a destructor panic on a normal return must still propagate"
         );
         assert!(
-            token.is_cancelled(),
+            shutdown.is_triggered(),
             "the session must be cancelled before the panic escapes"
         );
     }
