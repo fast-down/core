@@ -2,18 +2,18 @@
 //!
 //! The pure planning piece (`RetryPlan`) can be tested without sleeping or a
 //! timer; the wait implementations below are thin wrappers that honour the
-//! cancellation token and never construct a tokio timer for a zero or disabled
-//! duration.
+//! private shutdown flag and never construct a tokio timer for a zero or
+//! disabled duration.
 
+use crate::session::shutdown::ShutdownFlag;
 use std::time::{Duration, Instant};
-use tokio_util::sync::CancellationToken;
 
 /// How often a blocked write driver wakes up to observe cancellation.
 pub const PUSH_POLL: Duration = Duration::from_millis(500);
 
 /// A planned wait: `None` means the deadline is too far in the future to
 /// represent (for example `Duration::MAX`), so the waiter polls in `PUSH_POLL`
-/// slices until the token is cancelled instead of panicking on the overflow.
+/// slices until shutdown is triggered instead of panicking on the overflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPlan {
     deadline: Option<Instant>,
@@ -36,33 +36,33 @@ impl RetryPlan {
     }
 }
 
-/// Blocking-side waiter bound to one cancellation token.
+/// Blocking-side waiter bound to one private shutdown flag.
 #[derive(Debug, Clone, Copy)]
 pub struct Waiter<'a> {
-    token: &'a CancellationToken,
+    shutdown: &'a ShutdownFlag,
 }
 
 impl<'a> Waiter<'a> {
-    /// Build a waiter that observes `token`.
+    /// Build a waiter that observes `shutdown`.
     #[must_use]
-    pub const fn new(token: &'a CancellationToken) -> Self {
-        Self { token }
+    pub const fn new(shutdown: &'a ShutdownFlag) -> Self {
+        Self { shutdown }
     }
 
     /// Wait out a planned retry until its deadline, waking at least every
-    /// `PUSH_POLL` to notice a cancelled token when no supervisor is left to
+    /// `PUSH_POLL` to notice a triggered shutdown when no supervisor is left to
     /// `unpark` the driver.
     ///
     /// A `RetryPlan` whose deadline is `None` (unrepresentable, for example
-    /// `Duration::MAX`) is polled in `PUSH_POLL` slices until the token is
-    /// cancelled instead of panicking on the overflow. An `unpark` or a spurious
-    /// wake does not end the wait early: if the token is not cancelled yet, the
-    /// remaining time is recomputed from the deadline and the thread parks
+    /// `Duration::MAX`) is polled in `PUSH_POLL` slices until shutdown is
+    /// triggered instead of panicking on the overflow. An `unpark` or a spurious
+    /// wake does not end the wait early: if shutdown has not been triggered yet,
+    /// the remaining time is recomputed from the deadline and the thread parks
     /// again until the deadline has actually passed.
     pub fn park(self, plan: RetryPlan) {
         let deadline = plan.deadline();
         loop {
-            if self.token.is_cancelled() {
+            if self.shutdown.is_triggered() {
                 return;
             }
             let Some(deadline) = deadline else {
@@ -104,17 +104,36 @@ pub async fn sleep_or_yield(duration: Duration) {
     }
 }
 
-/// Wait out `gap` while watching `token`; a zero gap yields instead of
-/// constructing a timer. Returns `true` when the token was cancelled.
-pub async fn wait_cancellable(token: &CancellationToken, gap: Duration) -> bool {
+/// Wait out `gap` while watching `shutdown`; a zero gap yields instead of
+/// constructing a timer. Returns `true` when shutdown was triggered.
+#[cfg(test)]
+pub async fn wait_cancellable(shutdown: &ShutdownFlag, gap: Duration) -> bool {
     if gap.is_zero() {
         tokio::select! {
-            () = token.cancelled() => true,
+            () = shutdown.notified() => true,
             () = tokio::task::yield_now() => false,
         }
     } else {
         tokio::select! {
-            () = token.cancelled() => true,
+            () = shutdown.notified() => true,
+            () = tokio::time::sleep(gap) => false,
+        }
+    }
+}
+
+/// Wait out `gap` while watching either of two shutdown flags; a zero gap
+/// yields instead of constructing a timer. Returns `true` when either fired.
+pub async fn wait_cancellable_any(a: &ShutdownFlag, b: &ShutdownFlag, gap: Duration) -> bool {
+    if gap.is_zero() {
+        tokio::select! {
+            () = a.notified() => true,
+            () = b.notified() => true,
+            () = tokio::task::yield_now() => false,
+        }
+    } else {
+        tokio::select! {
+            () = a.notified() => true,
+            () = b.notified() => true,
             () = tokio::time::sleep(gap) => false,
         }
     }
@@ -160,17 +179,17 @@ mod tests {
     #[test]
     fn an_unpark_without_cancellation_does_not_end_the_wait() {
         // An `unpark` (or a spurious wake) must only make `Waiter::park` re-check
-        // the token: without a cancellation it recomputes the remaining time
+        // shutdown: without a trigger it recomputes the remaining time
         // from the deadline and keeps waiting. Repeatedly unpark the waiter
         // while it runs so the result does not depend on catching the thread at
         // one exact parked instant.
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let gap = Duration::from_millis(200);
         let waiter = std::thread::spawn(move || {
             let started = Instant::now();
             let plan = RetryPlan::after(started, gap);
-            Waiter::new(&token).park(plan);
-            (started.elapsed(), token.is_cancelled())
+            Waiter::new(&shutdown).park(plan);
+            (started.elapsed(), shutdown.is_triggered())
         });
         // Keep waking the waiter while it runs; the deadline is still in the
         // future, so it must re-park until the whole gap has passed.
@@ -178,25 +197,25 @@ mod tests {
             waiter.thread().unpark();
             std::thread::sleep(Duration::from_millis(1));
         }
-        let (elapsed, cancelled) = waiter.join().unwrap();
+        let (elapsed, triggered) = waiter.join().unwrap();
         assert!(
             elapsed >= gap,
-            "an unpark without cancellation shortened the wait: {elapsed:?} < {gap:?}"
+            "an unpark without shutdown shortened the wait: {elapsed:?} < {gap:?}"
         );
-        assert!(!cancelled);
+        assert!(!triggered);
     }
 
     #[test]
-    fn a_duration_max_plan_wakes_promptly_on_cancellation() {
-        let token = CancellationToken::new();
+    fn a_duration_max_plan_wakes_promptly_on_shutdown() {
+        let shutdown = ShutdownFlag::new();
         let plan = RetryPlan::after(Instant::now(), Duration::MAX);
-        let waiter_token = token.clone();
+        let waiter_shutdown = shutdown.clone();
         let started = Instant::now();
         let waiter = std::thread::spawn(move || {
-            Waiter::new(&waiter_token).park(plan);
+            Waiter::new(&waiter_shutdown).park(plan);
         });
         std::thread::sleep(Duration::from_millis(40));
-        token.cancel();
+        shutdown.trigger();
         waiter.join().unwrap();
         let elapsed = started.elapsed();
         assert!(
@@ -205,7 +224,7 @@ mod tests {
         );
         assert!(
             elapsed < Duration::from_secs(2),
-            "abort did not wake promptly: {elapsed:?}"
+            "shutdown did not wake promptly: {elapsed:?}"
         );
     }
 
@@ -217,9 +236,9 @@ mod tests {
             .build()
             .expect("a current-thread runtime without a time driver");
         rt.block_on(async {
-            let token = CancellationToken::new();
-            let cancelled = CancellationToken::new();
-            cancelled.cancel();
+            let shutdown = ShutdownFlag::new();
+            let triggered = ShutdownFlag::new();
+            triggered.trigger();
 
             // Every pending branch is paired with an immediately-ready branch
             // so the test ends without a timer.
@@ -232,12 +251,12 @@ mod tests {
             }
             sleep_or_yield(Duration::ZERO).await;
             assert!(
-                !wait_cancellable(&token, Duration::ZERO).await,
-                "a zero gap yields and reports an uncancelled token"
+                !wait_cancellable(&shutdown, Duration::ZERO).await,
+                "a zero gap yields and reports an untriggered shutdown"
             );
             assert!(
-                wait_cancellable(&cancelled, Duration::ZERO).await,
-                "a cancelled token wins the zero-gap wait"
+                wait_cancellable(&triggered, Duration::ZERO).await,
+                "a triggered shutdown wins the zero-gap wait"
             );
         });
     }
