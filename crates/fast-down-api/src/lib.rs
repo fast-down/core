@@ -25,7 +25,6 @@ pub use error::TaskError;
 pub(crate) mod utils;
 
 pub use fast_down;
-pub use tokio_util::sync::CancellationToken;
 
 /// Sending half of the event channel.
 pub type Tx = crossfire::MTx<crossfire::mpmc::List<Event>>;

@@ -8,6 +8,7 @@ mod paths;
 mod pipeline;
 mod policy;
 mod runner;
+pub mod shutdown;
 pub mod stats;
 
 pub use pipeline::build_pipeline;

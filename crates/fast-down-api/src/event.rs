@@ -335,8 +335,10 @@ pub enum TerminationReason {
     /// Every byte was written and the `.part` file was renamed into place.
     /// [`Event::Renamed`] carries the path it landed on.
     Completed,
-    /// The [`CancellationToken`](crate::CancellationToken) was
-    /// triggered. A run cancelled before any byte was recorded removes the empty
+    /// The run was cancelled through [`Ctx::cancel`](crate::Ctx::cancel),
+    /// [`RunHandle::abort`](crate::RunHandle::abort), or
+    /// [`Queue::cancel`](crate::Queue::cancel). A run cancelled before any byte
+    /// was recorded removes the empty
     /// pair it had just created; otherwise the `.part` and `.fd` files are left
     /// on disk so a later resume can pick up where this run stopped.
     Cancelled,
