@@ -40,7 +40,24 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 use tokio::time::timeout;
-use tokio_util::sync::CancellationToken;
+/// Test-local cancel handle: it owns a shared [`Ctx`] so `cancel` reaches the
+/// run's shutdown flag, and the shims keep each run's `RunHandle` alive.
+#[derive(Debug, Clone)]
+struct TestCancel(Ctx);
+
+impl TestCancel {
+    fn new() -> Self {
+        Self(Ctx::new())
+    }
+
+    fn cancel(&self) {
+        self.0.cancel();
+    }
+
+    fn ctx(&self) -> Ctx {
+        self.0.clone()
+    }
+}
 use url::Url;
 
 /// Total size of the served file (5 MiB). Large enough that a throttled download
@@ -376,11 +393,13 @@ async fn drain(rx: Rx) -> Vec<Event> {
 
 /// Old `download(url, cfg, tx, token)` semantics: silent fallback to a full
 /// download when the recorded state cannot be resumed (`StartMode::Auto`).
-fn download(url: Url, cfg: PartialConfig, tx: Tx, token: CancellationToken) {
+fn download(url: Url, cfg: PartialConfig, tx: Tx, token: TestCancel) {
     tokio::spawn(async move {
         match State::new(url, cfg).build(&tx).await {
             Ok(ready) => {
-                let _handle = ready.start(StartMode::Auto, tx, &Ctx::with_token(token));
+                let ctx = token.ctx();
+                let handle = ready.start(StartMode::Auto, tx, &ctx);
+                let _ = handle.await;
             }
             Err(e) => {
                 e.emit(&tx);
@@ -402,7 +421,7 @@ fn resume(
     url: Option<Url>,
     mut cfg: PartialConfig,
     tx: Tx,
-    token: CancellationToken,
+    token: TestCancel,
 ) {
     let tmp_path = tmp_path.as_ref().to_path_buf();
     // `resume` means "continue this state", so the probe is always on. Unlike
@@ -481,7 +500,7 @@ fn download_from_fd(
     _url: Option<Url>,
     cfg: PartialConfig,
     tx: Tx,
-    token: CancellationToken,
+    token: TestCancel,
 ) {
     let fd_path = fd_path.as_ref().to_path_buf();
     tokio::spawn(async move {
@@ -515,7 +534,7 @@ async fn resolve_and_run(
     cfg: PartialConfig,
     mode: StartMode,
     tx: Tx,
-    token: CancellationToken,
+    token: TestCancel,
 ) {
     // Layer the caller's overrides over the persisted config (caller wins on
     // set fields) while keeping the recorded progress, mirroring the old
@@ -524,7 +543,9 @@ async fn resolve_and_run(
     state.record.merge_config(&cfg);
     match state.build(&tx).await {
         Ok(ready) => {
-            let _handle = ready.start(mode, tx, &Ctx::with_token(token));
+            let ctx = token.ctx();
+            let handle = ready.start(mode, tx, &ctx);
+            let _ = handle.await;
         }
         Err(e) => {
             e.emit(&tx);
@@ -558,11 +579,7 @@ const RECORDED_SENTINEL: u8 = 0x55;
 /// Start a normal `download()` and cancel it once at least [`CANCEL_AFTER_BYTES`]
 /// have been written, leaving a real partial `.part`/`.fd` on disk with non-empty
 /// resume progress. Returns the collected events.
-async fn partial_download_via_cancel(
-    url: &str,
-    save_dir: &Path,
-    cancel: CancellationToken,
-) -> Vec<Event> {
+async fn partial_download_via_cancel(url: &str, save_dir: &Path, cancel: TestCancel) -> Vec<Event> {
     partial_download_via_cancel_with(url, make_config(save_dir), cancel, CANCEL_AFTER_BYTES).await
 }
 
@@ -577,7 +594,7 @@ async fn partial_download_via_cancel(
 async fn partial_download_via_cancel_with(
     url: &str,
     cfg: PartialConfig,
-    cancel: CancellationToken,
+    cancel: TestCancel,
     cancel_after: u64,
 ) -> Vec<Event> {
     let (tx, rx) = create_channel();
@@ -641,7 +658,7 @@ async fn test_resume_success() {
     let dir = temp_dir("resume_success");
     let (_server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
 
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     partial_download_via_cancel(&url, &dir, cancel).await;
 
     let final_path = dir.join("out.bin");
@@ -656,7 +673,7 @@ async fn test_resume_success() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let resume_cancel = CancellationToken::new();
+    let resume_cancel = TestCancel::new();
     resume(
         part.clone(),
         Some(Url::parse(&url).expect("valid url")),
@@ -705,7 +722,7 @@ async fn test_file_changed_download_falls_back() {
     let dir = temp_dir("file_changed_download");
     let (server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
 
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     partial_download_via_cancel(&url, &dir, cancel).await;
     // The `.fd` now records the ORIGINAL etag/size.
 
@@ -713,7 +730,7 @@ async fn test_file_changed_download_falls_back() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let dl_cancel = CancellationToken::new();
+    let dl_cancel = TestCancel::new();
     download(Url::parse(&url).expect("valid url"), cfg, tx, dl_cancel);
     let events = drain(rx).await;
 
@@ -745,7 +762,7 @@ async fn test_file_changed_resume_reports_error() {
     let dir = temp_dir("file_changed_resume");
     let (server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
 
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     partial_download_via_cancel(&url, &dir, cancel).await;
     server.set_content(new_bytes(), "new", "LM-B").await;
 
@@ -754,7 +771,7 @@ async fn test_file_changed_resume_reports_error() {
     let fd = final_path.with_added_extension("fd");
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let resume_cancel = CancellationToken::new();
+    let resume_cancel = TestCancel::new();
     resume(
         part.clone(),
         Some(Url::parse(&url).expect("valid url")),
@@ -798,7 +815,7 @@ async fn test_file_shrunk_download_falls_back() {
     let dir = temp_dir("file_shrunk_download");
     let (server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
 
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     partial_download_via_cancel(&url, &dir, cancel).await;
 
     let shrunk = vec![0xBB; FILE_SIZE / 2];
@@ -806,7 +823,7 @@ async fn test_file_shrunk_download_falls_back() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let dl_cancel = CancellationToken::new();
+    let dl_cancel = TestCancel::new();
     download(Url::parse(&url).expect("valid url"), cfg, tx, dl_cancel);
     let events = drain(rx).await;
 
@@ -842,7 +859,7 @@ async fn test_file_grown_download_falls_back() {
     let dir = temp_dir("file_grown_download");
     let (server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
 
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     partial_download_via_cancel(&url, &dir, cancel).await;
 
     let grown = vec![0xBB; FILE_SIZE + FILE_SIZE / 2];
@@ -850,7 +867,7 @@ async fn test_file_grown_download_falls_back() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let dl_cancel = CancellationToken::new();
+    let dl_cancel = TestCancel::new();
     download(Url::parse(&url).expect("valid url"), cfg, tx, dl_cancel);
     let events = drain(rx).await;
 
@@ -882,7 +899,7 @@ async fn a_forced_resume_refuses_a_shrunk_remote() {
     let dir = temp_dir("file_shrunk_forced");
     let (server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
 
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     partial_download_via_cancel(&url, &dir, cancel).await;
 
     let final_path = dir.join("out.bin");
@@ -954,7 +971,7 @@ async fn test_resume_no_state_file() {
     let (_server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     resume(
         part.clone(),
         Some(Url::parse(&url).expect("valid url")),
@@ -989,14 +1006,14 @@ async fn test_resume_not_resumable() {
     let (_server, url) = start_server(original_bytes(), "orig", "LM-A", false).await;
     // A cancelled download leaves a valid `.fd` + `.part` for the non-range
     // server; `resume()` must then report `NotResumable` (server can't range).
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     partial_download_via_cancel(&url, &dir, cancel).await;
 
     let final_path = dir.join("out.bin");
     let part = final_path.with_added_extension("part");
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     resume(
         part.clone(),
         Some(Url::parse(&url).expect("valid url")),
@@ -1026,7 +1043,7 @@ async fn test_cancel_keeps_part_and_fd_then_resume() {
     let dir = temp_dir("cancel_keeps_state");
     let (_server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
 
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     partial_download_via_cancel(&url, &dir, cancel).await;
 
     let final_path = dir.join("out.bin");
@@ -1052,7 +1069,7 @@ async fn test_cancel_keeps_part_and_fd_then_resume() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let resume_cancel = CancellationToken::new();
+    let resume_cancel = TestCancel::new();
     resume(
         part.clone(),
         Some(Url::parse(&url).expect("valid url")),
@@ -1174,7 +1191,7 @@ async fn test_concurrent_resume_with_fragmented_progress() {
     );
 
     let (tx, rx) = create_channel();
-    let resume_cancel = CancellationToken::new();
+    let resume_cancel = TestCancel::new();
     resume(part.clone(), Some(url), cfg, tx, resume_cancel);
     let events = drain(rx).await;
 
@@ -1226,7 +1243,7 @@ async fn test_resume_with_rotated_url_succeeds() {
     // Seed a real, interrupted concurrent download against the *initial* URL.
     // `DownloadState::new` records `state.url = initial_url`, so the `.fd` holds
     // the durable initial URL, never the resolved final URL.
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     partial_download_via_cancel_with(
         &initial_url,
         make_config(&dir),
@@ -1264,7 +1281,7 @@ async fn test_resume_with_rotated_url_succeeds() {
     // the design invariant.
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let resume_cancel = CancellationToken::new();
+    let resume_cancel = TestCancel::new();
     resume(
         part.clone(),
         Some(Url::parse(&initial_url).expect("valid url")),
@@ -1316,7 +1333,7 @@ async fn test_resume_with_rotated_url_succeeds() {
     // only redirects and would otherwise cost a redirect round-trip per range).
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let resume_cancel = CancellationToken::new();
+    let resume_cancel = TestCancel::new();
     resume(
         part.clone(),
         Some(Url::parse(&initial_url).expect("valid url")),
@@ -1369,7 +1386,7 @@ async fn test_resume_missing_tmp_path_falls_back_to_download() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     resume(
         part.clone(),
         Some(Url::parse(&url).expect("valid url")),
@@ -1413,7 +1430,7 @@ async fn test_fresh_download_writes_full_file() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     download(Url::parse(&url).expect("valid url"), cfg, tx, cancel);
     let events = drain(rx).await;
 
@@ -1465,7 +1482,7 @@ async fn test_progress_event_emitted() {
     cfg.progress_emit_gap = Some(Duration::from_millis(30));
 
     let (tx, rx) = create_channel();
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     download(Url::parse(&url).expect("valid url"), cfg, tx, cancel);
     let events = drain(rx).await;
 
@@ -1626,7 +1643,7 @@ async fn test_progress_disabled_still_emits_terminal() {
     cfg.progress_emit_gap = Some(Duration::ZERO);
 
     let (tx, rx) = create_channel();
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     download(Url::parse(&url).expect("valid url"), cfg, tx, cancel);
     let events = drain(rx).await;
 
@@ -1665,7 +1682,7 @@ async fn test_progress_elapsed_persisted_across_resume() {
     let dir = temp_dir("progress_elapsed_resume");
     let (_server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
 
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     let partial_events = partial_download_via_cancel(&url, &dir, cancel).await;
 
     let partial_elapsed_max = partial_events
@@ -1687,7 +1704,7 @@ async fn test_progress_elapsed_persisted_across_resume() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let resume_cancel = CancellationToken::new();
+    let resume_cancel = TestCancel::new();
     resume(
         part.clone(),
         Some(Url::parse(&url).expect("valid url")),
@@ -1777,7 +1794,8 @@ async fn test_elapsed_persisted_on_kill() {
             .build(&tx)
             .await
         {
-            let _handle = ready.start(StartMode::Auto, tx, &ctx);
+            let handle = ready.start(StartMode::Auto, tx, &ctx);
+            let _ = handle.await;
         }
     });
 
@@ -1834,7 +1852,7 @@ async fn test_download_join_resolves() {
     let (_server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     download(Url::parse(&url).expect("valid url"), cfg, tx, cancel);
     let events = drain(rx).await;
     assert!(
@@ -1868,7 +1886,7 @@ async fn test_handle_join_completes() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     download(Url::parse(&url).expect("valid url"), cfg, tx, cancel);
 
     let events = timeout(Duration::from_secs(30), drain(rx))
@@ -1887,7 +1905,7 @@ async fn test_download_silent_resume_overwrite() {
     let dir = temp_dir("silent_resume_overwrite");
     let (_server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
 
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     partial_download_via_cancel(&url, &dir, cancel).await;
 
     let final_path = dir.join("out.bin");
@@ -1900,7 +1918,7 @@ async fn test_download_silent_resume_overwrite() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let cancel2 = CancellationToken::new();
+    let cancel2 = TestCancel::new();
     download(Url::parse(&url).expect("valid url"), cfg, tx, cancel2);
     let events = timeout(Duration::from_secs(30), drain(rx))
         .await
@@ -1929,7 +1947,7 @@ async fn test_download_resume_without_overwrite() {
     let dir = temp_dir("resume_no_overwrite");
     let (_server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
 
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     let cfg1 = make_config_no_overwrite(&dir);
     partial_download_via_cancel_with(&url, cfg1, cancel, CANCEL_AFTER_BYTES).await;
 
@@ -1943,7 +1961,7 @@ async fn test_download_resume_without_overwrite() {
 
     let cfg2 = make_config_no_overwrite(&dir);
     let (tx, rx) = create_channel();
-    let cancel2 = CancellationToken::new();
+    let cancel2 = TestCancel::new();
     download(Url::parse(&url).expect("valid url"), cfg2, tx, cancel2);
     let events = timeout(Duration::from_secs(30), drain(rx))
         .await
@@ -1975,7 +1993,7 @@ async fn test_resume_with_directory_part_fails_pipeline() {
     let dir = temp_dir("resume_dir_part");
     let (_server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
 
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     partial_download_via_cancel(&url, &dir, cancel).await;
     let final_path = dir.join("out.bin");
     let part = final_path.with_added_extension("part");
@@ -1988,7 +2006,7 @@ async fn test_resume_with_directory_part_fails_pipeline() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let cancel2 = CancellationToken::new();
+    let cancel2 = TestCancel::new();
     resume(
         part.clone(),
         Some(Url::parse(&url).expect("valid url")),
@@ -2055,7 +2073,7 @@ async fn test_prefetch_retries_then_gives_up() {
     cfg.retry_gap = Some(Duration::from_millis(10));
 
     let (tx, rx) = create_channel();
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     download(Url::parse(&url).expect("valid url"), cfg, tx, cancel);
     let events = timeout(Duration::from_secs(20), drain(rx))
         .await
@@ -2089,7 +2107,7 @@ async fn test_progress_zero_total_file() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     download(Url::parse(&url).expect("valid url"), cfg, tx, cancel);
     let events = timeout(Duration::from_secs(20), drain(rx))
         .await
@@ -2136,7 +2154,7 @@ async fn test_corrupt_fd_silently_redownloads() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     download(Url::parse(&url).expect("valid url"), cfg, tx, cancel);
     let events = timeout(Duration::from_secs(30), drain(rx))
         .await
@@ -2166,7 +2184,7 @@ async fn test_missing_part_with_valid_fd_silently_redownloads() {
     let dir = temp_dir("missing_part");
     let (_server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
 
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     partial_download_via_cancel(&url, &dir, cancel).await;
 
     let final_path = dir.join("out.bin");
@@ -2177,7 +2195,7 @@ async fn test_missing_part_with_valid_fd_silently_redownloads() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let cancel2 = CancellationToken::new();
+    let cancel2 = TestCancel::new();
     download(Url::parse(&url).expect("valid url"), cfg, tx, cancel2);
     let events = timeout(Duration::from_secs(30), drain(rx))
         .await
@@ -2203,7 +2221,7 @@ async fn test_resume_disabled_ignores_valid_state() {
     let dir = temp_dir("resume_disabled");
     let (_server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
 
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     partial_download_via_cancel(&url, &dir, cancel).await;
 
     let final_path = dir.join("out.bin");
@@ -2213,7 +2231,7 @@ async fn test_resume_disabled_ignores_valid_state() {
     let mut cfg = make_config(&dir);
     cfg.resume = Some(false);
     let (tx, rx) = create_channel();
-    let cancel2 = CancellationToken::new();
+    let cancel2 = TestCancel::new();
     download(Url::parse(&url).expect("valid url"), cfg, tx, cancel2);
     let events = timeout(Duration::from_secs(30), drain(rx))
         .await
@@ -2248,7 +2266,7 @@ async fn test_resume_disabled_reuses_the_probed_pair() {
     let dir = temp_dir("resume_disabled_reuse");
     let (_server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
 
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     partial_download_via_cancel(&url, &dir, cancel).await;
 
     let final_path = dir.join("out.bin");
@@ -2275,7 +2293,7 @@ async fn test_resume_disabled_reuses_the_probed_pair() {
     let mut cfg = make_config(&dir);
     cfg.resume = Some(false);
     let (tx, rx) = create_channel();
-    let cancel2 = CancellationToken::new();
+    let cancel2 = TestCancel::new();
     download(Url::parse(&url).expect("valid url"), cfg, tx, cancel2);
     let events = timeout(Duration::from_secs(30), drain(rx))
         .await
@@ -2329,7 +2347,7 @@ async fn test_non_overwrite_stray_part_is_reused_not_orphaned() {
 
     let cfg = make_config_no_overwrite(&dir);
     let (tx, rx) = create_channel();
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     download(Url::parse(&url).expect("valid url"), cfg, tx, cancel);
     let events = timeout(Duration::from_secs(30), drain(rx))
         .await
@@ -2381,7 +2399,7 @@ async fn test_resume_corrupt_fd_reports_decode_error() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     resume(
         part.clone(),
         Some(Url::parse(&url).expect("valid url")),
@@ -2420,7 +2438,7 @@ async fn test_resume_respects_overwrite_config() {
     let dir = temp_dir("resume_overwrite_config");
     let (_server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
 
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     partial_download_via_cancel(&url, &dir, cancel).await;
 
     let final_path = dir.join("out.bin");
@@ -2433,7 +2451,7 @@ async fn test_resume_respects_overwrite_config() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let resume_cancel = CancellationToken::new();
+    let resume_cancel = TestCancel::new();
     resume(
         part.clone(),
         Some(Url::parse(&url).expect("valid url")),
@@ -2471,7 +2489,7 @@ async fn test_resume_overrides_user_resume_false() {
     let dir = temp_dir("resume_forces_true");
     let (_server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
 
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     partial_download_via_cancel(&url, &dir, cancel).await;
 
     let final_path = dir.join("out.bin");
@@ -2481,7 +2499,7 @@ async fn test_resume_overrides_user_resume_false() {
     let mut cfg = make_config(&dir);
     cfg.resume = Some(false);
     let (tx, rx) = create_channel();
-    let resume_cancel = CancellationToken::new();
+    let resume_cancel = TestCancel::new();
     resume(
         part.clone(),
         Some(Url::parse(&url).expect("valid url")),
@@ -2519,7 +2537,7 @@ async fn test_rename_failed_when_final_path_is_directory() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     download(Url::parse(&url).expect("valid url"), cfg, tx, cancel);
     let events = timeout(Duration::from_secs(60), drain(rx))
         .await
@@ -2557,7 +2575,7 @@ async fn test_overwrite_true_replaces_existing_final_file() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     download(Url::parse(&url).expect("valid url"), cfg, tx, cancel);
     let events = timeout(Duration::from_secs(60), drain(rx))
         .await
@@ -2598,7 +2616,7 @@ async fn test_invalid_proxy_reports_build_client_error() {
         "not a valid url".to_string(),
     ));
     let (tx, rx) = create_channel();
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     download(Url::parse(&url).expect("valid url"), cfg, tx, cancel);
     let events = timeout(Duration::from_secs(30), drain(rx))
         .await
@@ -2657,7 +2675,7 @@ async fn test_non_overwrite_create_new_fatal_error_reports_not_hangs() {
         ..Default::default()
     };
     let (tx, rx) = create_channel();
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     download(Url::parse(&url).expect("valid url"), cfg, tx, cancel);
 
     // Guard against the pre-fix infinite loop: a hung task never closes the
@@ -2696,7 +2714,7 @@ async fn test_resume_without_url_uses_fd_url() {
     let dir = temp_dir("resume_no_url_fd");
     let (_server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
 
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     partial_download_via_cancel(&url, &dir, cancel).await;
 
     let final_path = dir.join("out.bin");
@@ -2710,7 +2728,7 @@ async fn test_resume_without_url_uses_fd_url() {
     // Resume with NO url: must auto-use the `.fd`'s stored initial URL.
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let resume_cancel = CancellationToken::new();
+    let resume_cancel = TestCancel::new();
     resume(part.clone(), None, cfg, tx, resume_cancel);
     let events = drain(rx).await;
 
@@ -2744,7 +2762,7 @@ async fn test_resume_without_url_missing_tmp_path_errors() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     resume(part.clone(), None, cfg, tx, cancel);
     let events = drain(rx).await;
 
@@ -2785,7 +2803,7 @@ async fn test_resume_without_url_and_fd_has_no_url_errors() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     resume(part.clone(), None, cfg, tx, cancel);
     let events = drain(rx).await;
 
@@ -2815,7 +2833,7 @@ async fn test_resume_truncated_part_falls_back_to_fresh_download() {
     let (_server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
 
     // Start a partial download
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     partial_download_via_cancel(&url, &dir, cancel).await;
 
     let final_path = dir.join("out.bin");
@@ -2848,7 +2866,7 @@ async fn test_resume_truncated_part_falls_back_to_fresh_download() {
     // is smaller than the recorded progress
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let resume_cancel = CancellationToken::new();
+    let resume_cancel = TestCancel::new();
     resume(
         part.clone(),
         Some(Url::parse(&url).expect("valid url")),
@@ -2892,7 +2910,7 @@ async fn test_resume_rejects_non_part_extension() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
 
     // This should return an error because tmp_path doesn't end with .part
     resume(
@@ -2957,7 +2975,7 @@ async fn download_creates_template_subdir() {
         ..Default::default()
     };
     let (tx, rx) = create_channel();
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     download(Url::parse(&url).expect("valid url"), cfg, tx, cancel);
     let events = drain(rx).await;
 
@@ -2989,7 +3007,7 @@ async fn test_download_from_fd_resumes_when_part_present() {
     let dir = temp_dir("from_fd_resume");
     let (_server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
 
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     partial_download_via_cancel(&url, &dir, cancel).await;
 
     let final_path = dir.join("out.bin");
@@ -3002,7 +3020,7 @@ async fn test_download_from_fd_resumes_when_part_present() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let cancel2 = CancellationToken::new();
+    let cancel2 = TestCancel::new();
     download_from_fd(
         fd.clone(),
         Some(Url::parse(&url).expect("valid url")),
@@ -3038,7 +3056,7 @@ async fn test_download_from_fd_reuses_fd_when_part_missing() {
     let dir = temp_dir("from_fd_missing_part");
     let (_server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
 
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     partial_download_via_cancel(&url, &dir, cancel).await;
 
     let final_path = dir.join("out.bin");
@@ -3051,7 +3069,7 @@ async fn test_download_from_fd_reuses_fd_when_part_missing() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let cancel2 = CancellationToken::new();
+    let cancel2 = TestCancel::new();
     download_from_fd(
         fd.clone(),
         Some(Url::parse(&url).expect("valid url")),
@@ -3093,7 +3111,7 @@ async fn test_download_from_fd_reuses_fd_when_part_missing_non_range() {
     let dir = temp_dir("from_fd_missing_part_non_range");
     let (server, url) = start_server(original_bytes(), "orig", "LM-A", false).await;
 
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     partial_download_via_cancel(&url, &dir, cancel).await;
 
     let final_path = dir.join("out.bin");
@@ -3108,7 +3126,7 @@ async fn test_download_from_fd_reuses_fd_when_part_missing_non_range() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let cancel2 = CancellationToken::new();
+    let cancel2 = TestCancel::new();
     download_from_fd(
         fd.clone(),
         Some(Url::parse(&url).expect("valid url")),
@@ -3149,7 +3167,7 @@ async fn test_download_from_fd_missing_fd_reports_error() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     download_from_fd(
         fd.clone(),
         Some(Url::parse(&url).expect("valid url")),
@@ -3186,7 +3204,7 @@ async fn test_download_from_fd_uses_fd_url_when_none_given() {
     let dir = temp_dir("from_fd_url_none");
     let (_server, url) = start_server(original_bytes(), "orig", "LM-A", true).await;
 
-    let cancel = CancellationToken::new();
+    let cancel = TestCancel::new();
     partial_download_via_cancel(&url, &dir, cancel).await;
 
     let final_path = dir.join("out.bin");
@@ -3196,7 +3214,7 @@ async fn test_download_from_fd_uses_fd_url_when_none_given() {
 
     let cfg = make_config(&dir);
     let (tx, rx) = create_channel();
-    let cancel2 = CancellationToken::new();
+    let cancel2 = TestCancel::new();
     // No url: the `.fd` must supply the durable initial URL.
     download_from_fd(fd.clone(), None, cfg, tx, cancel2);
     let events = timeout(Duration::from_secs(30), drain(rx))
