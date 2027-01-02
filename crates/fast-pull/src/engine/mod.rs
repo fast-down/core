@@ -21,21 +21,21 @@ pub mod wait;
 pub mod write;
 
 use crate::engine::policy::{PullDecision, PullPolicy, SharedPullPolicy, StreamDecision};
-use crate::engine::wait::{sleep_or_pending, sleep_or_yield, wait_cancellable};
+use crate::engine::wait::{sleep_or_pending, sleep_or_yield, wait_cancellable_any};
 use crate::multi::TokioHandle;
 use crate::session::clock::ProgressClock;
 use crate::session::control::{SessionControl, SessionGuard};
 use crate::session::panic::CatchUnwindDrop;
+use crate::session::shutdown::ShutdownFlag;
 use crate::{Event, ProgressEntry, PullStream, Puller, PullerError, WorkerId};
 use bytes::Bytes;
 use core::time::Duration;
 use crossfire::{AsyncTx, MAsyncTx, MTx, mpmc, mpsc, spsc};
-use fast_steal::{ArmedTask, Claim, StealOutcome, TaskQueue};
+use fast_steal::{ArmedTask, StealOutcome, TaskQueue};
 use futures::TryStreamExt;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio_util::sync::CancellationToken;
 
 /// Shared slot holding the session's prefetched response for workers.
 pub type PrefetchedSlot<R> = Arc<Mutex<Option<<R as Puller>::Prefetched>>>;
@@ -148,16 +148,15 @@ where
         }
     }
 
-    /// The token a backoff waits on, if this mode observes cancellation while
-    /// waiting.
+    /// The two shutdown flags a backoff observes, if this mode observes any.
     ///
     /// The sequential engine does not: its supervisor force-aborts the whole
-    /// pull task instead, so there is nothing to select against there. A
-    /// concurrent worker watches its own token.
-    const fn backoff_token(&self) -> Option<&CancellationToken> {
+    /// pull task instead. A concurrent worker stops on either its own
+    /// cooperative shutdown or the session's shutdown.
+    fn backoff_flags(&self) -> Option<(ShutdownFlag, ShutdownFlag)> {
         match self {
             Self::Sequential(_) => None,
-            Self::Shared(mode) => Some(&mode.token),
+            Self::Shared(mode) => Some((mode.shutdown.clone(), mode.control.shutdown().clone())),
         }
     }
 
@@ -198,8 +197,8 @@ where
                     // after the wait also hands the next attempt a client that is
                     // fresh at the moment it is needed, rather than one that has
                     // been idle for the whole gap.
-                    let cancelled = if let Some(token) = self.backoff_token() {
-                        wait_cancellable(token, gap).await
+                    let cancelled = if let Some((worker, session)) = self.backoff_flags() {
+                        wait_cancellable_any(&worker, &session, gap).await
                     } else {
                         sleep_or_yield(gap).await;
                         false
@@ -298,9 +297,9 @@ impl<R: Puller, WE: Send + Unpin + 'static> Sequential<R, WE> {
                         // task, and that only lands at a suspension point, so
                         // this yield is what lets it in; it also keeps a
                         // single-threaded runtime scheduling the supervisor and
-                        // the caller. There is deliberately no token check here:
+                        // the caller. There is deliberately no shutdown check here:
                         // the sequential engine is stopped by abort, not by a
-                        // cancellation token it polls itself.
+                        // private shutdown signal it polls itself.
                         tokio::task::yield_now().await;
                         continue;
                     }
@@ -449,8 +448,8 @@ pub struct Shared<R: Puller, WE: Send + Unpin + 'static> {
     pub tx_push: MAsyncTx<mpsc::Array<(WorkerId, ProgressEntry, Bytes)>>,
     /// Progress clock, beaten for every accepted chunk.
     pub clock: Arc<ProgressClock>,
-    /// Worker-local cancellation token.
-    pub token: CancellationToken,
+    /// Worker-local shutdown signal.
+    pub shutdown: ShutdownFlag,
     /// Session end-state control, shared by the user-field drop guards and
     /// abort signals.
     pub control: Arc<SessionControl<R::Error, WE>>,
@@ -470,7 +469,7 @@ pub struct Shared<R: Puller, WE: Send + Unpin + 'static> {
 impl<R: Puller, WE: Send + Unpin + 'static> Shared<R, WE> {
     fn claim(&mut self) -> Next {
         loop {
-            if self.token.is_cancelled() {
+            if self.shutdown.is_triggered() || self.control.is_cancelled() {
                 return Next::Done;
             }
             // One load for both bounds: `start` and `end` move independently
@@ -488,7 +487,7 @@ impl<R: Puller, WE: Send + Unpin + 'static> Shared<R, WE> {
                     // Only this exit means the worker ran out of work: the queue
                     // deregisters a worker that finds nothing to steal.
                     StealOutcome::NoWork => {
-                        // `steal` is not atomic with the token check at the top
+                        // `steal` is not atomic with the shutdown check at the top
                         // of the loop, so a cancel can land in between; the
                         // event is sent either way. `Finished` marks the
                         // worker's exit, not a complete range: an aborted
@@ -530,7 +529,8 @@ impl<R: Puller, WE: Send + Unpin + 'static> Shared<R, WE> {
             None
         };
         let t = tokio::select! {
-            () = self.token.cancelled() => return Outcome::Done,
+            () = self.shutdown.notified() => return Outcome::Done,
+            () = self.control.shutdown().notified() => return Outcome::Done,
             // A zero timeout disables the guard instead of arming an
             // always-ready timer; `sleep_or_pending` never constructs a `Sleep`
             // for zero (which `select!` would evaluate even behind the guard).
@@ -546,7 +546,8 @@ impl<R: Puller, WE: Send + Unpin + 'static> Shared<R, WE> {
                     tx: &self.tx,
                     tx_push: &self.tx_push,
                     clock: &self.clock,
-                    worker_token: &self.token,
+                    worker_shutdown: &self.shutdown,
+                    session_shutdown: self.control.shutdown(),
                     pull_timeout: self.pull_timeout,
                     policy: &self.policy,
                 };
@@ -608,8 +609,10 @@ struct StreamCtx<'a, E: 'static, WE: 'static> {
     tx_push: &'a MAsyncTx<mpsc::Array<(WorkerId, ProgressEntry, Bytes)>>,
     /// Progress clock, beaten for every accepted chunk.
     clock: &'a ProgressClock,
-    /// Worker-local cancellation token.
-    worker_token: &'a CancellationToken,
+    /// Worker-local shutdown signal.
+    worker_shutdown: &'a ShutdownFlag,
+    /// Session-wide shutdown signal.
+    session_shutdown: &'a ShutdownFlag,
     /// Maximum time to wait for the next chunk.
     pull_timeout: Duration,
     /// Backoff and rebuild policy shared by the worker's stream phases.
@@ -634,7 +637,8 @@ where
     let mut ready_chunks: u32 = 0;
     loop {
         let t = tokio::select! {
-            () = ctx.worker_token.cancelled() => return StreamExit::Cancelled,
+            () = ctx.worker_shutdown.notified() => return StreamExit::Cancelled,
+            () = ctx.session_shutdown.notified() => return StreamExit::Cancelled,
             // Same guard as the request: a zero timeout means "wait for the
             // chunk indefinitely", and the zero branch must not construct a
             // timer (see `sleep_or_pending`).
@@ -651,9 +655,9 @@ where
                 if chunk.is_empty() {
                     // Same rule as the sequential engine: an always-ready source
                     // of empty chunks must not keep this task inside one poll.
-                    // Cancellation arrives through `worker_token` at the
+                    // Cancellation arrives through `worker_shutdown` at the
                     // `select!` above (a supervisor aborts this task, which
-                    // cancels its token); this yield is only what lets the
+                    // triggers shutdown); this yield is only what lets the
                     // runtime — or a single-core one — run that canceller, the
                     // stall timer and the other workers.
                     tokio::task::yield_now().await;
@@ -668,53 +672,51 @@ where
                     tokio::task::yield_now().await;
                 }
                 let len = chunk.len() as u64;
-                let (span, last) = match ctx.task.safe_add_start(start, len) {
-                    Claim::Span(span) => (span, false),
-                    Claim::Last(span) => (span, true),
-                    Claim::Exhausted => {
-                        // Nothing is claimable. In the states this loop can
-                        // reach, `safe_add_start` refuses for one of two
-                        // reasons, and they mean opposite things:
-                        //
-                        // * The range itself is empty (`cursor.start >=
-                        //   cursor.end`): a twin drained it to the end, or a
-                        //   steal split the rest away. `safe_add_start` cannot
-                        //   return a span for an empty range, so the attempt ends
-                        //   here — whatever the local cursor says. It is often
-                        //   still far behind: it only advances per delivered
-                        //   chunk, and a twin can be several chunks ahead.
-                        // * The local cursor has not caught up with the shared
-                        //   one (`start + len <= cursor.start`): a twin simply
-                        //   overtook us. This is *not* an end — once the cursor
-                        //   reaches the shared start, a later chunk can still
-                        //   claim the remaining span — so the bytes this chunk
-                        //   covers are skipped and reading continues.
-                        //
-                        // A caller cursor *ahead* of the shared one is refused
-                        // too, but `start` only ever holds a cursor this worker
-                        // observed (a claim never moves it past the shared end,
-                        // and a split lowers that end only to a midpoint above
-                        // the shared cursor), so it cannot happen here. That is
-                        // why there is no `start >= cursor.end` arm: with a
-                        // non-empty range the only reachable `Exhausted` is the
-                        // overtaken-cursor case, which must keep reading.
-                        let cursor = ctx.task.get();
-                        if cursor.start >= cursor.end {
-                            return StreamExit::Claim { rebuild: false };
-                        }
-                        // An overtaken cursor is normally far below the top of
-                        // `u64` (`start + len <= cursor.start <= cursor.end`),
-                        // but guard the advance anyway: wrapping `start` in
-                        // release would make later claims skip bytes silently.
-                        // Overflow means this stream cannot be aligned with the
-                        // cursor, so end the attempt cleanly instead of wrapping.
-                        let Some(next_start) = start.checked_add(len) else {
-                            return StreamExit::Claim { rebuild: false };
-                        };
-                        start = next_start;
-                        continue;
+                let Some(guard) = ctx.task_queue.claim_guarded(ctx.task, start, len) else {
+                    // Nothing is claimable. In the states this loop can
+                    // reach, the claim refuses for one of two
+                    // reasons, and they mean opposite things:
+                    //
+                    // * The range itself is empty (`cursor.start >=
+                    //   cursor.end`): a twin drained it to the end, or a
+                    //   steal split the rest away. The claim cannot
+                    //   return a span for an empty range, so the attempt ends
+                    //   here — whatever the local cursor says. It is often
+                    //   still far behind: it only advances per delivered
+                    //   chunk, and a twin can be several chunks ahead.
+                    // * The local cursor has not caught up with the shared
+                    //   one (`start + len <= cursor.start`): a twin simply
+                    //   overtook us. This is *not* an end — once the cursor
+                    //   reaches the shared start, a later chunk can still
+                    //   claim the remaining span — so the bytes this chunk
+                    //   covers are skipped and reading continues.
+                    //
+                    // A caller cursor *ahead* of the shared one is refused
+                    // too, but `start` only ever holds a cursor this worker
+                    // observed (a claim never moves it past the shared end,
+                    // and a split lowers that end only to a midpoint above
+                    // the shared cursor), so it cannot happen here. That is
+                    // why there is no `start >= cursor.end` arm: with a
+                    // non-empty range the only reachable refusal is the
+                    // overtaken-cursor case, which must keep reading.
+                    let cursor = ctx.task.get();
+                    if cursor.start >= cursor.end {
+                        return StreamExit::Claim { rebuild: false };
                     }
+                    // An overtaken cursor is normally far below the top of
+                    // `u64` (`start + len <= cursor.start <= cursor.end`),
+                    // but guard the advance anyway: wrapping `start` in
+                    // release would make later claims skip bytes silently.
+                    // Overflow means this stream cannot be aligned with the
+                    // cursor, so end the attempt cleanly instead of wrapping.
+                    let Some(next_start) = start.checked_add(len) else {
+                        return StreamExit::Claim { rebuild: false };
+                    };
+                    start = next_start;
+                    continue;
                 };
+                let span = guard.span();
+                let last = guard.is_last();
                 if last {
                     ctx.task_queue.cancel_task(ctx.task);
                 }
@@ -726,13 +728,17 @@ where
                 ctx.clock.beat();
                 if ctx.tx_push.send((ctx.id, span, chunk)).await.is_err() {
                     // The write driver is gone, so no chunk can reach the sink
-                    // any more and the span just claimed would be dropped
-                    // silently. Every driver exit path cancels the session
+                    // any more. Every driver exit path cancels the session
                     // first, so a closed queue means the session is over; stop
                     // this worker instead of reading on into a queue nobody
-                    // drains.
+                    // drains. The uncommitted guard re-queues the span on drop,
+                    // which is harmless once the session's queue is torn down.
                     return StreamExit::Cancelled;
                 }
+                // The span reached the write queue: commit so the guard's drop
+                // does not re-queue it. A future dropped at the await above
+                // instead drops the guard uncommitted, re-queuing the span.
+                guard.commit();
                 if last {
                     // The claim consumed the range's end, so the range is
                     // complete: re-read the cursor at the top of the worker loop
@@ -753,7 +759,7 @@ where
                 let StreamDecision::ClaimAfter { gap, rebuild } = ctx.policy.stream_ended() else {
                     unreachable!("a clean end always claims again");
                 };
-                if wait_cancellable(ctx.worker_token, gap).await {
+                if wait_cancellable_any(ctx.worker_shutdown, ctx.session_shutdown, gap).await {
                     return StreamExit::Cancelled;
                 }
                 // A *clean* end is not a failure of the client, so the puller is
@@ -771,12 +777,16 @@ where
                         // A recoverable error leaves the stream usable: keep
                         // reading it after the cancellable wait instead of
                         // requesting the range again.
-                        if wait_cancellable(ctx.worker_token, gap).await {
+                        if wait_cancellable_any(ctx.worker_shutdown, ctx.session_shutdown, gap)
+                            .await
+                        {
                             return StreamExit::Cancelled;
                         }
                     }
                     StreamDecision::ClaimAfter { gap, rebuild } => {
-                        if wait_cancellable(ctx.worker_token, gap).await {
+                        if wait_cancellable_any(ctx.worker_shutdown, ctx.session_shutdown, gap)
+                            .await
+                        {
                             return StreamExit::Cancelled;
                         }
                         // Nothing left in this stream: the attempt is abandoned
@@ -826,9 +836,9 @@ mod tests {
     enum Shape {
         /// `chunks` chunks of two bytes.
         Data(usize),
-        /// Empty chunks, cancelling `token` while polling chunk `cancel_after`.
+        /// Empty chunks, triggering shutdown while polling chunk `cancel_after`.
         Empty {
-            token: CancellationToken,
+            shutdown: ShutdownFlag,
             cancel_after: usize,
             /// Bounded stand-in for an endless source: the stream ends here so a
             /// test that drives the engine directly always terminates.
@@ -879,7 +889,7 @@ mod tests {
                     }
                 }
                 Shape::Empty {
-                    token,
+                    shutdown,
                     cancel_after,
                     limit,
                 } => {
@@ -890,7 +900,7 @@ mod tests {
                         // Cancelled from inside the stream, so the pull loop
                         // passes the cancellation point with no external timing
                         // involved.
-                        token.cancel();
+                        shutdown.trigger();
                     }
                     Poll::Ready(Some(Ok(Bytes::new())))
                 }
@@ -904,13 +914,13 @@ mod tests {
         shape: Shape,
         reads: Arc<AtomicUsize>,
         tx_push: AsyncTx<spsc::Array<(ProgressEntry, Bytes)>>,
-        token: &CancellationToken,
+        shutdown: &ShutdownFlag,
     ) -> (Mode<DirectPuller, ()>, DirectEvents) {
         let (tx, rx) = mpmc::unbounded_async::<Event<Infallible, ()>>();
         let clock = Arc::new(ProgressClock::new());
         let control = Arc::new(SessionControl::new(
             &tx,
-            token.clone(),
+            shutdown.clone(),
             clock.clone(),
             Duration::ZERO,
         ));
@@ -931,32 +941,32 @@ mod tests {
     async fn an_always_ready_empty_stream_ends_at_its_own_limit() {
         // An empty chunk is not progress, and a source may legally deliver an
         // endless run of them. The sequential loop no longer polls a
-        // cancellation token (cancellation is the supervisor aborting the pull
+        // shutdown signal (cancellation is the supervisor aborting the pull
         // task, which lands at the empty-chunk branch's `yield_now`); the stream
         // itself ends after `limit` chunks, so the loop must stop there rather
-        // than hang. That it ignores the token is deliberate: `abort` is the
+        // than hang. That it ignores the signal is deliberate: `abort` is the
         // cancellation mechanism, and the single-engine test of that lives in
         // `engine::single`.
         let reads = Arc::new(AtomicUsize::new(0));
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let shape = Shape::Empty {
-            token: token.clone(),
+            shutdown: shutdown.clone(),
             cancel_after: 3,
             limit: 200,
         };
         let (tx_push, _rx_push) = spsc::bounded_async_blocking::<(ProgressEntry, Bytes)>(4);
-        let (mut mode, _events) = drive_sequential(shape, reads.clone(), tx_push, &token);
+        let (mut mode, _events) = drive_sequential(shape, reads.clone(), tx_push, &shutdown);
         tokio::time::timeout(Duration::from_secs(5), mode.drive())
             .await
             .expect("an empty-chunk loop must end at the stream's own bound");
         assert_eq!(
             reads.load(Ordering::SeqCst),
             201,
-            "the loop reads every chunk up to the stream's end (the token is not polled)"
+            "the loop reads every chunk up to the stream's end (shutdown is not polled)"
         );
         assert!(
-            token.is_cancelled(),
-            "the stream cancelled the token, and the loop simply did not watch it"
+            shutdown.is_triggered(),
+            "the stream triggered shutdown, and the loop simply did not watch it"
         );
     }
 
@@ -967,12 +977,12 @@ mod tests {
         // suspending. The loop must still yield periodically or a sibling task,
         // the session supervisor and a pending `abort()` would never run.
         let reads = Arc::new(AtomicUsize::new(0));
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let chunks = 1024usize;
         let (tx_push, _rx_push) =
             spsc::bounded_async_blocking::<(ProgressEntry, Bytes)>(chunks + 1);
         let (mut mode, _events) =
-            drive_sequential(Shape::Data(chunks), reads.clone(), tx_push, &token);
+            drive_sequential(Shape::Data(chunks), reads.clone(), tx_push, &shutdown);
 
         let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
         let observed = reads.clone();
@@ -997,12 +1007,12 @@ mod tests {
         // pull the rest of the source into a queue nobody drains — and the
         // session's event channel could not close while this task lives.
         let reads = Arc::new(AtomicUsize::new(0));
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let shape = Shape::Data(1_000);
         let (tx_push, rx_push) = spsc::bounded_async_blocking::<(ProgressEntry, Bytes)>(4);
         // The driver is gone: close the receiving end before the pull starts.
         drop(rx_push);
-        let (mut mode, events) = drive_sequential(shape, reads.clone(), tx_push, &token);
+        let (mut mode, events) = drive_sequential(shape, reads.clone(), tx_push, &shutdown);
         tokio::time::timeout(Duration::from_secs(5), mode.drive())
             .await
             .expect("a disconnected push queue must end the pull");
@@ -1012,7 +1022,7 @@ mod tests {
             "the first failed send must stop the pull instead of draining the source"
         );
         assert!(
-            !token.is_cancelled(),
+            !shutdown.is_triggered(),
             "a closed queue is a driver exit, not a cancellation"
         );
         let mut finished = false;
@@ -1070,9 +1080,10 @@ mod tests {
         // abort the session, and leave `downloaded` where it was rather than
         // wrapping in release builds and emitting a backwards progress span.
         let reads = Arc::new(AtomicUsize::new(0));
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx_push, _rx_push) = spsc::bounded_async_blocking::<(ProgressEntry, Bytes)>(4);
-        let (mut mode, events) = drive_sequential(Shape::Data(1), reads.clone(), tx_push, &token);
+        let (mut mode, events) =
+            drive_sequential(Shape::Data(1), reads.clone(), tx_push, &shutdown);
         let Mode::Sequential(seq) = &mut mode else {
             unreachable!("drive_sequential builds a sequential mode");
         };
@@ -1091,7 +1102,7 @@ mod tests {
             "the overflowing chunk must not advance or wrap the cursor"
         );
         assert!(
-            token.is_cancelled(),
+            shutdown.is_triggered(),
             "an overflow means the session cannot continue and must abort"
         );
         let mut progress = Vec::new();
@@ -1111,13 +1122,13 @@ mod tests {
         // One unproductive attempt is already counted against `max = 1`, so
         // this irrecoverable stream error is the attempt that ends the session.
         // It must cancel and return without sleeping the 60 s retry gap first.
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<FatalStreamError, ()>>();
         let (tx_push, _rx_push) = spsc::bounded_async_blocking::<(ProgressEntry, Bytes)>(4);
         let clock = Arc::new(ProgressClock::new());
         let control = Arc::new(SessionControl::new(
             &tx,
-            token.clone(),
+            shutdown.clone(),
             clock.clone(),
             Duration::ZERO,
         ));
@@ -1141,7 +1152,7 @@ mod tests {
             .await
             .expect("the give-up must not sleep the 60 s retry gap");
         assert!(
-            token.is_cancelled(),
+            shutdown.is_triggered(),
             "the attempt bound cancels the session"
         );
         assert!(
@@ -1157,13 +1168,13 @@ mod tests {
         // tolerated, so the loop really waits out the configured retry gap
         // before re-requesting; only the second error (which takes the count
         // past `max = 1`) ends the session without sleeping.
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let (tx, _rx) = mpmc::unbounded_async::<Event<FatalStreamError, ()>>();
         let (tx_push, _rx_push) = spsc::bounded_async_blocking::<(ProgressEntry, Bytes)>(4);
         let clock = Arc::new(ProgressClock::new());
         let control = Arc::new(SessionControl::new(
             &tx,
-            token.clone(),
+            shutdown.clone(),
             clock.clone(),
             Duration::ZERO,
         ));
@@ -1183,7 +1194,7 @@ mod tests {
             .expect("the tolerated retry must sleep the gap and then give up at the bound");
         let elapsed = started.elapsed();
         assert!(
-            token.is_cancelled(),
+            shutdown.is_triggered(),
             "the second unproductive attempt cancels the session"
         );
         assert!(
