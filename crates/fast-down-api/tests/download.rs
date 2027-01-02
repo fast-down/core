@@ -1587,6 +1587,42 @@ fn run_handle_is_send_and_sync() {
     let _ = check;
 }
 
+/// Dropping a [`RunHandle`] aborts the run directly and closes its event
+/// stream; the final file is never renamed.
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_the_run_handle_aborts_the_run_and_closes_the_stream() {
+    let payload = vec![0xAB; FILE_SIZE];
+    let (_server, url) =
+        start_server_throttled(payload, "v1", true, Some(Duration::from_millis(50))).await;
+    let dir = temp_dir("drop_run_handle");
+    let (tx, rx) = create_channel();
+    let ctx = Ctx::new();
+    let ready = State::new(Url::parse(&url).unwrap(), make_config(&dir))
+        .build(&tx)
+        .await
+        .expect("build");
+    let final_path = ready.final_path.clone();
+    let handle = ready.start(StartMode::Auto, tx, &ctx);
+    let mut started = false;
+    while let Some(event) = next_event(&rx).await {
+        if matches!(event, Event::Start { .. }) {
+            started = true;
+            break;
+        }
+    }
+    assert!(started, "the run must reach Start before being dropped");
+    drop(handle);
+    timeout(Duration::from_secs(10), async {
+        while rx.recv().await.is_ok() {}
+    })
+    .await
+    .expect("dropping the RunHandle must close the event stream");
+    assert!(
+        !final_path.exists(),
+        "an aborted run must not rename its final file"
+    );
+}
+
 /// A hand-built [`StartPolicy`] is accepted by `start` exactly like a
 /// [`StartMode`] preset, and the per-dimension override takes effect. Here a
 /// truncated `.part` is made to `Fail` (instead of the preset's silent

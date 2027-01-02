@@ -541,11 +541,12 @@ async fn cancel_stops_a_running_task() {
     assert_eq!(reason, Some(TerminationReason::Cancelled));
 }
 
-/// Dropping every caller handle clears tasks still waiting for a slot: the
-/// waiting task never starts or writes files, while the already-running task
-/// finishes normally. Their `Queued` notifications stay observable.
+/// Dropping every caller handle clears tasks still waiting for a slot and stops
+/// the already-running task: the pending task never starts or writes files, the
+/// running task's future is aborted and the queue stream closes. Their `Queued`
+/// notifications stay observable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn dropping_every_handle_clears_pending_tasks_but_running_tasks_finish() {
+async fn dropping_every_handle_clears_pending_and_stops_running_tasks() {
     let payload = payload();
     let (_server, url) = start_server(payload.clone(), "v1").await;
     let dir = temp_dir("drop_handles");
@@ -572,7 +573,6 @@ async fn dropping_every_handle_clears_pending_tasks_but_running_tasks_finish() {
     drop(queue);
 
     let mut started_two = false;
-    let mut terminated_one = false;
     let mut saw_queued_two = false;
     let mut task_two_events = false;
     timeout(Duration::from_secs(30), async {
@@ -580,14 +580,13 @@ async fn dropping_every_handle_clears_pending_tasks_but_running_tasks_finish() {
             match event {
                 QueueEvent::Queued(2) => saw_queued_two = true,
                 QueueEvent::Started(2) => started_two = true,
-                QueueEvent::Task(1, Event::Terminated(_)) => terminated_one = true,
                 QueueEvent::Task(2, _) => task_two_events = true,
                 _ => {}
             }
         }
     })
     .await
-    .expect("the running task must finish and close the stream");
+    .expect("dropping every handle must close the queue event stream");
 
     assert!(
         saw_queued_two,
@@ -601,11 +600,9 @@ async fn dropping_every_handle_clears_pending_tasks_but_running_tasks_finish() {
         !task_two_events,
         "a task that never started publishes no task events"
     );
-    assert!(terminated_one, "the already-running task must finish");
-    assert_eq!(
-        std::fs::read(dir.join("a.bin")).unwrap(),
-        payload,
-        "the running task completes its file"
+    assert!(
+        !dir.join("a.bin").exists(),
+        "the dropped running task must not finish and rename its file"
     );
     assert!(
         !dir.join("b.bin").exists() && !dir.join("b.bin.fd").exists(),
