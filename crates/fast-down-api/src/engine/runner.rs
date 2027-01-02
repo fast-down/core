@@ -12,6 +12,7 @@ use super::{
     claim::{self, Claim},
     open_create, open_create_new, paths,
     policy::{IdentityRecovery, Recovery, StartPolicy},
+    shutdown::CtlShutdown,
     stats::StatsTracker,
 };
 use crate::{
@@ -34,8 +35,12 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{fs, sync::mpsc, task::JoinHandle, time::MissedTickBehavior};
-use tokio_util::sync::CancellationToken;
+use tokio::{
+    fs,
+    sync::mpsc,
+    task::{JoinHandle, JoinSet},
+    time::MissedTickBehavior,
+};
 
 /// How often the `.fd` state is persisted while a run is in flight.
 const PERSIST_GAP: Duration = Duration::from_secs(1);
@@ -125,17 +130,18 @@ const fn decide(policy: StartPolicy, outcome: &ResumeOutcome) -> Fate {
     }
 }
 
-/// Live control for a run: the cancellation token plus a handle to resize the
-/// worker pool while the download is in flight.
+/// Live control for a run: owns the run's spawned tasks and a handle to resize
+/// the worker pool while the download is in flight.
 ///
 /// One `Ctx` controls one run at a time: starting a second run with the same
 /// handle replaces the first run's session for the control methods, and the
 /// first run clears only the session it attached.
 ///
-/// The cancellation token is permanent: once [`cancel`](Self::cancel) fires, the
-/// handle stays cancelled for every later run built on it. Start each run from a
-/// fresh [`Ctx::new`] (or a fresh token via [`Ctx::with_token`]) instead of
-/// reusing a cancelled handle.
+/// Cancellation is ownership-based: [`cancel`](Self::cancel) claims the private
+/// shutdown flag and drops the `JoinSet` holding the run's spawned future,
+/// aborting it directly. Cancellation is permanent: once cancelled this handle
+/// cannot start a later run, only observe the cancellation. Start each run from
+/// a fresh [`Ctx::new`] instead of reusing a cancelled handle.
 ///
 /// The engine session does not exist until the pipeline is built, so a
 /// [`set_threads`](Self::set_threads) or [`set_min_chunk_size`](Self::set_min_chunk_size)
@@ -149,13 +155,15 @@ const fn decide(policy: StartPolicy, outcome: &ResumeOutcome) -> Fate {
 /// worker its share, and takes effect on the next steal.
 #[derive(Debug, Clone)]
 pub struct Ctx {
-    token: CancellationToken,
+    shutdown: CtlShutdown,
     slot: Arc<Mutex<Slot>>,
 }
 
 #[derive(Debug, Default)]
 struct Slot {
     session: Option<Session>,
+    /// The spawned run future(s). Dropping this `JoinSet` aborts them directly.
+    runs: JoinSet<TerminationReason>,
     /// An explicit minimum chunk size requested before the session existed;
     /// `None` means the run's configured value is used.
     pending_min: Option<u64>,
@@ -166,33 +174,38 @@ struct Slot {
 }
 
 impl Ctx {
-    /// Create a control handle with a fresh cancellation token.
+    /// Create a control handle with a fresh shutdown flag and task scope.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_token(CancellationToken::new())
-    }
-
-    /// Create a control handle around an existing cancellation token.
-    #[must_use]
-    pub fn with_token(token: CancellationToken) -> Self {
         Self {
-            token,
+            shutdown: CtlShutdown::new(),
             slot: Arc::new(Mutex::new(Slot::default())),
         }
     }
 
-    /// The cancellation token this run observes.
+    /// The private shutdown signal for this handle's scope.
     #[must_use]
-    pub const fn token(&self) -> &CancellationToken {
-        &self.token
+    pub(crate) const fn shutdown(&self) -> &CtlShutdown {
+        &self.shutdown
+    }
+
+    /// Whether this handle has been cancelled.
+    #[must_use]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.shutdown.is_triggered()
     }
 
     /// Cancel the run. A run that has not recorded any byte yet drops the empty
     /// `.part`/`.fd` pair it created; otherwise both files stay on disk for a
-    /// later resume. The token is cancelled permanently: this handle cannot
-    /// start a later run, only observe the cancellation.
+    /// later resume. The cancellation is permanent: this handle cannot start a
+    /// later run, only observe the cancellation.
+    ///
+    /// The run is cancelled cooperatively: the private shutdown flag is
+    /// triggered and the run drains its engine, persists the final `.fd` and
+    /// emits its terminal event. Dropping the [`RunHandle`] instead aborts the
+    /// spawned run future directly through the task scope.
     pub fn cancel(&self) {
-        self.token.cancel();
+        self.shutdown.trigger();
     }
 
     /// Resize the worker pool, keeping the current minimum chunk size (the run's
@@ -288,20 +301,32 @@ impl Default for Ctx {
 
 /// A handle to a running download, returned by [`crate::Ready::start`].
 ///
-/// It owns the cancellation token and session slot through its [`Ctx`], so
+/// It owns the run's task scope and session slot through its [`Ctx`], so
 /// [`set_threads`](Self::set_threads) and [`abort`](Self::abort) delegate to it.
 /// Await it (it is a [`Future`](std::future::Future)) to get the
 /// [`TerminationReason`]; the run also reports on the event channel and ends with
-/// exactly one [`Event::Terminated`] (unless the run panics, in which case the
-/// channel closes without one and this handle resolves to `Failed`).
+/// exactly one [`Event::Terminated`] (unless the run is aborted or panics, in
+/// which case the channel closes without one and this handle resolves to
+/// `Failed`).
 ///
-/// Dropping the handle **detaches** the run: it keeps downloading until it
-/// finishes or is cancelled, and its events keep flowing while `tx` is alive.
-/// Call [`abort`](Self::abort) (or cancel the `Ctx`) to stop it.
+/// Dropping the handle **aborts** the run: the `JoinSet` it shares with `Ctx`
+/// is dropped, aborting the spawned future directly. Call [`abort`](Self::abort)
+/// (or cancel the `Ctx`) to stop it explicitly while keeping the handle alive.
 #[derive(Debug)]
 pub struct RunHandle {
     join: JoinHandle<TerminationReason>,
     ctx: Ctx,
+}
+
+impl Drop for RunHandle {
+    fn drop(&mut self) {
+        // `join` is a detached `JoinHandle`, not the `JoinSet` entry: abort it
+        // and the task scope directly, and trigger the private shutdown flag so
+        // the engine's blocking sides wind down promptly.
+        self.join.abort();
+        self.ctx.shutdown.trigger();
+        self.ctx.slot.lock().runs.abort_all();
+    }
 }
 
 impl RunHandle {
@@ -349,18 +374,28 @@ impl std::future::Future for RunHandle {
 /// [`RunHandle`] immediately.
 ///
 /// `tx` is owned by the spawned run: sending on it reports events, and dropping
-/// it when the run ends disconnects the receiver. `ctx` carries the cancellation
-/// token and live worker-pool control, shared with the returned handle. Requires
-/// an active tokio runtime; panics otherwise.
+/// it when the run ends disconnects the receiver. `ctx` owns the run's `JoinSet`
+/// and live worker-pool control, shared with the returned handle. Requires an
+/// active tokio runtime; panics otherwise.
 pub fn run(prepared: PreparedRun, policy: impl Into<StartPolicy>, tx: Tx, ctx: &Ctx) -> RunHandle {
     let policy = policy.into();
     let join = {
         let ctx = ctx.clone();
-        tokio::spawn(async move {
-            let reason = drive(prepared, policy, &tx, &ctx).await;
-            let _ = tx.send(Event::Terminated(reason));
-            reason
-        })
+        let ctx_for_task = ctx.clone();
+        let (result_tx, mut result_rx) = mpsc::channel::<TerminationReason>(1);
+        {
+            let mut runs = ctx.slot.lock();
+            runs.runs.spawn(async move {
+                let reason = drive(prepared, policy, &tx, &ctx_for_task).await;
+                let _ = tx.send(Event::Terminated(reason));
+                let _ = result_tx.send(reason).await;
+                reason
+            });
+        }
+        // `JoinSet` owns the run future; this helper future resolves to its
+        // `TerminationReason` for `RunHandle`'s `Future` impl and is aborted on
+        // `RunHandle::drop`.
+        tokio::spawn(async move { result_rx.recv().await.unwrap_or(TerminationReason::Failed) })
     };
     RunHandle {
         join,
@@ -417,11 +452,11 @@ async fn drive(
         cookie_store,
         prefetch_invalid,
     } = prepared;
-    let token = ctx.token();
+    let shutdown = &ctx.shutdown;
 
     // A cancel that arrived before the run was spawned must win over the start
     // policy: report Cancelled, not a policy failure.
-    if token.is_cancelled() {
+    if shutdown.is_triggered() {
         return TerminationReason::Cancelled;
     }
 
@@ -459,7 +494,7 @@ async fn drive(
     // 1. Provision the `.fd`/`.part` pair and persist the starting state.
     // A cancel that arrived while the policy was being resolved must not create
     // a pair it will immediately abandon.
-    if token.is_cancelled() {
+    if shutdown.is_triggered() {
         return TerminationReason::Cancelled;
     }
     let Target {
@@ -527,7 +562,7 @@ async fn drive(
         &requested_url,
         &tmp_path,
         tx,
-        token,
+        shutdown,
         cookie_store,
         &prefetch_invalid,
     )
@@ -555,7 +590,7 @@ async fn drive(
     let session = start_session(&config, &info, puller, Some(resp), pusher);
     let _attachment = ctx.attach(&session);
     let (record, session_end) =
-        drive_session(record, &fd_path, &info, &config, session, tx, token).await;
+        drive_session(record, &fd_path, &info, &config, session, tx, shutdown).await;
 
     let record_complete = session_completed(session_end, &record, &info);
     if let Some(reason) = session_ending(session_end, record_complete) {
@@ -575,8 +610,8 @@ async fn drive(
 /// give-up abort).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionEnd {
-    /// The caller's token fired while the session was still live and the loop
-    /// aborted it.
+    /// The caller's shutdown fired while the session was still live and the
+    /// loop aborted it.
     CallerCancelled,
     /// The session ended on its own; `aborted` says whether the engine aborted
     /// itself (a permanent flush/push error, a zero-progress bound, a stall).
@@ -589,7 +624,7 @@ enum SessionEnd {
 /// A late caller cancel after the engine already ended must not turn an engine
 /// give-up into `Cancelled`, and a cancel arriving after normal completion must
 /// not skip the rename. Only [`SessionEnd::CallerCancelled`] reports
-/// `Cancelled`; the caller's token is deliberately not consulted here.
+/// `Cancelled`; the caller's shutdown is deliberately not consulted here.
 const fn session_ending(
     session_end: SessionEnd,
     record_complete: bool,
@@ -1219,7 +1254,7 @@ async fn drive_session(
     config: &Config,
     res: Session,
     tx: &Tx,
-    token: &CancellationToken,
+    shutdown: &CtlShutdown,
 ) -> (Record, SessionEnd) {
     let loaded_elapsed = record.elapsed;
     let start = Instant::now();
@@ -1245,10 +1280,10 @@ async fn drive_session(
     // channel: without this flag the loop would keep "persisting" nothing and
     // report success at the end.
     let mut writer_failure_reported = false;
-    // Set only when the caller's token actually fires while the session is live
-    // and this loop aborts it. A cancel that arrives after the engine already
-    // aborted itself, or after the session ended naturally, must not rewrite the
-    // outcome.
+    // Set only when the caller's shutdown actually fires while the session is
+    // live and this loop aborts it. A cancel that arrives after the engine
+    // already aborted itself, or after the session ended naturally, must not
+    // rewrite the outcome.
     let mut caller_cancelled = false;
 
     loop {
@@ -1256,9 +1291,9 @@ async fn drive_session(
             biased;
             // Cancel once, then let the loop fall through to draining
             // `res.recv()`. The guard is what makes this terminate: once fired,
-            // `token.cancelled()` is ready forever, and under `biased` an
+            // `shutdown.notified()` is ready forever, and under `biased` an
             // unguarded arm would win every poll and never reach `recv`.
-            () = token.cancelled(), if !res.is_aborted() => {
+            () = shutdown.notified(), if !res.is_aborted() => {
                 caller_cancelled = true;
                 res.abort();
             },
@@ -1559,7 +1594,7 @@ mod tests {
         let res: Session = fast_down::DownloadResult::new_for_tests(
             event_rx,
             None,
-            CancellationToken::new(),
+            fast_down::ShutdownFlag::new(),
             None,
         );
         // Queue the flood before the loop starts: the stream is non-empty (and
@@ -1603,7 +1638,7 @@ mod tests {
             &config,
             res,
             &tx,
-            &CancellationToken::new(),
+            &CtlShutdown::new(),
         )
         .await;
         drop(tx);
@@ -2065,10 +2100,13 @@ mod tests {
 
         let (event_tx, event_rx) = crossfire::mpmc::unbounded_async();
         drop(event_tx);
-        let session_token = CancellationToken::new();
-        session_token.cancel();
-        let res: Session =
-            fast_down::DownloadResult::new_for_tests(event_rx, None, session_token, None);
+        let res: Session = fast_down::DownloadResult::new_for_tests(
+            event_rx,
+            None,
+            fast_down::ShutdownFlag::new(),
+            None,
+        );
+        res.abort();
 
         let (tx, _rx) = create_channel();
         let config = PartialConfig::default().build();
@@ -2085,7 +2123,7 @@ mod tests {
             &config,
             res,
             &tx,
-            &CancellationToken::new(),
+            &CtlShutdown::new(),
         )
         .await;
 
@@ -2117,17 +2155,20 @@ mod tests {
 
         let (event_tx, event_rx) = crossfire::mpmc::unbounded_async();
         // Model the engine's push give-up: report a permanent PushError and
-        // cancel the session token while the caller's token stays live.
+        // trigger the session shutdown while the caller's stays live.
         let error: Box<dyn fast_down::AnyError> = Box::new(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "permanent push failure",
         ));
         let _ = event_tx.send(fast_down::Event::PushError(0, 0..1, error));
         drop(event_tx);
-        let session_token = CancellationToken::new();
-        session_token.cancel();
-        let res: Session =
-            fast_down::DownloadResult::new_for_tests(event_rx, None, session_token, None);
+        let res: Session = fast_down::DownloadResult::new_for_tests(
+            event_rx,
+            None,
+            fast_down::ShutdownFlag::new(),
+            None,
+        );
+        res.abort();
 
         let (tx, rx) = create_channel();
         let config = PartialConfig::default().build();
@@ -2144,7 +2185,7 @@ mod tests {
             &config,
             res,
             &tx,
-            &CancellationToken::new(),
+            &CtlShutdown::new(),
         )
         .await;
         drop(tx);
@@ -2188,18 +2229,18 @@ mod tests {
         let res: Session = fast_down::DownloadResult::new_for_tests(
             event_rx,
             None,
-            CancellationToken::new(),
+            fast_down::ShutdownFlag::new(),
             None,
         );
         let (tx, _rx) = create_channel();
         let config = PartialConfig::default().build();
         let info = one_byte_info();
         let record = Record::new(download_url(), PartialConfig::default());
-        let caller_token = CancellationToken::new();
-        caller_token.cancel();
+        let caller_shutdown = CtlShutdown::new();
+        caller_shutdown.trigger();
 
         let (record, session_end) =
-            drive_session(record, &fd_path, &info, &config, res, &tx, &caller_token).await;
+            drive_session(record, &fd_path, &info, &config, res, &tx, &caller_shutdown).await;
 
         assert_eq!(session_end, SessionEnd::CallerCancelled);
         assert_eq!(
@@ -2221,10 +2262,13 @@ mod tests {
 
         let (event_tx, event_rx) = crossfire::mpmc::unbounded_async();
         drop(event_tx);
-        let session_token = CancellationToken::new();
-        session_token.cancel();
-        let res: Session =
-            fast_down::DownloadResult::new_for_tests(event_rx, None, session_token, None);
+        let res: Session = fast_down::DownloadResult::new_for_tests(
+            event_rx,
+            None,
+            fast_down::ShutdownFlag::new(),
+            None,
+        );
+        res.abort();
         let (tx, _rx) = create_channel();
         let config = PartialConfig::default().build();
         let info = one_byte_info();
@@ -2232,11 +2276,11 @@ mod tests {
         record.size = info.size;
         record.etag = Some("e".into());
         record.set_progress(vec![0..info.size]);
-        let caller_token = CancellationToken::new();
-        caller_token.cancel();
+        let caller_shutdown = CtlShutdown::new();
+        caller_shutdown.trigger();
 
         let (record, session_end) =
-            drive_session(record, &fd_path, &info, &config, res, &tx, &caller_token).await;
+            drive_session(record, &fd_path, &info, &config, res, &tx, &caller_shutdown).await;
 
         assert_eq!(
             session_end,
@@ -2273,7 +2317,7 @@ mod tests {
         let res: Session = fast_down::DownloadResult::new_for_tests(
             event_rx,
             None,
-            CancellationToken::new(),
+            fast_down::ShutdownFlag::new(),
             None,
         );
         let (tx, rx) = create_channel();
@@ -2286,13 +2330,13 @@ mod tests {
         record.size = info.size;
         record.etag = Some("e".into());
         record.set_progress(vec![0..info.size]);
-        let caller_token = CancellationToken::new();
+        let caller_shutdown = CtlShutdown::new();
 
         let (record, session_end) =
-            drive_session(record, &fd_path, &info, &config, res, &tx, &caller_token).await;
+            drive_session(record, &fd_path, &info, &config, res, &tx, &caller_shutdown).await;
         assert_eq!(session_end, SessionEnd::EngineEnded { aborted: false });
         // The caller cancels between the session ending and `finalize`.
-        caller_token.cancel();
+        caller_shutdown.trigger();
         assert_eq!(
             session_ending(session_end, record.is_complete(info.size)),
             None,
