@@ -4,7 +4,6 @@ use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use tokio_util::sync::CancellationToken;
 
 /// Drops a value without letting a panicking destructor escape an existing
 /// unwind.
@@ -22,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 /// consumer, so the session could end as a clean download with a truncated
 /// file. Unwinding cancels the session before the sender goes away, making the
 /// failure observable as [`is_aborted`](crate::DownloadResult::is_aborted).
-pub struct CatchUnwindDrop<T, C: CancelOnIncompleteDrop = CancellationToken> {
+pub struct CatchUnwindDrop<T, C: CancelOnIncompleteDrop> {
     value: Option<T>,
     cancel: Option<C>,
 }
@@ -52,8 +51,8 @@ impl<T, C: CancelOnIncompleteDrop> CatchUnwindDrop<T, C> {
     }
 }
 
-impl<T> CatchUnwindDrop<T, CancellationToken> {
-    /// Wrap `value` without a cancellation target.
+impl<T> CatchUnwindDrop<T, ()> {
+    /// Wrap `value` without a shutdown target.
     #[must_use]
     pub const fn new(value: T) -> Self {
         Self {
@@ -61,6 +60,10 @@ impl<T> CatchUnwindDrop<T, CancellationToken> {
             cancel: None,
         }
     }
+}
+
+impl CancelOnIncompleteDrop for () {
+    fn cancel_on_incomplete_drop(&self) {}
 }
 
 impl<T, C: CancelOnIncompleteDrop> Deref for CatchUnwindDrop<T, C> {
@@ -105,12 +108,11 @@ impl<T, C: CancelOnIncompleteDrop> Drop for CatchUnwindDrop<T, C> {
 /// The action a guard takes when it is dropped incomplete or a panicking drop
 /// must end the session.
 ///
-/// A plain worker or user-value guard carries a token to cancel; the session
-/// control is a target so an incomplete drop claims the `aborted` end state
-/// before cancelling and leaves a completed session alone, while a panic also
-/// cancels a completed session (an aborted/unwinding task must remain
-/// observable). This is a small trait rather than a type parameter everywhere
-/// because only the action differs.
+/// The session control is the target so an incomplete drop claims the
+/// `aborted` end state before triggering shutdown and leaves a completed
+/// session alone, while a panic also shuts down a completed session (an
+/// aborted/unwinding task must remain observable). This is a small trait rather
+/// than a type parameter everywhere because only the action differs.
 pub trait CancelOnIncompleteDrop {
     /// Called once when the guarded future is dropped before completing.
     fn cancel_on_incomplete_drop(&self);
@@ -119,16 +121,10 @@ pub trait CancelOnIncompleteDrop {
     ///
     /// Defaults to [`cancel_on_incomplete_drop`](Self::cancel_on_incomplete_drop);
     /// the session control overrides this to abort unconditionally, so a
-    /// panicking destructor still cancels a session that had reached
+    /// panicking destructor still shuts down a session that had reached
     /// `completed`.
     fn cancel_on_panic(&self) {
         self.cancel_on_incomplete_drop();
-    }
-}
-
-impl CancelOnIncompleteDrop for CancellationToken {
-    fn cancel_on_incomplete_drop(&self) {
-        self.cancel();
     }
 }
 
@@ -162,7 +158,7 @@ impl CancelOnIncompleteDrop for CancellationToken {
 /// [`ArmedFuture`], whose guard field is declared before the future and is
 /// therefore dropped first; keep a body-local guard as well so a panic after
 /// polling still cancels before the state unwinds.
-pub struct CompletionGuard<T: CancelOnIncompleteDrop = CancellationToken> {
+pub struct CompletionGuard<T: CancelOnIncompleteDrop> {
     target: T,
     completed: bool,
 }
@@ -200,7 +196,7 @@ impl<T: CancelOnIncompleteDrop> Drop for CompletionGuard<T> {
 /// when the future was never polled (a runtime shutdown right after the spawn).
 /// The guard is completed automatically when `inner` returns `Poll::Ready`, so
 /// dropping the finished future does not cancel anything.
-pub struct ArmedFuture<F, T: CancelOnIncompleteDrop = CancellationToken> {
+pub struct ArmedFuture<F, T: CancelOnIncompleteDrop> {
     guard: CompletionGuard<T>,
     inner: F,
 }
@@ -260,6 +256,21 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Default)]
+    struct TestTarget(Arc<AtomicUsize>);
+
+    impl CancelOnIncompleteDrop for TestTarget {
+        fn cancel_on_incomplete_drop(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl TestTarget {
+        fn is_cancelled(&self) -> bool {
+            self.0.load(Ordering::SeqCst) > 0
+        }
+    }
+
     #[test]
     fn catch_unwind_drop_rethrows_a_normal_drop_panic() {
         let drops = Arc::new(AtomicUsize::new(0));
@@ -270,21 +281,21 @@ mod tests {
     }
 
     #[test]
-    fn catch_unwind_drop_cancels_the_token_before_rethrowing() {
+    fn catch_unwind_drop_cancels_the_target_before_rethrowing() {
         let drops = Arc::new(AtomicUsize::new(0));
-        let token = CancellationToken::new();
-        let guard = CatchUnwindDrop::with_cancel(PanickingDrop(drops), token.clone());
+        let target = TestTarget::default();
+        let guard = CatchUnwindDrop::with_cancel(PanickingDrop(drops), target.clone());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(guard)));
         assert!(result.is_err(), "a normal drop panic must propagate");
-        assert!(token.is_cancelled(), "the token must be cancelled first");
+        assert!(target.is_cancelled(), "the target must be notified first");
     }
 
     #[test]
     fn catch_unwind_drop_swallows_a_second_panic_during_unwind() {
         let drops = Arc::new(AtomicUsize::new(0));
-        let token = CancellationToken::new();
+        let target = TestTarget::default();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = CatchUnwindDrop::with_cancel(PanickingDrop(drops.clone()), token.clone());
+            let _guard = CatchUnwindDrop::with_cancel(PanickingDrop(drops.clone()), target.clone());
             panic!("first panic");
         }));
         let payload = result.expect_err("the original panic must still unwind");
@@ -294,7 +305,7 @@ mod tests {
             .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
         assert_eq!(message, Some("first panic"));
         assert_eq!(drops.load(Ordering::SeqCst), 1);
-        assert!(token.is_cancelled());
+        assert!(target.is_cancelled());
     }
 
     #[test]
@@ -308,42 +319,42 @@ mod tests {
     }
 
     #[test]
-    fn a_completion_guard_cancels_an_incomplete_token_drop() {
-        let token = CancellationToken::new();
-        let mut completed = CompletionGuard::new(token.clone());
+    fn a_completion_guard_cancels_an_incomplete_drop() {
+        let target = TestTarget::default();
+        let mut completed = CompletionGuard::new(target.clone());
         completed.complete();
         drop(completed);
         assert!(
-            !token.is_cancelled(),
+            !target.is_cancelled(),
             "a completed guard must not cancel the session"
         );
 
-        let token = CancellationToken::new();
-        drop(CompletionGuard::new(token.clone()));
+        let target = TestTarget::default();
+        drop(CompletionGuard::new(target.clone()));
         assert!(
-            token.is_cancelled(),
+            target.is_cancelled(),
             "an incomplete guard must cancel the session"
         );
     }
 
     #[test]
     fn an_unwind_guard_cancels_only_while_unwinding() {
-        let token = CancellationToken::new();
-        drop(CatchUnwindDrop::with_cancel((), token.clone()));
+        let target = TestTarget::default();
+        drop(CatchUnwindDrop::with_cancel((), target.clone()));
         assert!(
-            !token.is_cancelled(),
+            !target.is_cancelled(),
             "a normal guard drop must not cancel the session"
         );
 
-        let token = CancellationToken::new();
-        let guard_token = token.clone();
+        let target = TestTarget::default();
+        let guard_target = target.clone();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = CatchUnwindDrop::with_cancel((), guard_token);
+            let _guard = CatchUnwindDrop::with_cancel((), guard_target);
             panic!("write driver panic");
         }));
         assert!(result.is_err(), "the panic must still unwind");
         assert!(
-            token.is_cancelled(),
+            target.is_cancelled(),
             "a panicking unwind must cancel the session"
         );
     }
@@ -351,42 +362,42 @@ mod tests {
     #[test]
     fn an_unwind_guard_cancels_when_a_wrapped_value_drops_cleanly() {
         let drops = Arc::new(AtomicUsize::new(0));
-        let token = CancellationToken::new();
+        let target = TestTarget::default();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = CatchUnwindDrop::with_cancel(CountedDrop(drops.clone()), token.clone());
+            let _guard = CatchUnwindDrop::with_cancel(CountedDrop(drops.clone()), target.clone());
             panic!("write driver panic");
         }));
         assert!(result.is_err(), "the panic must still unwind");
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert!(
-            token.is_cancelled(),
+            target.is_cancelled(),
             "the enclosing unwind must cancel even if the value drop is clean"
         );
     }
 
     #[test]
     fn an_armed_future_dropped_before_its_first_poll_cancels_the_guard() {
-        let token = CancellationToken::new();
+        let target = TestTarget::default();
         let armed = ArmedFuture::new(
-            CompletionGuard::new(token.clone()),
+            CompletionGuard::new(target.clone()),
             std::future::pending::<()>(),
         );
         drop(armed);
         assert!(
-            token.is_cancelled(),
+            target.is_cancelled(),
             "dropping the future before its first poll must cancel"
         );
     }
 
     #[tokio::test]
     async fn an_armed_future_completes_the_guard_when_the_inner_finishes() {
-        let token = CancellationToken::new();
+        let target = TestTarget::default();
         let mut armed =
-            ArmedFuture::new(CompletionGuard::new(token.clone()), std::future::ready(7));
+            ArmedFuture::new(CompletionGuard::new(target.clone()), std::future::ready(7));
         assert_eq!((&mut armed).await, 7);
         drop(armed);
         assert!(
-            !token.is_cancelled(),
+            !target.is_cancelled(),
             "a normally completed future must not cancel the session"
         );
     }
