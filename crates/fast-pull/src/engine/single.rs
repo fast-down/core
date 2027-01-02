@@ -246,7 +246,7 @@ pub fn download_single<R: Puller, W: Pusher>(
     let SessionParts {
         control,
         event_chain,
-        token,
+        shutdown,
         tx,
         clock,
     } = assembly::session_parts::<R::Error, W::Error, W>(&mut pusher, options.stall_timeout);
@@ -315,9 +315,10 @@ pub fn download_single<R: Puller, W: Pusher>(
         completion_guard.complete();
     }));
 
-    let _supervisor =
+    let supervisor =
         assembly::spawn_supervisor(control.clone(), Some(pull_handle), push_handle, push_thread);
-    let result = DownloadResult::with_control(event_chain, None, token, None, control);
+    let result =
+        DownloadResult::with_control(event_chain, None, Some(supervisor), shutdown, None, control);
     setup_guard.complete();
     result
 }
