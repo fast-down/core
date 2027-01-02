@@ -1,5 +1,5 @@
-//! The session's end-of-download control: cancellation token, one irreversible
-//! state machine, progress clock and event emission.
+//! The session's end-of-download control: private shutdown signal, one
+//! irreversible state machine, progress clock and event emission.
 //!
 //! Two independent sides can decide that a session is over: the write driver
 //! when it enters the final flush (the pull side delivered everything, so the
@@ -33,15 +33,15 @@
 use crate::Event;
 use crate::session::clock::ProgressClock;
 use crate::session::panic::{CancelOnIncompleteDrop, CatchUnwindDrop};
+use crate::session::shutdown::ShutdownFlag;
 use crossfire::{MTx, WeakTx, mpmc};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
-use tokio_util::sync::CancellationToken;
 
 /// User state wrapped so a panicking destructor aborts the session.
 ///
-/// The guard claims `aborted` and cancels the root token before the panic
+/// The guard claims `aborted` and triggers the shutdown signal before the panic
 /// escapes, and swallows a second panic while the thread is already unwinding.
 pub type SessionGuard<T, RE, WE> = CatchUnwindDrop<T, Arc<SessionControl<RE, WE>>>;
 
@@ -86,8 +86,8 @@ impl StateCell {
     }
 }
 
-/// The session's one end-of-download state machine, cancellation token, event
-/// sender, progress clock and stall window.
+/// The session's one end-of-download state machine, private shutdown signal,
+/// event sender, progress clock and stall window.
 ///
 /// The event sender is deliberately weak: a strong sender owned here would
 /// keep the event channel open for the lifetime of [`DownloadResult`] and make
@@ -98,7 +98,7 @@ where
     RE: Send + Unpin + 'static,
     WE: Send + Unpin + 'static,
 {
-    token: CancellationToken,
+    shutdown: ShutdownFlag,
     state: StateCell,
     tx: WeakTx<mpmc::List<Event<RE, WE>>>,
     clock: Arc<ProgressClock>,
@@ -114,12 +114,12 @@ where
     #[must_use]
     pub fn new(
         tx: &MTx<mpmc::List<Event<RE, WE>>>,
-        token: CancellationToken,
+        shutdown: ShutdownFlag,
         clock: Arc<ProgressClock>,
         stall_timeout: Duration,
     ) -> Self {
         Self {
-            token,
+            shutdown,
             state: StateCell::new(SessionState::RUNNING),
             tx: tx.downgrade(),
             clock,
@@ -127,10 +127,10 @@ where
         }
     }
 
-    /// The session's root cancellation token.
+    /// The session's private shutdown signal.
     #[must_use]
-    pub const fn token(&self) -> &CancellationToken {
-        &self.token
+    pub const fn shutdown(&self) -> &ShutdownFlag {
+        &self.shutdown
     }
 
     /// The session's shared progress clock.
@@ -151,10 +151,10 @@ where
         self.state.load()
     }
 
-    /// Whether the session has been (or is being) cancelled.
+    /// Whether the session has been (or is being) shut down.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.token.is_cancelled()
+        self.shutdown.is_triggered()
     }
 
     /// Emit one session event; failures (no receiver side left) are ignored.
@@ -182,12 +182,12 @@ where
     /// Mark the session complete after the final flush succeeded and the sink
     /// has been dropped.
     ///
-    /// Returns `true` when the flush still owned the session. If the token is
-    /// already cancelled (a caller's abort or a guard), or the session left
+    /// Returns `true` when the flush still owned the session. If shutdown is
+    /// already triggered (a caller's abort or a guard), or the session left
     /// `flushing` in the meantime, the session is not completed and this
     /// returns `false` (a running/flushing state is claimed `aborted`).
     pub fn complete(&self) -> bool {
-        if self.token.is_cancelled() {
+        if self.shutdown.is_triggered() {
             self.claim_aborted();
             return false;
         }
@@ -196,32 +196,32 @@ where
     }
 
     /// End the session without a stall verdict: claim `aborted` if still running
-    /// or flushing, then cancel the token.
+    /// or flushing, then trigger shutdown.
     ///
     /// Called by a caller's explicit `abort()`/last-handle drop and by the write
     /// driver giving up on a sink (a permanent push/flush error or an exhausted
     /// zero-progress bound). A stall the engine already decided, or a completed
-    /// session, is left in its state; the token is still cancelled, preserving
+    /// session, is left in its state; shutdown is still triggered, preserving
     /// the old `is_aborted()` behaviour of an explicit abort. The caller emits
     /// any error event first and adds `Stalled` only through
     /// [`expire_flush_window`](Self::expire_flush_window); this method emits
     /// nothing itself.
     pub fn abort(&self) {
         self.claim_aborted();
-        self.token.cancel();
+        self.shutdown.trigger();
     }
 
     /// Claim that a guarded task (the supervisor, the setup guard, a pull task
     /// or a worker) ended without completing.
     ///
     /// The state is claimed `aborted` if the session is still running or
-    /// flushing, so a concurrent `complete()` loses. The root token is then
-    /// cancelled, unless `complete()` already won and the session is
+    /// flushing, so a concurrent `complete()` loses. Shutdown is then
+    /// triggered, unless `complete()` already won and the session is
     /// `completed`.
     pub fn on_incomplete_drop(&self) {
         self.claim_aborted();
         if self.state() != SessionState::COMPLETED {
-            self.token.cancel();
+            self.shutdown.trigger();
         }
     }
 
@@ -245,13 +245,13 @@ where
     /// Judge a fired stall timer.
     ///
     /// Only a still-`running` session with an idle clock for the whole window
-    /// and a live token can win: the state moves to `stalled`,
-    /// [`Event::Stalled`] is emitted with the configured window, and the root
-    /// token is cancelled. Returns `true` when this call decided the stall. A
-    /// token cancelled directly in the meantime claims `aborted` instead and
-    /// suppresses `Event::Stalled`.
+    /// and no shutdown yet can win: the state moves to `stalled`,
+    /// [`Event::Stalled`] is emitted with the configured window, and shutdown
+    /// is triggered. Returns `true` when this call decided the stall. A
+    /// shutdown triggered directly in the meantime claims `aborted` instead
+    /// and suppresses `Event::Stalled`.
     pub fn on_stall_timeout(&self, now: Instant) -> bool {
-        if self.token.is_cancelled() {
+        if self.shutdown.is_triggered() {
             self.claim_aborted();
             return false;
         }
@@ -265,18 +265,18 @@ where
             return false;
         }
         self.emit(Event::Stalled(self.stall_timeout));
-        self.token.cancel();
+        self.shutdown.trigger();
         true
     }
 
     /// Judge the final flush's own expired stall window.
     ///
-    /// A caller abort wins: if the token is already cancelled, the state is
+    /// A caller abort wins: if shutdown is already triggered, the state is
     /// claimed `aborted` (if still running/flushing) and no `Stalled` event is
     /// emitted. Otherwise only a `flushing` session can become `stalled`; that
-    /// path emits [`Event::Stalled`] and cancels the token.
+    /// path emits [`Event::Stalled`] and triggers shutdown.
     pub fn expire_flush_window(&self) {
-        if self.token.is_cancelled() {
+        if self.shutdown.is_triggered() {
             self.claim_aborted();
             return;
         }
@@ -287,7 +287,7 @@ where
             return;
         }
         self.emit(Event::Stalled(self.stall_timeout));
-        self.token.cancel();
+        self.shutdown.trigger();
     }
 
     /// Record that the session ended without a stall decision, leaving a stall
@@ -347,9 +347,9 @@ mod tests {
 
     fn new_control(timeout: Duration) -> ControlParts {
         let (tx, rx) = mpmc::unbounded_async::<Event<(), ()>>();
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let clock = Arc::new(ProgressClock::new());
-        let control = Arc::new(SessionControl::new(&tx, token, clock, timeout));
+        let control = Arc::new(SessionControl::new(&tx, shutdown, clock, timeout));
         (control, tx, rx)
     }
 
@@ -403,16 +403,16 @@ mod tests {
     }
 
     #[test]
-    fn a_direct_token_cancel_suppresses_the_stall_claim() {
-        // A guard or sink that cancels the root token directly (without
+    fn a_direct_shutdown_suppresses_the_stall_claim() {
+        // A guard or sink that triggers shutdown directly (without
         // going through `abort`) must still claim `aborted` and stay silent
         // instead of being reported as an engine stall.
         let timeout = Duration::from_millis(20);
         let (control, _tx, rx) = new_control(timeout);
-        control.token().cancel();
+        control.shutdown().trigger();
         assert!(
             !control.on_stall_timeout(after(timeout)),
-            "a cancelled token must not be judged as a stall"
+            "a triggered shutdown must not be judged as a stall"
         );
         assert_eq!(control.state(), SessionState::ABORTED);
         assert!(control.is_cancelled());
@@ -432,14 +432,14 @@ mod tests {
     }
 
     #[test]
-    fn a_raw_token_cancel_during_the_flush_is_attributed_to_the_caller() {
-        // A sink or test can cancel the root token directly, without going
+    fn a_raw_shutdown_during_the_flush_is_attributed_to_the_caller() {
+        // A sink or test can trigger shutdown directly, without going
         // through `DownloadResult::abort`. When the flush window has expired,
         // that cancellation must still claim `aborted` and stay silent instead
         // of reporting `Stalled`.
         let (control, _tx, rx) = new_control(Duration::from_millis(10));
         assert!(control.begin_flush());
-        control.token().cancel();
+        control.shutdown().trigger();
         control.expire_flush_window();
         assert_eq!(control.state(), SessionState::ABORTED);
         assert!(rx.try_recv().is_err());
@@ -555,13 +555,13 @@ mod tests {
     }
 
     #[test]
-    fn a_token_cancelled_before_completion_keeps_the_session_aborted() {
+    fn a_shutdown_before_completion_keeps_the_session_aborted() {
         let (control, _tx, rx) = new_control(Duration::from_millis(10));
         assert!(control.begin_flush());
-        control.token().cancel();
+        control.shutdown().trigger();
         assert!(
             !control.complete(),
-            "a flush cannot complete a session whose token was cancelled"
+            "a flush cannot complete a session whose shutdown was triggered"
         );
         assert_eq!(control.state(), SessionState::ABORTED);
         assert!(rx.try_recv().is_err(), "no `Stalled` may be emitted");
@@ -600,7 +600,7 @@ mod tests {
         );
         assert!(
             control.is_cancelled(),
-            "a panicking unwind must cancel the token even after completion"
+            "a panicking unwind must trigger shutdown even after completion"
         );
     }
 
@@ -621,9 +621,9 @@ mod tests {
     #[tokio::test]
     async fn the_control_holds_only_a_weak_event_sender() {
         let (tx, rx) = mpmc::unbounded_async::<Event<(), ()>>();
-        let token = CancellationToken::new();
+        let shutdown = ShutdownFlag::new();
         let clock = Arc::new(ProgressClock::new());
-        let control = SessionControl::new(&tx, token, clock, Duration::from_secs(1));
+        let control = SessionControl::new(&tx, shutdown, clock, Duration::from_secs(1));
         drop(tx);
         assert!(
             rx.recv().await.is_err(),
